@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, auth, db, memory, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, auth, coder, db, devices, memory, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -27,6 +27,7 @@ STARTED_AT = time.monotonic()
 @asynccontextmanager
 async def lifespan(app):
     db.init()
+    coder.init()
     titles.clean_existing_titles()
     await model_manager.start()
     bg = [asyncio.create_task(tasks.worker()), asyncio.create_task(tasks.scheduler()), asyncio.create_task(titles.worker()), asyncio.create_task(reminders.worker())]
@@ -402,7 +403,8 @@ async def health(u=Depends(current_user)):
     unseen = db.one("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND seen=0 AND status IN ('done','error')", u["id"])["n"]
     running = db.one("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND status IN ('queued','running')", u["id"])["n"]
     mcp_tools = sum(len(c.tools) for c in mcp.conns.values() if c.status == "connected")
-    return {"model_control": model_manager.snapshot(), "model": model, "unseen_tasks": unseen, "active_tasks": running, "mcp_tools": mcp_tools, "busy": busy}
+    return {"model_control": model_manager.snapshot(), "model": model, "unseen_tasks": unseen, "active_tasks": running, "mcp_tools": mcp_tools,
+            "busy": busy or bool(coder.runs), "code": coder.counts(u["id"])}
 
 
 @app.get("/api/about")
@@ -950,6 +952,254 @@ async def import_mcp(data: dict, _=Depends(admin_user)):
         added.append(name)
         await mcp.reload(sid)
     return {"added": added, "skipped": skipped}
+
+
+# ======================================================================= coding agents: devices
+AGENT_DIR = db.ROOT / "agent"
+
+
+@app.get("/api/devices")
+def list_devices(u=Depends(current_user)):
+    return devices.list_for(u["id"])
+
+
+@app.post("/api/devices/pair")
+def create_pairing(u=Depends(current_user)):
+    return devices.create_pairing(u["id"])
+
+
+class DevicePatch(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+@app.patch("/api/devices/{did}")
+def rename_device(did: int, p: DevicePatch, u=Depends(current_user)):
+    devices.get_for(u["id"], did)
+    if not p.name.strip():
+        raise HTTPException(400, "Name cannot be blank")
+    db.update("devices", did, name=p.name.strip())
+    return {"ok": True}
+
+
+@app.delete("/api/devices/{did}")
+async def delete_device(did: int, u=Depends(current_user)):
+    devices.get_for(u["id"], did)
+    for sid in [s["id"] for s in coder.list_for(u["id"], did)]:
+        coder.stop(sid)
+    devices.remove(did)
+    return {"ok": True}
+
+
+@app.get("/api/devices/{did}/browse")
+async def browse_device(did: int, path: str = "", u=Depends(current_user)):
+    devices.get_for(u["id"], did)
+    try:
+        res = await devices.call(did, "_browse", {"path": path[:4000]}, timeout=20, wait_online=0)
+    except (devices.DeviceOffline, TimeoutError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not res["ok"]:
+        raise HTTPException(400, res["output"].removeprefix("Error: "))
+    return res["display"]["browse"]
+
+
+# ---- endpoints the agent calls (bearer token, not cookies)
+class PairIn(BaseModel):
+    code: str = Field(min_length=4, max_length=40)
+    name: str = Field(default="", max_length=60)
+    info: dict = Field(default_factory=dict)
+
+
+@app.post("/api/agent/pair")
+def agent_pair(p: PairIn, request: Request):
+    ip = request.client.host if request.client else "?"
+    auth.check_rate(ip)
+    try:
+        return devices.pair(p.code, p.name, p.info)
+    except ValueError as exc:
+        auth.record_fail(ip)
+        raise HTTPException(401, str(exc)) from exc
+
+
+@app.post("/api/agent/hello")
+def agent_hello(request: Request):
+    d = devices.from_request(request)
+    return {"ok": True, "name": d["name"]}
+
+
+@app.post("/api/agent/poll")
+async def agent_poll(data: dict, request: Request):
+    d = devices.from_request(request)
+    running = [str(x) for x in data.get("running") or []][:500]
+    return {"commands": await devices.poll(d, running, data.get("info"))}
+
+
+@app.post("/api/agent/result")
+async def agent_result(data: dict, request: Request):
+    return {"ok": devices.deliver_result(devices.from_request(request), data)}
+
+
+@app.post("/api/agent/progress")
+async def agent_progress(data: dict, request: Request):
+    devices.deliver_progress(devices.from_request(request), data)
+    return {"ok": True}
+
+
+@app.get("/agent/{name}")
+def agent_files(name: str):
+    """The agent script and installers, so a device can fetch them from this server."""
+    files = {"encore_agent.py": "text/x-python", "install.sh": "text/x-shellscript", "install.ps1": "text/plain",
+             "Dockerfile": "text/plain", "README.md": "text/markdown"}
+    if name not in files or not (AGENT_DIR / name).is_file():
+        raise HTTPException(404, "Not found")
+    return FileResponse(AGENT_DIR / name, media_type=files[name] + "; charset=utf-8")
+
+
+# ======================================================================= coding agents: sessions
+# Endpoints that start, stop or steer a turn are async: they touch asyncio objects owned by the event loop.
+class CodeOptions(BaseModel):
+    connection_id: int | None = Field(default=None, gt=0)
+    model: str | None = Field(default=None, max_length=200)
+    reasoning_level: Literal["off", "low", "high", "xhigh"] | None = None
+    web: bool = False
+
+
+class NewCodeSession(CodeOptions):
+    device_id: int
+    cwd: str = Field(default="", max_length=4000)
+    prompt: str = Field(min_length=1, max_length=50000)
+    mode: Literal["read_only", "ask", "edits", "auto"] = "edits"
+
+
+class CodeMessage(CodeOptions):
+    prompt: str = Field(min_length=1, max_length=50000)
+
+
+class CodePatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    mode: Literal["read_only", "ask", "edits", "auto"] | None = None
+
+
+class CodeDecision(BaseModel):
+    step: str = Field(max_length=200)
+    approve: bool
+    always: bool = False
+    note: str = Field(default="", max_length=2000)
+
+
+def _code_options(o: CodeOptions, user_id: int) -> dict:
+    try:
+        connection = providers.get(o.connection_id, user_id, o.model)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if connection is None and not model_manager.desired_loaded:
+        raise HTTPException(400, "Choose a model for the coding agent.")
+    return {"connection_id": o.connection_id, "model": connection["model"] if connection else None,
+            "reasoning_level": o.reasoning_level, "web": o.web}
+
+
+def _code_session(sid: str, u):
+    s = coder.load(sid, u["id"])
+    if not s:
+        raise HTTPException(404, "Session not found")
+    return s
+
+
+@app.get("/api/code/sessions")
+def list_code_sessions(device_id: int | None = None, u=Depends(current_user)):
+    return coder.list_for(u["id"], device_id)
+
+
+@app.post("/api/code/sessions")
+async def new_code_session(data: NewCodeSession, u=Depends(current_user)):
+    device = devices.get_for(u["id"], data.device_id)
+    options = _code_options(data, u["id"])
+    cwd = data.cwd.strip() or ((device["info"] or {}).get("roots") or [""])[0]
+    if not cwd:
+        raise HTTPException(400, "Choose a working folder")
+    if devices.online(device["id"]):
+        try:
+            res = await devices.call(device["id"], "_browse", {"path": cwd}, timeout=20, wait_online=0)
+        except (devices.DeviceOffline, TimeoutError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not res["ok"]:
+            raise HTTPException(400, res["output"].removeprefix("Error: "))
+        cwd = res["display"]["browse"]["path"]
+    s = coder.create(u["id"], device["id"], cwd, data.mode, options)
+    coder.start_turn(s, data.prompt)
+    return {"id": s["id"]}
+
+
+@app.get("/api/code/sessions/{sid}")
+def get_code_session(sid: str, u=Depends(current_user)):
+    return coder.public(_code_session(sid, u))
+
+
+@app.post("/api/code/sessions/{sid}/messages")
+async def code_message(sid: str, data: CodeMessage, u=Depends(current_user)):
+    s = _code_session(sid, u)
+    try:
+        coder.start_turn(s, data.prompt, _code_options(data, u["id"]))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}
+
+
+@app.patch("/api/code/sessions/{sid}")
+async def patch_code_session(sid: str, p: CodePatch, u=Depends(current_user)):
+    s = _code_session(sid, u)
+    if p.mode:
+        coder.set_mode(s, p.mode)
+    if p.title and p.title.strip():
+        s["title"] = p.title.strip()
+        db.update("code_sessions", sid, title=s["title"])
+    return {"ok": True}
+
+
+@app.post("/api/code/sessions/{sid}/stop")
+async def stop_code_session(sid: str, u=Depends(current_user)):
+    _code_session(sid, u)
+    coder.stop(sid)
+    return {"ok": True}
+
+
+@app.post("/api/code/sessions/{sid}/decide")
+async def decide_code_step(sid: str, d: CodeDecision, u=Depends(current_user)):
+    _code_session(sid, u)
+    if not coder.decide(sid, d.step, d.approve, d.always, d.note):
+        raise HTTPException(409, "That step is no longer waiting for approval")
+    return {"ok": True}
+
+
+@app.delete("/api/code/sessions/{sid}")
+async def delete_code_session(sid: str, u=Depends(current_user)):
+    _code_session(sid, u)
+    coder.stop(sid)
+    db.run("DELETE FROM code_sessions WHERE id=? AND user_id=?", sid, u["id"])
+    return {"ok": True}
+
+
+@app.get("/api/code/sessions/{sid}/events")
+async def code_events(sid: str, request: Request, u=Depends(current_user)):
+    q, snapshot = coder.subscribe(sid, u["id"])
+    if q is None:
+        raise HTTPException(404, "Session not found")
+
+    async def stream():
+        try:
+            yield _sse({"t": "snapshot", "session": snapshot})
+            while True:
+                try:
+                    event = await asyncio.wait_for(q.get(), 15)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    yield ": ping\n\n"
+                    continue
+                yield event
+        finally:
+            coder.unsubscribe(sid, q)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
 
 # ======================================================================= static UI
