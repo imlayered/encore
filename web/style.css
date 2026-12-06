@@ -757,10 +757,6 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .api-model-card.editing > .row, .api-model-card.editing > .api-model-actions, .api-model-card.editing > .api-model-status { display:none; }
 .api-model-card.editing { border-color:var(--link); }
 .reply-model { font-size: 11px; color: var(--faint); padding: 0 6px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.keep-loaded { display:flex; gap:10px; align-items:flex-start; margin-top:14px; cursor:pointer; }
-.keep-loaded input { margin-top:3px; accent-color:var(--green); }
-.keep-loaded b { display:block; font-weight:500; font-size:13px; }
-.keep-loaded small { color:var(--muted); font-size:12px; }
 
 /* ---------- Coding agents ---------- */
 .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: .92em; }
@@ -893,3 +889,47 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   .approve-bar .btn { flex: 1 1 auto; justify-content: center; order: 2; }
 }
 
+
+/* model connection status (shared by every user of the server) */
+.conn-status { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); }
+.conn-status i, .conn-dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--muted); flex:none; }
+.conn-dot { margin-right:6px; vertical-align:1px; }
+.conn-status.ready i, .conn-dot.ready { background:var(--green); }
+.conn-status.busy i, .conn-dot.busy { background:var(--amber); }
+.conn-status.offline i, .conn-dot.offline { background:var(--red); }
+.conn-status.busy { color:var(--amber); }.conn-status.offline { color:var(--red); }
+.model-selector[data-status]::before { content:""; width:6px; height:6px; border-radius:50%; flex:none; display:none; }
+.model-selector[data-status=ready]::before { display:block; background:var(--green); }
+.model-selector[data-status=busy]::before { display:block; background:var(--amber); }
+.model-selector[data-status=offline]::before { display:block; background:var(--red); }
+.api-model-card .tag { vertical-align:2px; margin-left:4px; }
+.conn-status-slot:empty { display:none; }
+.field-help { display:block; font-size:12px; margin-top:6px; }
+/* coding helpers (subagents) */
+.helper-task { color:var(--muted); font-size:12.5px; padding:8px 12px 4px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:120px; overflow:auto; }
+.helper-steps { list-style:none; margin:0; padding:4px 12px 8px; display:flex; flex-direction:column; gap:3px; font-size:12.5px; }
+.helper-steps li { display:flex; align-items:center; gap:7px; min-width:0; color:var(--muted); }
+.helper-steps li > span:not(.spin) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.helper-steps li.error { color:var(--red); }
+.helper-steps svg.i { width:13px; height:13px; flex:none; }
+.helper-report { border-top:1px solid var(--border); padding:10px 12px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; max-height:360px; overflow:auto; }
+#modelSelectMenu button small { margin-left:auto; padding-left:10px; font-size:11px; white-space:nowrap; }
+/* chat helper agents */
+.agent-sub { margin:6px 0 2px; padding-left:10px; border-left:2px solid var(--border); display:flex; flex-direction:column; gap:4px; }
+.agent-sub .step { font-size:12.5px; }
+.agent-report { margin-top:6px; }
+.agent-report summary { cursor:pointer; color:var(--muted); font-size:12.5px; }
+.agent-report .preview { white-space:pre-wrap; max-height:280px; overflow:auto; margin-top:4px; }
+/* coding session: the reply box stays at the bottom of the window, however short the session */
+#view.cs-view { min-height:100%; display:flex; flex-direction:column; padding-bottom:0; }
+#view.cs-view > .cs-body { flex:1 0 auto; }
+/* grouped on/off rows (model connection form) */
+.toggle-list { margin-top:16px; border:1px solid var(--border); border-radius:12px; overflow:hidden; }
+.toggle-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 14px; font-size:14px; cursor:pointer; user-select:none; }
+.toggle-row + .toggle-row { border-top:1px solid var(--border); }
+.toggle-row:hover { background:var(--hover); }
+/* "only admins can add models" */
+.model-policy { display:flex; align-items:center; justify-content:space-between; gap:16px; margin:2px 0 14px; padding:12px 14px; border:1px solid var(--border); border-radius:12px; }
+.model-policy-text { flex:1; min-width:0; }
+.model-policy .lbl { font-weight:500; margin:0; }
+.model-policy .meta { margin-top:2px; }

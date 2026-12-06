@@ -55,7 +55,7 @@ async def generate_title(messages, user_id=None, connection=None):
         result = await agent.run_agent([
             {"role":"system","content":"Write a specific 3-7 word conversation title. Return only the title, without a Title: prefix."},
             {"role":"user","content":transcript}], settings={},web=False,think=False,use_mcp=False,budget=0,
-            user_id=user_id,usage_kind="title",connection=connection | {"max_tokens":1024,"reasoning_mode":"none"})
+            user_id=user_id,usage_kind="title",connection=connection | {"max_tokens":1024})
         title = result["content"]
     else:
         async with httpx.AsyncClient(timeout=60) as client:
@@ -86,10 +86,30 @@ async def update_title(chat, phase):
            chat["id"], chat["updated"])
 
 
+def plain_title(messages):
+    """A title without a model: the start of the first message."""
+    first = next((m for m in messages if m.get("role") == "user"), None)
+    content = first.get("content") if first else ""
+    if isinstance(content, list):
+        content = " ".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
+    text = " ".join(str(content or "").split())
+    return (text[:60].rsplit(" ", 1)[0] + "…" if len(text) > 60 else text) or None
+
+
 async def tick(now=None, remote_only=False):
+    from . import tasks
     now = time.time() if now is None else now
+    system_tasks = {}
     for chat in db.all("SELECT * FROM chats WHERE title_manual=0 AND "
                        "(title_initial=0 OR (updated<=? AND title_idle_updated<updated)) ORDER BY updated DESC", now - IDLE_SECONDS):
+        uid = chat["user_id"]
+        if uid not in system_tasks:
+            system_tasks[uid] = tasks.user_settings(uid).get("system_tasks", True)
+        if not system_tasks[uid]:
+            # System tasks are off: name the chat after its first message, once, and never ask a model.
+            if not chat["title_initial"] and chat["id"] not in active and (title := plain_title(chat["messages"])):
+                db.run("UPDATE chats SET title=?, title_initial=1 WHERE id=? AND title_manual=0 AND title_initial=0", title, chat["id"])
+            continue
         if remote_only and chat.get("connection_id") is None and not providers.system_model_set(chat["user_id"]):continue
         phase = title_phase(chat, now)
         if not phase or _retry_after.get(chat["id"], 0) > now:

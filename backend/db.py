@@ -117,8 +117,20 @@ def init():
         }.items():
             if name not in columns:
                 c.execute(f"ALTER TABLE chats ADD COLUMN {name} {definition}")
-        if "keep_loaded" not in {row[1] for row in c.execute("PRAGMA table_info(model_connections)")}:
-            c.execute("ALTER TABLE model_connections ADD COLUMN keep_loaded INTEGER NOT NULL DEFAULT 0")
+        columns = {row[1] for row in c.execute("PRAGMA table_info(model_connections)")}
+        for name, definition in {
+            "keep_loaded": "INTEGER NOT NULL DEFAULT 0",
+            "shared": "INTEGER NOT NULL DEFAULT 0",     # usable by every user; only admins edit it
+            "pool": "TEXT NOT NULL DEFAULT ''",         # connections in one pool serve the same models
+            "slots": "INTEGER NOT NULL DEFAULT 1",      # requests the server runs at once
+        }.items():
+            if name not in columns:
+                c.execute(f"ALTER TABLE model_connections ADD COLUMN {name} {definition}")
+        # Once: connections left on "Provider default" (setup's old default) move to "Automatic", which lets the
+        # thinking picker work on local servers and still sends nothing to cloud APIs.
+        if not c.execute("SELECT 1 FROM server_settings WHERE key='migrated_auto_reasoning'").fetchone():
+            c.execute("UPDATE model_connections SET reasoning_mode='auto' WHERE reasoning_mode='none' AND kind<>'anthropic'")
+            c.execute("INSERT INTO server_settings(key,data) VALUES('migrated_auto_reasoning','true')")
         if "model" not in {row[1] for row in c.execute("PRAGMA table_info(usage_events)")}:
             c.execute("ALTER TABLE usage_events ADD COLUMN model TEXT")
         c.commit()

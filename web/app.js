@@ -135,7 +135,26 @@ function showSetup() {
   $("setupProviders").innerHTML = SETUP_PROVIDERS.map(p => `<button type="button" role="radio" aria-checked="false" data-provider="${p.id}">${esc(p.label)}</button>`).join("");
   $("setupProviders").querySelectorAll("button").forEach(button => button.onclick = () => pickSetupProvider(button.dataset.provider));
   pickSetupProvider("lmstudio");
+  setup.managed = !S.connPolicy.can_add;
+  const step2 = $("setupForm").querySelector('section[data-step="2"]');
+  step2.querySelector("h1").textContent = setup.managed ? "Pick a model" : "Connect a model";
+  step2.querySelector("p").textContent = setup.managed ? "Your admin set up the models on this server. Pick the one new chats should use." : "encore needs a model server or API to run on. Pick where yours is.";
+  ["setupProviders", "setupBase", "setupKey", "setupConnect"].forEach(id => $(id).hidden = setup.managed);
+  if (setup.managed) loadManagedSetupModels();
   paintSetupOptions(); showSetupStep(0);
+}
+// Users who can't add connections choose from the shared ones.
+async function loadManagedSetupModels() {
+  $("setupHint").textContent = "Loading models…"; $("setupHint").className = "setup-hint";
+  const options = [];
+  for (const c of pickerConnections()) {
+    try { const { models } = await api(`/api/model-connections/${c.id}/models`); chatModels(models).sort((a, b) => a.localeCompare(b)).forEach(m => options.push([c, m])); } catch {}
+  }
+  setup.models = options.map(([, m]) => m);
+  $("setupModel").innerHTML = options.map(([c, m]) => `<option value="${c.id}\t${esc(m)}">${esc(m)} · ${esc(poolLabel(c))}</option>`).join("");
+  $("setupModel").hidden = !options.length;
+  $("setupHint").textContent = options.length ? "" : S.connections.length ? "Couldn't reach the shared models. Ask your admin to check them." : "Your admin hasn't added any models yet. Ask them to add one, then reload.";
+  if (setup.step === 2) $("setupNext").disabled = !options.length;
 }
 function paintSetupOptions() {
   $("setupOptions").querySelectorAll(".switch").forEach(button => {
@@ -167,7 +186,7 @@ function showSetupStep(step) {
   $("setupNext").textContent = step === 2 ? "Finish setup" : "Continue";
   $("setupNext").disabled = step === 2 && !setup.models.length;
   $("setupErr").textContent = "";
-  setTimeout(() => (step === 0 ? $("setupName") : step === 1 ? $("setupCustom") : $("setupBase")).focus());
+  setTimeout(() => (step === 0 ? $("setupName") : step === 1 ? $("setupCustom") : setup.managed ? $("setupModel") : $("setupBase")).focus());
 }
 $("setupBack").onclick = () => showSetupStep(Math.max(0, setup.step - 1));
 $("setupConnect").onclick = async () => {
@@ -179,7 +198,7 @@ $("setupConnect").onclick = async () => {
   $("setupHint").textContent = "Connecting…";
   try {
     const body = { name: provider.id === "other" ? new URL(base).host || "Model server" : provider.label, kind: provider.kind, base_url: base,
-                   api_key: key || null, reasoning_mode: provider.reasoning || "none", max_tokens: 4096 };
+                   api_key: key || null, reasoning_mode: provider.reasoning || (provider.kind === "anthropic" ? "none" : "auto"), max_tokens: 4096 };
     const saved = await api(setup.connectionId === null ? "/api/model-connections" : `/api/model-connections/${setup.connectionId}`,
                             { method: setup.connectionId === null ? "POST" : "PUT", body });
     setup.connectionId = saved.id;
@@ -203,8 +222,9 @@ $("setupForm").onsubmit = async (e) => {
   if (!setup.models.length) { $("setupErr").textContent = "Connect a model to finish setup"; return; }
   $("setupNext").disabled = true;
   try {
+    const [managedId, managedModel] = $("setupModel").value.split("\t");
     S.settings = await api("/api/onboarding", { body: { display_name: $("setupName").value.trim(), custom: $("setupCustom").value.trim(),
-      ...setup.prefs, connection_id: setup.connectionId, model: $("setupModel").value } });
+      ...setup.prefs, connection_id: setup.managed ? Number(managedId) : setup.connectionId, model: setup.managed ? managedModel : $("setupModel").value } });
     $("setup").hidden = true;
     await boot();
   } catch (err) { $("setupErr").textContent = err.message; $("setupNext").disabled = false; }
@@ -447,6 +467,7 @@ async function route() {
 function setView(v) {
   if (v !== "chat" && S.incognito) discardIncognito();
   S.view = v;
+  $("view").classList.remove("cs-view");
   $("composerWrap").hidden = v !== "chat" || modelUnavailable();
   $("modelBanner").hidden = true;
   $("navTasks").classList.toggle("active", v === "tasks" || v === "task");
@@ -687,6 +708,14 @@ function stepHtml(s) {
     const pv = !s.pending && s.preview && !s.error ? `<div class="preview">${esc(s.preview)}</div>` : "";
     return `<div class="step">${icon("plug")}<div class="what">${label}${pv}</div></div>`;
   }
+  if (s.type === "agent") {
+    const name = esc(s.title || s.task.slice(0, 80) || "a task");
+    const label = s.pending ? `<span class="shimmer">Agent working on ${name}</span>` : s.error ? `Agent failed on ${name}: ${esc(s.error)}` : `Agent finished ${name}`;
+    const meta = [s.endpoint && `on ${esc(s.endpoint)}`, !s.pending && s.stats && esc(s.stats)].filter(Boolean).join(" · ");
+    const inner = (s.steps || []).filter(x => x.type !== "memory").map(stepHtml).join("");
+    const report = s.report ? `<details class="agent-report"><summary>Result</summary><div class="preview">${esc(s.report)}</div></details>` : "";
+    return `<div class="step agent-step">${icon("brain")}<div class="what">${label}${meta ? ` <span class="faint">· ${meta}</span>` : ""}${inner ? `<div class="agent-sub">${inner}</div>` : ""}${report}</div></div>`;
+  }
   return `<div class="step">${icon("chev")}<div class="what"><span class="shimmer">Working…</span></div></div>`;
 }
 
@@ -719,10 +748,12 @@ function fillAssistant(wrap, m, live, opts = {}) {
     const nS = steps.filter(s => s.type === "search").length;
     const nP = steps.filter(s => s.type === "open" && !s.error).length;
     const nT = steps.filter(s => s.type === "mcp").length;
+    const nA = steps.filter(s => s.type === "agent").length;
     let summary;
     if (busy) {
       const p = steps.find(s => s.pending);
-      summary = `<span class="shimmer">${p ? (p.type === "search" ? "Searching the web" : p.type === "open" ? "Reading pages" : "Using tools")
+      const agents = steps.filter(s => s.type === "agent" && s.pending).length;
+      summary = `<span class="shimmer">${agents ? `${agents} agent${agents > 1 ? "s" : ""} working` : p ? (p.type === "search" ? "Searching the web" : p.type === "open" ? "Reading pages" : "Using tools")
         : steps.length ? (opts.taskMode ? "Working" : "Thinking") : "Thinking"}</span>`;
     } else {
       const bits = [];
@@ -730,6 +761,7 @@ function fillAssistant(wrap, m, live, opts = {}) {
       if (nS) bits.push(`${nS} search${nS > 1 ? "es" : ""}`);
       if (nP) bits.push(`read ${nP} page${nP > 1 ? "s" : ""}`);
       if (nT) bits.push(`${nT} tool call${nT > 1 ? "s" : ""}`);
+      if (nA) bits.push(`${nA} agent${nA > 1 ? "s" : ""}`);
       summary = bits.join(" · ") || "Activity";
     }
     let det = slot.querySelector("details");
@@ -988,9 +1020,30 @@ function selectedConnection() { return S.connections.find(connection => connecti
 function currentModel() { return selectedConnection() ? S.modelName || null : null; }
 S.connectionModels = {}; // connection id -> { status: "loading" | "ok" | "error", models: [] }
 // An endpoint's models, plus one already in use.
+// What different servers' names for one model share (as backend/pool.py model_key): LM Studio's
+// "qwen/qwen3.5-9b" and Ollama's "qwen3.5:9b" are the same model.
+const modelKey = name => name.trim().toLowerCase().split("/").pop().replace(/:latest$/, "").replace(/[\s:_]+/g, "-");
+// A connection's models, across its pool, each model once (the first name seen for it wins).
 function modelsFor(connection, extra) {
-  const listed = S.connectionModels[connection.id]?.models || [];
-  return [...new Set([...(extra ? [extra] : []), ...listed])];
+  const listed = [connection, ...poolMembers(connection).filter(m => m !== connection)].flatMap(m => S.connectionModels[m.id]?.models || []);
+  const byKey = new Map();
+  for (const name of [...(extra ? [extra] : []), ...listed]) if (!byKey.has(modelKey(name))) byKey.set(modelKey(name), name);
+  return [...byKey.values()].sort((a, b) => a === extra ? -1 : b === extra ? 1 : a.localeCompare(b));
+}
+// The servers a connection's requests can go to: its pool, or just itself.
+function poolMembers(connection) { return connection.pool ? S.connections.filter(c => poolKey(c) === poolKey(connection)) : [connection]; }
+// Each server in the pool with its own name for the model, or null where it isn't listed.
+function serversFor(connection, model) {
+  return poolMembers(connection).map(m => ({ server: m, name: (S.connectionModels[m.id]?.models || []).find(x => modelKey(x) === modelKey(model)) || null }));
+}
+function serversWith(connection, model) { return serversFor(connection, model).filter(x => x.name).length; }
+// Hover text: which servers in the pool have the model, and under what name.
+function poolModelTip(connection, model) {
+  const servers = serversFor(connection, model);
+  const has = servers.filter(x => x.name), missing = servers.filter(x => !x.name);
+  const unknown = x => S.connectionModels[x.server.id]?.status !== "ok";
+  return [model, "On: " + (has.map(x => x.server.name + (x.name !== model ? ` (as ${x.name})` : "")).join(", ") || "none"),
+    ...(missing.length ? ["Not on: " + missing.map(x => x.server.name + (unknown(x) ? " (couldn't list models)" : "")).join(", ")] : [])].join("\n");
 }
 // Ensure a connection has a model picked (default: first listed).
 async function ensureModelPicked() {
@@ -1018,24 +1071,68 @@ function ensureConnectionModels(force = false) {
   }));
 }
 async function loadModelConnections() {
-  try { S.connections = await api("/api/model-connections"); } catch { S.connections = []; }
+  const [connections, policy] = await Promise.all([api("/api/model-connections").catch(() => []), api("/api/connection-policy").catch(() => null)]);
+  S.connections = connections; if (policy) S.connPolicy = policy;
   S.connectionModels = {};
   renderModelMenu();
+  loadConnStatus();
+}
+// Live status of each connection (ready / busy / offline), the same for every user of the server.
+S.connStatus = {}; S.connPolicy = { admins_only: false, can_add: true };
+async function loadConnStatus() {
+  if (!S.connections.length) return;
+  try { S.connStatus = await api("/api/model-connections/status"); } catch { return; }
+  paintConnStatus();
+}
+const STATUS_LABEL = { ready: "Ready", busy: "Busy", offline: "Offline", unknown: "Checking" };
+function connStatusText(st) {
+  if (!st) return "";
+  const parts = [STATUS_LABEL[st.status] || st.status];
+  if (st.status !== "offline" && st.status !== "unknown" && (st.in_use || st.capacity > 1)) parts.push(`${st.in_use}/${st.capacity} in use`);
+  if (st.members > 1) parts.push(`${st.members_up}/${st.members} servers up`);
+  if (st.status === "offline" && st.error) parts.push(st.error);
+  return parts.join(" · ");
+}
+function connStatusHtml(st) { return st ? `<span class="conn-status ${esc(st.status)}" title="${esc(connStatusText(st))}"><i></i>${esc(connStatusText(st))}</span>` : ""; }
+function paintConnStatus() {
+  const sel = $("modelSelector"), st = S.connStatus[S.connectionId];
+  sel.dataset.status = st?.status || "";
+  if (st && selectedConnection()) sel.title = `${sel.querySelector("span").textContent} · ${poolLabel(selectedConnection())} · ${connStatusText(st)}`;
+  if ($("modelSelectMenu").matches(":popover-open")) renderModelMenu();
+  document.querySelectorAll("[data-api-model]").forEach(card => {
+    const slot = card.querySelector(".conn-status-slot"); if (slot) setHTML(slot, connStatusHtml(S.connStatus[card.dataset.apiModel]));
+  });
+}
+// Connections in one pool share models, so the picker shows the pool once (its first member stands for it).
+const poolKey = c => c.pool ? `${c.shared ? "shared" : "own"}:${c.pool}` : `id:${c.id}`;
+const poolLabel = c => c.pool || c.name;
+function pickerConnections() {
+  const seen = new Set();
+  return S.connections.filter(c => { const k = poolKey(c); if (seen.has(k)) return false; seen.add(k); return true; });
 }
 function renderModelMenu() {
-  const option = (connection, model, label, selected) => `<button ${connection === "local" ? 'id="defaultModelOption"' : ""} data-connection="${connection}" ${model ? `data-model="${esc(model)}"` : ""} role="menuitemradio" aria-checked="${selected}" title="${esc(label)}"><span>${esc(label)}</span>${selected ? icon("check") : ""}</button>`;
+  const option = (connection, model, label, selected, note = "", tip = "") => `<button ${connection === "local" ? 'id="defaultModelOption"' : ""} data-connection="${connection}" ${model ? `data-model="${esc(model)}"` : ""} role="menuitemradio" aria-checked="${selected}" title="${esc(tip || label + (note ? " · " + note : ""))}"><span>${esc(label)}</span>${note ? `<small class="faint">${esc(note)}</small>` : ""}${selected ? icon("check") : ""}</button>`;
   const active = currentModel();
-  $("modelSelectMenu").innerHTML = (localAvailable() ? option("local", null, "Qwen4-35B-A3B", S.connectionId === null) : "") + S.connections.map(connection => {
-    const state = S.connectionModels[connection.id]?.status;
+  const shown = pickerConnections();
+  const selectedKey = selectedConnection() && poolKey(selectedConnection());
+  $("modelSelectMenu").innerHTML = (localAvailable() ? option("local", null, "Qwen4-35B-A3B", S.connectionId === null) : "") + shown.map(c => {
+    // A pooled pick shows under its pool's entry, whichever member was saved.
+    const connection = selectedKey && poolKey(c) === selectedKey ? selectedConnection() : c;
+    const members = poolMembers(connection);
+    const states = members.map(m => S.connectionModels[m.id]?.status);
     const models = modelsFor(connection, connection.id === S.connectionId ? active : null);
-    const note = state === "loading" ? "Loading models…" : state === "error" ? "Couldn't list models" : state === "ok" && !models.length ? "No models found" : "";
-    return `<div class="model-menu-group" role="presentation">${esc(connection.name)}${note ? ` <small>· ${note}</small>` : ""}</div>` +
-      models.map(model => option(connection.id, model, model, connection.id === S.connectionId && model === active)).join("");
+    const note = !models.length && states.includes("loading") ? "Loading models…" : states.every(x => x === "error") ? "Couldn't list models" : states.every(x => x === "ok") && !models.length ? "No models found" : "";
+    const st = S.connStatus[connection.id];
+    const servers = members.length > 1 ? `${members.length} servers` : "";
+    return `<div class="model-menu-group" role="presentation">${st ? `<span class="conn-dot ${esc(st.status)}" title="${esc(connStatusText(st))}"></span>` : ""}${esc(poolLabel(connection))}${[servers, note || (st && st.status !== "ready" ? connStatusText(st) : "")].filter(Boolean).map(t => ` <small>· ${esc(t)}</small>`).join("")}</div>` +
+      models.map(model => { const n = members.length > 1 ? serversWith(connection, model) : 0;
+        return option(connection.id, model, model, connection.id === S.connectionId && model === active, n ? `on ${n} of ${members.length}` : "", n ? poolModelTip(connection, model) : ""); }).join("");
   }).join("");
   const connection = selectedConnection();
   const label = connection ? active || "Choose model" : S.connectionId ? "Unavailable" : localAvailable() ? "Qwen4" : "Choose model";
   $("modelSelector").querySelector("span").textContent = label;
-  $("modelSelector").title = connection ? `${label} · ${connection.name}` : "Choose model";
+  $("modelSelector").title = connection ? `${label} · ${poolLabel(connection)}` : "Choose model";
+  $("modelSelector").dataset.status = (connection && S.connStatus[connection.id]?.status) || "";
   $("modelSelector").setAttribute("aria-label", connection ? `Choose model: ${label}` : "Choose model");
 }
 function selectConnection(id, model = null) {
@@ -1162,7 +1259,7 @@ function updateComposer() {
   $("composerProgress").hidden = !busy;
   paintGenerationLabel(S.generationPhase);
   $("send").setAttribute("aria-label", busy ? "Stop generating" : "Send message");
-  const supportsReasoning = !selectedConnection() || selectedConnection().reasoning_mode !== "none";
+  const supportsReasoning = !selectedConnection() || selectedConnection().thinking !== false;
   $("thinkToggle").disabled = busy || !supportsReasoning;
   $("modelSelector").disabled = busy;
   updateStatus();
@@ -1181,7 +1278,7 @@ function updateComposer() {
   $("thinkToggle").classList.toggle("on", prefs.think && supportsReasoning);
   const levelIndex = REASONING_LEVELS.indexOf(prefs.reasoning_level);
   $("thinkLevelLabel").textContent = prefs.think && supportsReasoning ? REASONING_NAMES[levelIndex] : "Think";
-  $("thinkToggle").title = supportsReasoning ? `Reasoning: ${REASONING_NAMES[levelIndex]}` : "Reasoning controls are disabled for this API connection";
+  $("thinkToggle").title = supportsReasoning ? `Reasoning: ${REASONING_NAMES[levelIndex]}` : "The server decides how much this model thinks. To choose here, set Reasoning controls to Automatic in Settings → Models.";
   $("reasoningSlider").value = levelIndex;
   $("reasoningSlider").setAttribute("aria-valuetext", REASONING_NAMES[levelIndex]);
   $("reasoningRail").style.setProperty("--effort-index", levelIndex);
@@ -1281,7 +1378,7 @@ async function streamReply(body, applyLocal) {
   fillAssistant(wrap, m, true);
   scrollDown(true);
 
-  S.generationPhase = prefs.think && (!selectedConnection() || selectedConnection().reasoning_mode !== "none") ? "Thinking it through…" : "Working on it…";
+  S.generationPhase = prefs.think && (!selectedConnection() || selectedConnection().thinking !== false) ? "Thinking it through…" : "Working on it…";
   const ctrl = S.controller = new AbortController(); updateComposer();
   let retryRequested = false;
   const retry = document.createElement("button");
@@ -1449,12 +1546,19 @@ function optionToggles(o) {
     <select class="field form-model-select" data-model-connection aria-label="Model">${modelSelectOptions(o)}</select>
     <label class="form-reasoning"><span>Reasoning <output data-reasoning-name>${REASONING_NAMES[index]}</output></span><input data-reasoning type="range" min="0" max="3" step="1" value="${index}" aria-label="Reasoning level" aria-valuetext="${REASONING_NAMES[index]}"></label>`;
 }
-// <option>s grouped by connection; values are "local" or JSON [connectionId, model].
+// <option>s grouped by connection, a pool once; values are "local" or JSON [connectionId, model].
 function modelSelectOptions(o) {
-  const chosen = () => o.model;
-  return (localAvailable() || o.connection_id == null ? `<option value="local" ${o.connection_id == null ? "selected" : ""}>${localAvailable() ? "Qwen4 (local)" : "Choose a model"}</option>` : "") + S.connections.map(c =>
-    `<optgroup label="${esc(c.name)}">${modelsFor(c, c.id === o.connection_id ? chosen(c) : null).map(model =>
-      `<option value="${esc(JSON.stringify([c.id, model]))}" ${c.id === o.connection_id && model === chosen(c) ? "selected" : ""}>${esc(model)}</option>`).join("")}</optgroup>`).join("");
+  const picked = S.connections.find(c => c.id === o.connection_id);
+  return (localAvailable() || o.connection_id == null ? `<option value="local" ${o.connection_id == null ? "selected" : ""}>${localAvailable() ? "Qwen4 (local)" : "Choose a model"}</option>` : "") + pickerConnections().map(first => {
+    // A pooled pick stays under its pool's group, whichever member was saved.
+    const c = picked && poolKey(picked) === poolKey(first) ? picked : first;
+    const members = poolMembers(c);
+    const label = members.length > 1 ? `${poolLabel(c)} (pool of ${members.length})` : poolLabel(c);
+    return `<optgroup label="${esc(label)}">${modelsFor(c, c.id === o.connection_id ? o.model : null).map(model => {
+      const n = members.length > 1 ? serversWith(c, model) : 0;
+      return `<option value="${esc(JSON.stringify([c.id, model]))}" ${n ? `title="${esc(poolModelTip(c, model))}"` : ""} ${c.id === o.connection_id && model === o.model ? "selected" : ""}>${esc(model)}${n ? ` · on ${n} of ${members.length}` : ""}</option>`;
+    }).join("")}</optgroup>`;
+  }).join("");
 }
 function wireToggles(root, o) {
   const model = root.querySelector("[data-model-connection]");
@@ -1465,7 +1569,8 @@ function wireToggles(root, o) {
       syncReasoning();
     };
     ensureConnectionModels().then(() => {
-      if (o.connection_id != null && !o.model) o.model = S.connectionModels[o.connection_id]?.models[0] || null;
+      const picked = S.connections.find(c => c.id === o.connection_id);
+      if (picked && !o.model) o.model = modelsFor(picked)[0] || null;
       if (model.isConnected) model.innerHTML = modelSelectOptions(o);
     });
   }
@@ -1475,14 +1580,14 @@ function wireToggles(root, o) {
     const connection = S.connections.find(c => c.id === o.connection_id);
     if (levelSelect) {
       // "Provider default": encore sends no thinking switch, so the server decides (llama.cpp: its --reasoning flag).
-      const fixed = !!connection && connection.reasoning_mode === "none";
+      const fixed = !!connection && connection.thinking === false;
       levelSelect.disabled = fixed;
       levelSelect.closest("label").title = fixed ? `Thinking is set by the server for ${connection.name}. To control it here, set Reasoning controls on this connection in Settings → Models.` : "Thinking";
       levelSelect.options[0].textContent = fixed ? "Default" : "Off";
       if (fixed) levelSelect.value = "off"; else levelSelect.value = o.reasoning_level || "off";
     }
     if (!slider) return;
-    slider.disabled = !!connection && connection.reasoning_mode === "none";
+    slider.disabled = !!connection && connection.thinking === false;
     root.querySelector("[data-reasoning-name]").textContent = slider.disabled ? "Provider default" : REASONING_NAMES[Number(slider.value)];
   }
   syncReasoning();
@@ -1754,16 +1859,42 @@ function showTab(tab) {
 }
 
 async function modelsTab(panel) {
-  panel.innerHTML = `<div class="sec"><div class="line"><span class="lbl">API models</span><button class="btn sm" id="addApiModel">Add connection</button></div></div><div id="apiModelForm"></div><div id="apiModelList"></div>`;
+  panel.innerHTML = `<div class="sec"><div class="line"><span class="lbl">API models</span><button class="btn sm" id="addApiModel" hidden>Add connection</button></div><div class="sub" id="apiModelPolicyNote"></div></div><div id="apiModelPolicy"></div><div id="apiModelForm"></div><div id="apiModelList"></div>`;
   $("addApiModel").onclick = () => apiModelForm();
   await loadModelConnections();
   if (curTab !== "models") return;
+  renderModelPolicy();
   renderApiModelList();
+}
+// A labelled on/off switch row, for grouping in a .toggle-list.
+function toggleRow(id, label, on) {
+  return `<div class="toggle-row"><span id="${id}Label">${esc(label)}</span><button type="button" class="switch ${on ? "on" : ""}" id="${id}" role="switch" aria-checked="${!!on}" aria-labelledby="${id}Label"></button></div>`;
+}
+function wireToggleRows(root) {
+  root.querySelectorAll(".toggle-row").forEach(row => {
+    const sw = row.querySelector(".switch");
+    row.onclick = () => { const on = !sw.classList.contains("on"); sw.classList.toggle("on", on); sw.setAttribute("aria-checked", String(on)); };
+  });
+}
+const isOn = id => !!$(id)?.classList.contains("on");
+function renderModelPolicy() {
+  const admin = !!S.user?.is_admin, policy = S.connPolicy;
+  $("addApiModel").hidden = !policy.can_add;
+  $("apiModelPolicyNote").textContent = policy.admins_only && !admin ? "Your admin manages the models on this server."
+    : "Put connections that serve the same models in one pool, such as one per GPU or computer, and requests go to whichever is least busy.";
+  if (!admin) { $("apiModelPolicy").replaceChildren(); return; }
+  $("apiModelPolicy").innerHTML = `<div class="model-policy"><div class="model-policy-text"><div class="lbl" id="policyLabel">Only admins can add models</div><div class="meta">${policy.admins_only ? "Everyone else uses your shared models" : "Everyone can add their own models"}</div></div><button type="button" class="switch ${policy.admins_only ? "on" : ""}" role="switch" aria-checked="${policy.admins_only}" aria-labelledby="policyLabel" id="policySwitch"></button></div>`;
+  $("policySwitch").onclick = async () => {
+    $("policySwitch").disabled = true;
+    try { S.connPolicy = await api("/api/connection-policy", { method: "PUT", body: { admins_only: !policy.admins_only } }); await loadModelConnections(); }
+    catch (err) { toast(err.message); }
+    if (curTab === "models") { renderModelPolicy(); renderApiModelList(); }
+  };
 }
 function renderApiModelList() {
   const list = $("apiModelList"); if (!list) return;
   const names = { openai:"OpenAI-compatible", llama:"llama.cpp / Ollama", anthropic:"Anthropic Messages" };
-  list.innerHTML = S.connections.map(connection => `<div class="card api-model-card" data-api-model="${connection.id}"><div class="row"><div class="grow"><strong>${esc(connection.name)}</strong><div class="meta">${esc(names[connection.kind])} · ${esc(connection.base_url)}</div></div></div><div class="api-model-actions"><button class="pill" data-action="use" ${S.controller ? "disabled" : ""}>${S.connectionId === connection.id ? "Selected" : "Use"}</button><button class="pill" data-action="test">Test</button><button class="icon-btn" data-action="edit" title="Edit connection" aria-label="Edit connection">${icon("edit")}</button><button class="icon-btn" data-action="delete" title="Remove connection" aria-label="Remove connection" ${S.controller && S.connectionId === connection.id ? "disabled" : ""}>${icon("trash")}</button></div><div class="meta api-model-status" role="status"></div></div>`).join("") || '<div class="empty-note">No API connections yet.</div>';
+  list.innerHTML = S.connections.map(connection => `<div class="card api-model-card" data-api-model="${connection.id}"><div class="row"><div class="grow"><strong>${esc(connection.name)}</strong>${connection.shared ? ' <span class="tag">Shared</span>' : ""}${connection.pool ? ` <span class="tag" title="Pool">${esc(connection.pool)}</span>` : ""}<div class="meta">${esc(names[connection.kind])}${connection.base_url ? ` · ${esc(connection.base_url)}` : ""}</div><div class="meta conn-status-slot">${connStatusHtml(S.connStatus[connection.id])}</div></div></div><div class="api-model-actions"><button class="pill" data-action="use" ${S.controller ? "disabled" : ""}>${S.connectionId === connection.id ? "Selected" : "Use"}</button><button class="pill" data-action="test">Test</button>${connection.editable ? `<button class="icon-btn" data-action="edit" title="Edit connection" aria-label="Edit connection">${icon("edit")}</button><button class="icon-btn" data-action="delete" title="Remove connection" aria-label="Remove connection" ${S.controller && S.connectionId === connection.id ? "disabled" : ""}>${icon("trash")}</button>` : ""}</div><div class="meta api-model-status" role="status"></div></div>`).join("") || `<div class="empty-note">${S.connPolicy.can_add ? "No API connections yet." : "Your admin hasn't added any models yet."}</div>`;
   list.querySelectorAll("[data-action]").forEach(button => button.onclick = async () => {
     const card = button.closest("[data-api-model]"), connection = S.connections.find(c => c.id === Number(card.dataset.apiModel));
     const action = button.dataset.action;
@@ -1799,19 +1930,20 @@ function apiModelForm(connection = null) {
     panel = document.createElement("div"); panel.className = "api-model-edit";
     card.classList.add("editing"); card.appendChild(panel);
   }
-  panel.innerHTML = `<form class="${card ? "" : "card "}api-model-form" id="apiModelSaveForm"><label for="apiModelName">Name</label><input class="field" id="apiModelName" maxlength="80" value="${esc(connection?.name || "")}" placeholder="My API model" required><label for="apiModelKind">API type</label><select class="field" id="apiModelKind"><option value="openai">OpenAI-compatible</option><option value="llama">llama.cpp / Ollama</option><option value="anthropic">Anthropic Messages</option></select><label for="apiModelBase">Base URL</label><input class="field" id="apiModelBase" value="${esc(connection?.base_url || "https://api.openai.com/v1")}" type="url" required><label for="apiModelKey">API key</label><input class="field" id="apiModelKey" type="password" autocomplete="new-password" placeholder="${connection?.has_key ? "Saved key · leave blank to keep" : "Optional for local endpoints"}"><div class="api-model-grid"><div><label for="apiModelReasoning">Reasoning controls</label><select class="field" id="apiModelReasoning"><option value="none">Provider default</option><option value="openai">OpenAI effort</option><option value="llama">llama.cpp thinking</option><option value="anthropic_adaptive">Claude adaptive</option><option value="anthropic_budget">Claude thinking budget</option></select></div><div><label for="apiModelTokens">Max output tokens</label><input class="field" id="apiModelTokens" type="number" min="128" max="131072" value="${connection?.max_tokens || 4096}" required></div></div><label class="keep-loaded"><input type="checkbox" id="apiModelKeepLoaded" ${connection?.keep_loaded ? "checked" : ""}><span><b>Keep model loaded</b><small>Ask the server not to unload the model when it's idle (LM Studio, Ollama). Other models can still replace it.</small></span></label><div class="row" style="margin-top:16px"><button class="btn sm" id="saveApiModel">Save</button><button class="btn ghost sm" type="button" id="cancelApiModel">Cancel</button></div><div class="err" id="apiModelError" role="status"></div></form>`;
+  panel.innerHTML = `<form class="${card ? "" : "card "}api-model-form" id="apiModelSaveForm"><label for="apiModelName">Name</label><input class="field" id="apiModelName" maxlength="80" value="${esc(connection?.name || "")}" placeholder="My API model" required><label for="apiModelKind">API type</label><select class="field" id="apiModelKind"><option value="openai">OpenAI-compatible</option><option value="llama">llama.cpp / Ollama</option><option value="anthropic">Anthropic Messages</option></select><label for="apiModelBase">Base URL</label><input class="field" id="apiModelBase" value="${esc(connection?.base_url || "https://api.openai.com/v1")}" type="url" required><label for="apiModelKey">API key</label><input class="field" id="apiModelKey" type="password" autocomplete="new-password" placeholder="${connection?.has_key ? "Saved key · leave blank to keep" : "Optional for local endpoints"}"><div class="api-model-grid"><div><label for="apiModelReasoning">Reasoning controls</label><select class="field" id="apiModelReasoning"><option value="auto">Automatic</option><option value="none">Server decides (no control here)</option><option value="openai">OpenAI effort (LM Studio, Ollama)</option><option value="llama">llama.cpp thinking</option><option value="anthropic_adaptive">Claude adaptive</option><option value="anthropic_budget">Claude thinking budget</option></select></div><div><label for="apiModelTokens">Max output tokens</label><input class="field" id="apiModelTokens" type="number" min="128" max="131072" value="${connection?.max_tokens || 4096}" required></div></div><div class="api-model-grid"><div><label for="apiModelPool">Pool <small class="faint">optional</small></label><input class="field" id="apiModelPool" maxlength="60" value="${esc(connection?.pool || "")}" placeholder="e.g. my-gpus" list="apiModelPools" autocomplete="off"><datalist id="apiModelPools">${[...new Set(S.connections.filter(c => c.editable && c.pool).map(c => c.pool))].map(n => `<option value="${esc(n)}">`).join("")}</datalist></div><div><label for="apiModelSlots">Parallel requests</label><input class="field" id="apiModelSlots" type="number" min="1" max="256" value="${connection?.slots || 1}" required></div></div><small class="faint field-help">Give connections to different machines or GPUs the same pool name to use them as one: each request goes to the least busy server that has the chosen model. Parallel requests is how many the server runs at once (llama.cpp reports this itself).</small><div class="toggle-list">${toggleRow("apiModelKeepLoaded", "Keep model loaded", connection?.keep_loaded)}${S.user?.is_admin ? toggleRow("apiModelShared", "Share with everyone", connection ? connection.shared : S.connPolicy.admins_only) : ""}</div><div class="row" style="margin-top:16px"><button class="btn sm" id="saveApiModel">Save</button><button class="btn ghost sm" type="button" id="cancelApiModel">Cancel</button></div><div class="err" id="apiModelError" role="status"></div></form>`;
   $("apiModelKind").value = connection?.kind || "openai";
-  $("apiModelReasoning").value = connection?.reasoning_mode || "none";
+  $("apiModelReasoning").value = connection?.reasoning_mode || ((connection?.kind || "openai") === "anthropic" ? "none" : "auto");
   const defaults = { openai:"https://api.openai.com/v1", llama:"http://127.0.0.1:11434/v1", anthropic:"https://api.anthropic.com/v1" };
   $("apiModelKind").onchange = () => {
     if (!connection || Object.values(defaults).includes($("apiModelBase").value)) $("apiModelBase").value = defaults[$("apiModelKind").value];
-    $("apiModelReasoning").value = "none";
+    $("apiModelReasoning").value = $("apiModelKind").value === "anthropic" ? "none" : "auto";
   };
+  wireToggleRows(panel);
   $("cancelApiModel").onclick = closeApiModelForms;
   $("apiModelSaveForm").onsubmit = async event => {
     event.preventDefault(); $("saveApiModel").disabled = true;
     try {
-      const body = { name:$("apiModelName").value.trim(), kind:$("apiModelKind").value, base_url:$("apiModelBase").value.trim(), api_key:$("apiModelKey").value || null, reasoning_mode:$("apiModelReasoning").value, max_tokens:Number($("apiModelTokens").value), keep_loaded:$("apiModelKeepLoaded").checked };
+      const body = { name:$("apiModelName").value.trim(), kind:$("apiModelKind").value, base_url:$("apiModelBase").value.trim(), api_key:$("apiModelKey").value || null, reasoning_mode:$("apiModelReasoning").value, max_tokens:Number($("apiModelTokens").value), keep_loaded:isOn("apiModelKeepLoaded"), pool:$("apiModelPool").value.trim(), slots:Number($("apiModelSlots").value) || 1, shared:isOn("apiModelShared") };
       await api("/api/model-connections" + (connection ? "/"+connection.id : ""), { method:connection ? "PUT" : "POST", body });
       if (!panel.isConnected) { await loadModelConnections(); return; }
       closeApiModelForms(); await loadModelConnections(); renderApiModelList(); updateComposer();
@@ -1832,7 +1964,7 @@ async function aboutTab(panel) {
     const row = (label, value) => `<dt>${esc(label)}</dt><dd>${esc(value ?? "Unavailable")}</dd>`;
     const age = server.uptime_seconds;
     const uptime = age >= 86400 ? `${Math.floor(age/86400)}d ${Math.floor(age%86400/3600)}h` : age >= 3600 ? `${Math.floor(age/3600)}h ${Math.floor(age%3600/60)}m` : `${Math.floor(age/60)}m ${age%60}s`;
-    $("aboutDetails").innerHTML = `<section class="about-section"><h3>Model</h3><dl class="about-rows">${row("Model", currentModel() || "None selected")}${row("Connection", connection?.name || "None")}${connection ? row("Endpoint", connection.base_url) : ""}${row("Saved connections", nf(S.connections.length))}</dl></section><section class="about-section"><h3>System</h3><dl class="about-rows">${row("Operating system", system.os)}${row("Architecture", system.architecture)}${row("Processor", system.processor)}${row("CPU cores", `${system.physical_cores ?? "—"} physical / ${system.logical_cores ?? "—"} logical`)}${row("Memory", `${Number(system.ram_total).toFixed(1)} GB`)}${row("GPU", system.gpu?.name)}${system.gpu ? row("GPU memory", `${Number(system.gpu.mem_total).toFixed(1)} GB`) : ""}</dl></section><section class="about-section"><h3>Runtime</h3><dl class="about-rows">${row("Python", server.python)}${row("FastAPI", server.fastapi)}${row("Server uptime", uptime)}${row("App mode", matchMedia("(display-mode: standalone)").matches || navigator.standalone === true ? "Installed app" : "Browser")}${row("Connection", window.isSecureContext ? "Secure context" : "HTTP")}</dl></section>`;
+    $("aboutDetails").innerHTML = `<section class="about-section"><h3>Model</h3><dl class="about-rows">${row("Model", currentModel() || "None selected")}${row("Connection", connection?.name || "None")}${connection?.base_url ? row("Endpoint", connection.base_url) : ""}${connection?.pool ? row("Pool", connection.pool) : ""}${row("Saved connections", nf(S.connections.length))}</dl></section><section class="about-section"><h3>System</h3><dl class="about-rows">${row("Operating system", system.os)}${row("Architecture", system.architecture)}${row("Processor", system.processor)}${row("CPU cores", `${system.physical_cores ?? "—"} physical / ${system.logical_cores ?? "—"} logical`)}${row("Memory", `${Number(system.ram_total).toFixed(1)} GB`)}${row("GPU", system.gpu?.name)}${system.gpu ? row("GPU memory", `${Number(system.gpu.mem_total).toFixed(1)} GB`) : ""}</dl></section><section class="about-section"><h3>Runtime</h3><dl class="about-rows">${row("Python", server.python)}${row("FastAPI", server.fastapi)}${row("Server uptime", uptime)}${row("App mode", matchMedia("(display-mode: standalone)").matches || navigator.standalone === true ? "Installed app" : "Browser")}${row("Connection", window.isSecureContext ? "Secure context" : "HTTP")}</dl></section>`;
   } catch (err) { if (curTab === "about") $("aboutDetails").textContent = err.message; }
 }
 
@@ -1933,7 +2065,8 @@ function generalTab(p) {
       <div class="seg" id="themeSeg">${["system", "dark", "light"].map(v => `<button data-v="${v}" class="${prefs.theme === v ? "on" : ""}">${v[0].toUpperCase() + v.slice(1)}</button>`).join("")}</div></div></div>
     <div class="sec"><label for="displayNamePref">Display name</label><input class="field" id="displayNamePref" maxlength="64" placeholder="${esc(S.user.username)}" value="${esc(S.settings.display_name || "")}" autocomplete="nickname"></div>
     <div class="sec"><div class="line"><label for="defaultModelPref">Default model</label><select class="field preference-select form-model-select" id="defaultModelPref">${modelSelectOptions({ connection_id: S.settings.default_connection_id, model: S.settings.default_model })}</select></div></div>
-    <div class="sec"><div class="line"><div><label for="systemModelPref">System model</label><div class="sub" style="margin:0">Writes chat titles and suggestions</div></div><select class="field preference-select form-model-select" id="systemModelPref"></select></div></div>
+    <div class="sec"><div class="line"><div><span class="lbl" id="systemTasksPrefLabel">System tasks</span><div class="sub" style="margin:0">Let a model write chat titles and suggestions in the background. When off, chats are named after your first message.</div></div><button class="switch ${S.settings.system_tasks !== false ? "on" : ""}" id="systemTasksPref" role="switch" aria-checked="${S.settings.system_tasks !== false}" aria-labelledby="systemTasksPrefLabel"></button></div></div>
+    <div class="sec" id="systemModelSec" ${S.settings.system_tasks === false ? "hidden" : ""}><div class="line"><div><label for="systemModelPref">System model</label><div class="sub" style="margin:0">Writes chat titles and suggestions</div></div><select class="field preference-select form-model-select" id="systemModelPref"></select></div></div>
     <div class="sec"><div class="line"><label for="defaultReasoningPref">Default reasoning</label><select class="field preference-select" id="defaultReasoningPref">${REASONING_LEVELS.map((level,i) => `<option value="${level}" ${level === (S.settings.default_reasoning || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></div></div>
     <div class="sec"><span class="lbl">Default tools</span>${[["defaultWebPref","default_web","Search"],["defaultAppsPref","default_apps","Apps"]].map(([id,key,label]) => `<div class="line preference-line"><span id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div>`).join("")}</div>
     ${[["autoScrollPref","auto_scroll","Auto-scroll to new messages"],["suggestionsPref","suggestions_enabled","Personalized suggestions"],["metricsPref","show_metrics","Show system metrics (CPU, RAM, GPU)"]].map(([id,key,label]) => `<div class="sec"><div class="line"><span class="lbl" id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div></div>`).join("")}
@@ -1978,7 +2111,7 @@ function generalTab(p) {
       finally { input.value = S.settings[key] || (key === "time_format" ? "system" : key === "default_reasoning" ? "off" : ""); input.disabled = false; }
     };
   }
-  for (const [id, key] of [["defaultWebPref","default_web"],["defaultAppsPref","default_apps"],["autoScrollPref","auto_scroll"],["suggestionsPref","suggestions_enabled"],["metricsPref","show_metrics"]]) {
+  for (const [id, key] of [["defaultWebPref","default_web"],["defaultAppsPref","default_apps"],["autoScrollPref","auto_scroll"],["suggestionsPref","suggestions_enabled"],["metricsPref","show_metrics"],["systemTasksPref","system_tasks"]]) {
     const button = $(id);
     button.onclick = async () => {
       button.disabled = true;
@@ -1986,9 +2119,17 @@ function generalTab(p) {
       button.classList.toggle("on", enabled); button.setAttribute("aria-checked", String(enabled));
       try { await persistGeneralPreference(key, enabled); }
       catch (err) { toast(err.message); }
-      finally { button.classList.toggle("on", S.settings[key] !== false); button.setAttribute("aria-checked", String(S.settings[key] !== false)); button.disabled = false; }
+      finally { button.classList.toggle("on", S.settings[key] !== false); button.setAttribute("aria-checked", String(S.settings[key] !== false)); button.disabled = false; paintSystemTasks(); }
     };
   }
+  // Suggestions and the System model only matter while system tasks are on.
+  function paintSystemTasks() {
+    const on = S.settings.system_tasks !== false;
+    $("systemModelSec").hidden = !on;
+    $("suggestionsPref").disabled = !on;
+    $("suggestionsPref").title = on ? "" : "Turn on system tasks to get suggestions";
+  }
+  paintSystemTasks();
   const save = () => api("/api/settings", { method: "PUT", body: S.settings }).then(s => S.settings = s).catch(e => toast(e.message));
   $("customInstr").value = S.settings.custom || "";
   $("customInstr").onchange = () => { S.settings.custom = $("customInstr").value; save(); };
@@ -2261,6 +2402,7 @@ $("bannerLoad").onclick = () => changeModel(true);
 function askNotify() { if ("Notification" in window && Notification.permission === "default") Notification.requestPermission(); }
 
 async function health() {
+  loadConnStatus();
   let h;
   try { h = await api("/api/health"); } catch { S.health.model = "offline"; updateStatus(); return; }
   const previousControl = S.health.model_control;
@@ -2566,6 +2708,7 @@ async function browseFolder(d, path) {
 async function showCodeSession(id) {
   setView("code");
   const view = $("view"); view.style.height = "";
+  view.classList.add("cs-view");   // a full-height column, so the reply box sits at the bottom even on a short session
   S.code = { id, session: null, els: [], o: null, pending: new Set(), frame: 0 };
   view.innerHTML = `<div class="page-head"><a href="#agents" class="btn ghost sm">← Coding agents</a><span id="csStatus"></span></div>
     <h1 id="csTitle" class="cs-title"></h1><div class="meta cs-meta" id="csMeta"></div>
@@ -2707,8 +2850,9 @@ function renderCodeMsg(i) {
   while (parts.children.length > (m.parts || []).length) parts.lastElementChild.remove();
   const pendingApproval = (m.parts || []).some(p => p.status === "approval");
   const runningTool = (m.parts || []).some(p => p.type === "tool" && p.status === "running");
+  const helpers = (m.parts || []).filter(p => p.tool === "delegate" && p.status === "running").length;
   setHTML(el.querySelector(".cs-working"), live ? `<div class="meta working"><span class="spin"></span><span class="shimmer">${
-    pendingApproval ? "Waiting for your approval" : runningTool ? "Running on " + esc(s.device?.name || "the device") + "…" : "Thinking…"}</span></div>` : "");
+    pendingApproval ? "Waiting for your approval" : helpers ? `${helpers} helper${helpers === 1 ? "" : "s"} working…` : runningTool ? "Running on " + esc(s.device?.name || "the device") + "…" : "Thinking…"}</span></div>` : "");
   setHTML(el.querySelector(".cs-error"), m.error ? `<div class="reply-error" role="alert">${icon("alert")}<span>${esc(m.error)}</span></div>` :
     m.stopped ? `<div class="meta stopped-note">${icon("stop")} Stopped</div>` : "");
   const actions = el.querySelector(".msg-actions");
@@ -2757,6 +2901,7 @@ function codeStepLabel(st) {
     case "process": return [icon("term"), `${a.action === "stop" ? "Stopped" : a.action === "status" ? "Checked" : "Listed"} background process${a.handle ? ` <code>${esc(a.handle)}</code>` : "es"}`];
     case "web_search": return [icon("globe"), `${run ? "Searching" : "Searched"} the web for “${esc(a.query || "")}”`];
     case "open_url": return [icon("page"), `${run ? "Reading" : "Read"} <a href="${esc(st.url || a.url || "")}" target="_blank" rel="noopener">${esc(st.title || host(st.url || a.url || ""))}</a>`];
+    case "delegate": return [icon("brain"), `${run ? "Helper working on" : st.status === "done" ? "Helper finished" : "Helper"} <span class="faint">${esc(a.title || String(a.task || "").slice(0, 80))}</span>`];
     default: return [icon("plug"), esc(st.tool)];
   }
 }
@@ -2782,6 +2927,10 @@ function renderCodeStep(pe, st) {
   if (st.timed_out) meta.push(`<span class="del">timed out</span>`);
   if (st.status === "denied") meta.push(`<span class="del">denied</span>`);
   if (st.status === "stopped") meta.push(`stopped`);
+  if (st.tool === "delegate") {
+    if (st.calls) meta.push(`${st.calls} tool call${st.calls === 1 ? "" : "s"}`);
+    if (st.endpoint) meta.push(`<span title="Model server">${esc(st.endpoint)}</span>`);
+  }
   if (st.secs != null && st.status !== "running" && st.secs >= 0.5) meta.push(`${st.secs}s`);
   if (st.status === "running") meta.push(`<span class="spin"></span>`);
 
@@ -2790,6 +2939,9 @@ function renderCodeStep(pe, st) {
     if (st.tool === "write_file" && st.preview != null) bodyHtml = `<pre class="diff">${st.preview.split("\n").map(l => `<span class="add">+${esc(l)}</span>`).join("")}</pre>`;
     else if (st.tool === "edit_file") bodyHtml = `<pre class="diff">${(st.preview_old || "").split("\n").map(l => `<span class="del">-${esc(l)}</span>`).join("")}${(st.preview_new || "").split("\n").map(l => `<span class="add">+${esc(l)}</span>`).join("")}</pre>`;
     else if (st.tool === "run_command") bodyHtml = `<pre class="term">$ ${esc(st.args?.command || "")}${st.args?.cwd ? `\n# in ${esc(st.args.cwd)}` : ""}${st.args?.timeout ? `\n# timeout ${st.args.timeout}s` : ""}</pre>`;
+  } else if (st.tool === "delegate") {
+    const lines = (st.steps || []).map(sub => { const [ic, label] = codeStepLabel(sub); return `<li class="${esc(sub.status)}">${ic}<span>${label}</span>${sub.status === "running" ? '<span class="spin"></span>' : ""}</li>`; }).join("");
+    bodyHtml = `<div class="helper-task">${esc(st.args?.task || "")}</div>${lines ? `<ul class="helper-steps">${lines}</ul>` : ""}${st.report ? `<div class="helper-report">${esc(st.report)}</div>` : ""}`;
   } else if (st.diff) bodyHtml = diffHtml(st.diff);
   else if (st.tool === "run_command" || st.tool === "process") {
     const out = st.status === "running" ? st.live : st.output;
@@ -2807,7 +2959,7 @@ function renderCodeStep(pe, st) {
   if (setHTML(bodyEl, bodyHtml)) { const pre = bodyEl.querySelector("pre.term"); if (pre && st.status === "running") pre.scrollTop = pre.scrollHeight; }
   if (!pe._userToggled) {
     const smallDiff = st.diff && st.diff.split("\n").length <= 80;
-    det.open = !!bodyHtml && (st.status === "approval" || (st.status === "running" && st.tool === "run_command") || !!smallDiff || (st.status === "error" && st.tool === "run_command"));
+    det.open = !!bodyHtml && (st.status === "approval" || (st.status === "running" && (st.tool === "run_command" || st.tool === "delegate")) || !!smallDiff || (st.status === "error" && st.tool === "run_command"));
   }
   if (!bodyHtml) det.open = false;
 

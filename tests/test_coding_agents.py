@@ -135,7 +135,7 @@ class BusAndSessionTest(unittest.IsolatedAsyncioTestCase):
         cid = db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model) VALUES(1,'fake','openai','http://x/v1','m')")
         rounds = []
 
-        async def fake_stream(client, connection, body, local):
+        async def fake_stream(client, connection, body, local, **kwargs):
             rounds.append(body)
             if len(rounds) == 1:
                 yield {"choices": [{"delta": {"content": "Running it."}}]}

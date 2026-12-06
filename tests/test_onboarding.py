@@ -105,7 +105,7 @@ class ContextOverflowRetryTest(unittest.IsolatedAsyncioTestCase):
     async def run_with(self,failures):
         from backend import agent,providers,mcp_manager
         sent=[]
-        async def fake_stream(client,connection,body,local):
+        async def fake_stream(client,connection,body,local,**kwargs):
             sent.append([t['function']['name'] for t in body.get('tools',[])])
             if len(sent)<=failures:
                 raise RuntimeError('The API returned an error while generating a reply: The number of tokens to keep from the initial prompt is greater than the context length.')

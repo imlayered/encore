@@ -18,7 +18,8 @@ async def tick(remote_only=False):
         return
     for user in db.all("SELECT user_id, MAX(updated) latest FROM chats GROUP BY user_id"):
         uid = user["user_id"]
-        if not tasks.user_settings(uid).get("suggestions_enabled", True):
+        settings = tasks.user_settings(uid)
+        if not settings.get("suggestions_enabled", True) or not settings.get("system_tasks", True):
             continue
         if _retry_after.get(uid, 0) > now:
             continue
@@ -43,7 +44,7 @@ async def tick(remote_only=False):
                 result = await agent.run_agent([
                     {"role":"system","content":"Return only a JSON array of 4 useful next requests based on these chats. Each object must have title, description, and prompt strings. Do not repeat answered requests."},
                     {"role":"user","content":json.dumps(context)}],settings={},web=False,think=False,use_mcp=False,budget=0,
-                    user_id=uid,usage_kind="suggestions",connection=connection | {"max_tokens":3000,"reasoning_mode":"none"})
+                    user_id=uid,usage_kind="suggestions",connection=connection | {"max_tokens":3000})
                 text = result["content"].strip()
             else:
                 async with httpx.AsyncClient(timeout=60) as client:

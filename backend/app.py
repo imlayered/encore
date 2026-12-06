@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, auth, coder, db, devices, memory, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, auth, coder, db, devices, memory, pool, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -157,7 +157,7 @@ def put_settings(data: dict, u=Depends(current_user)):
         raise HTTPException(400, "Invalid time format")
     clean.update(display_name=str(data.get("display_name") or "").strip()[:64],
                  default_reasoning=reasoning, time_format=time_format)
-    for key in ("default_web", "default_apps", "auto_scroll", "suggestions_enabled", "show_metrics"):
+    for key in ("default_web", "default_apps", "auto_scroll", "suggestions_enabled", "show_metrics", "system_tasks"):
         if not isinstance(data.get(key), bool):
             raise HTTPException(400, f"{key} must be true or false")
         clean[key] = data[key]
@@ -176,7 +176,7 @@ def put_settings(data: dict, u=Depends(current_user)):
 def _default_model_fields(data, user_id):
     """The connection and model new chats start with."""
     cid, model = data.get("default_connection_id"), str(data.get("default_model") or "").strip()[:200]
-    if not isinstance(cid, int) or not db.one("SELECT 1 FROM model_connections WHERE id=? AND user_id=?", cid, user_id):
+    if not isinstance(cid, int) or not providers.find(cid, user_id):
         return {"default_connection_id": None, "default_model": ""}
     return {"default_connection_id": cid, "default_model": model}
 
@@ -195,7 +195,7 @@ class Onboarding(BaseModel):
 @app.post("/api/onboarding")
 def finish_onboarding(data: Onboarding, u=Depends(current_user)):
     """Finish guided setup; requires a model connection."""
-    if not db.one("SELECT 1 FROM model_connections WHERE id=? AND user_id=?", data.connection_id, u["id"]):
+    if not providers.find(data.connection_id, u["id"]):
         raise HTTPException(400, "Connect a model before finishing setup")
     if not data.model.strip():
         raise HTTPException(400, "Choose a model")
@@ -210,9 +210,12 @@ class ModelConnectionIn(BaseModel):
     kind: Literal["openai","llama","anthropic"]
     base_url: str = Field(min_length=1,max_length=500)
     api_key: str | None = Field(default=None,max_length=8192)
-    reasoning_mode: Literal["none","openai","llama","anthropic_adaptive","anthropic_budget"] = "none"
+    reasoning_mode: Literal["auto","none","openai","llama","anthropic_adaptive","anthropic_budget"] = "none"
     max_tokens: int = Field(default=4096,ge=128,le=131072)
     keep_loaded: bool = False
+    shared: bool = False
+    pool: str = Field(default="", max_length=60)
+    slots: int = Field(default=1, ge=1, le=256)
 
 
 def _connection_fields(data, previous=None):
@@ -225,32 +228,78 @@ def _connection_fields(data, previous=None):
     from urllib.parse import urlsplit
     same_origin = previous and urlsplit(previous["base_url"]).netloc == urlsplit(base_url).netloc and urlsplit(previous["base_url"]).scheme == urlsplit(base_url).scheme
     key=provider_keys.encrypt(data.api_key.strip()) if data.api_key and data.api_key.strip() else previous["key_cipher"] if same_origin else ""
-    return dict(name=data.name.strip(),kind=data.kind,base_url=base_url,key_cipher=key,reasoning_mode=data.reasoning_mode,max_tokens=data.max_tokens,keep_loaded=int(data.keep_loaded))
+    return dict(name=data.name.strip(),kind=data.kind,base_url=base_url,key_cipher=key,reasoning_mode=data.reasoning_mode,max_tokens=data.max_tokens,keep_loaded=int(data.keep_loaded),
+                pool=" ".join(data.pool.split()),slots=data.slots)
+
+
+def _check_sharing(data, user_id):
+    admin = providers._is_admin(user_id)
+    if data.shared and not admin:
+        raise HTTPException(403, "Only admins can share a connection with everyone")
+    if providers.policy()["admins_only"] and not admin:
+        raise HTTPException(403, "Only admins can add or change model connections on this server")
 
 
 @app.get("/api/model-connections")
 def model_connections(u=Depends(current_user)):
-    return [providers.public(row) for row in db.all("SELECT * FROM model_connections WHERE user_id=? ORDER BY name",u["id"])]
+    return [providers.public(row, u["id"]) for row in providers.visible(u["id"])]
+
+
+@app.get("/api/model-connections/status")
+async def model_connection_status(u=Depends(current_user)):
+    """Whether each connection is ready, busy or offline. Busy is the same for every user: it counts all of their requests."""
+    rows = providers.visible(u["id"])
+    groups = {row["id"]: pool.members(row) for row in rows}
+    await pool.refresh(list({m["id"]: m for group in groups.values() for m in group}.values()))
+    return {str(cid): pool.describe(group) for cid, group in groups.items()}
+
+
+class ConnectionPolicy(BaseModel):
+    admins_only: bool
+
+
+@app.get("/api/connection-policy")
+def connection_policy(u=Depends(current_user)):
+    return providers.policy() | {"can_add": not providers.policy()["admins_only"] or providers._is_admin(u["id"])}
+
+
+@app.put("/api/connection-policy")
+def set_connection_policy(data: ConnectionPolicy, u=Depends(current_user)):
+    if not providers._is_admin(u["id"]):
+        raise HTTPException(403, "Admins only")
+    return providers.set_policy(data.admins_only) | {"can_add": True}
 
 
 @app.post("/api/model-connections")
 def add_model_connection(data:ModelConnectionIn,u=Depends(current_user)):
+    _check_sharing(data, u["id"])
     fields=_connection_fields(data)
-    cid=db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model,key_cipher,reasoning_mode,max_tokens,keep_loaded) VALUES(?,?,?,?,'',?,?,?,?)",u["id"],*(fields[k] for k in ("name","kind","base_url","key_cipher","reasoning_mode","max_tokens","keep_loaded")))
-    return providers.public(db.one("SELECT * FROM model_connections WHERE id=?",cid))
+    cid=db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model,key_cipher,reasoning_mode,max_tokens,keep_loaded,pool,slots,shared) VALUES(?,?,?,?,'',?,?,?,?,?,?,?)",u["id"],*(fields[k] for k in ("name","kind","base_url","key_cipher","reasoning_mode","max_tokens","keep_loaded","pool","slots")),int(data.shared))
+    return providers.public(db.one("SELECT * FROM model_connections WHERE id=?",cid),u["id"])
+
+
+def _editable_connection(cid, u):
+    row = providers.find(cid, u["id"])
+    if not row:
+        raise HTTPException(404, "Connection not found")
+    if not providers.can_edit(row, u["id"]):
+        raise HTTPException(403, "Only admins can change shared connections")
+    return row
 
 
 @app.put("/api/model-connections/{cid}")
 def update_model_connection(cid:int,data:ModelConnectionIn,u=Depends(current_user)):
-    previous=db.one("SELECT * FROM model_connections WHERE id=? AND user_id=?",cid,u["id"])
-    if not previous:raise HTTPException(404,"Connection not found")
-    db.update("model_connections",cid,**_connection_fields(data,previous))
-    return providers.public(db.one("SELECT * FROM model_connections WHERE id=?",cid))
+    previous=_editable_connection(cid,u)
+    _check_sharing(data, u["id"])
+    db.update("model_connections",cid,**_connection_fields(data,previous),shared=int(data.shared))
+    pool.forget(previous)
+    return providers.public(db.one("SELECT * FROM model_connections WHERE id=?",cid),u["id"])
 
 
 @app.delete("/api/model-connections/{cid}")
 def delete_model_connection(cid:int,u=Depends(current_user)):
-    db.run("DELETE FROM model_connections WHERE id=? AND user_id=?",cid,u["id"])
+    _editable_connection(cid,u)
+    db.run("DELETE FROM model_connections WHERE id=?",cid)
     return {"ok":True}
 
 
@@ -439,7 +488,8 @@ async def about(_=Depends(current_user)):
 
 @app.get("/api/suggestions")
 def suggestions(u=Depends(current_user)):
-    if not tasks.user_settings(u["id"]).get("suggestions_enabled", True):
+    settings = tasks.user_settings(u["id"])
+    if not settings.get("suggestions_enabled", True) or not settings.get("system_tasks", True):
         return {"items": [], "generated": None}
     row = db.one("SELECT data,generated FROM recommendations WHERE user_id=?", u["id"])
     return {"items": row["data"] if row else [], "generated": row["generated"] if row else None}
@@ -637,7 +687,8 @@ async def chat(s: Send, u=Depends(current_user)):
                                               budget=CHAT_TOOL_BUDGET, on_event=on_event,
                                               user_id=None if s.incognito else u["id"], use_memory=not s.incognito and settings.get("memory", True),
                                               usage_kind="incognito" if s.incognito else "chat", reasoning_level=s.reasoning_level, connection=connection,
-                                              shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"})
+                                              shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"},
+                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True)
             await queue.put({"t": "done", "message": final})
         except asyncio.CancelledError:
             raise

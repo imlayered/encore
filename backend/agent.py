@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+import secrets
 import time
 from datetime import datetime
 
@@ -52,6 +53,69 @@ REMINDER_TOOLS = [
 
 MEMORY_TOOL_NAMES = {"save_memory", "delete_memory"}
 
+DELEGATE_TOOL = {"type": "function", "function": {
+    "name": "delegate",
+    "description": "Hand one self-contained part of the request to a helper agent and get its result back. Several delegate "
+                   "calls in one reply run at the same time, on separate servers when there are several. The helper can't see "
+                   "this conversation, so give it everything it needs. It has the same web and app tools you have.",
+    "parameters": {"type": "object", "properties": {
+        "task": {"type": "string", "description": "The complete task for this helper, including what to return"},
+        "title": {"type": "string", "description": "A short label for the user, e.g. 'Compare laptop prices'"}},
+        "required": ["task"]}}}
+MAX_HELPERS = 8           # helpers one reply can start at once
+HELPER_TOOL_BUDGET = 8    # tool calls per helper
+_NUMBERS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+AGENTS_ASKED = re.compile(r"\b(?:use|using|with|run|start|spin up|launch|deploy|split (?:it|this|the work) (?:between|across|among))\s+"
+                          r"(\d{1,2}|two|three|four|five|six|seven|eight)\s+(?:sub-?)?(?:agents?|helpers?|workers?)\b", re.I)
+
+
+def helpers_requested(history: list) -> int | None:
+    """How many agents the newest user message asks for ("use 3 agents"), if any."""
+    for m in reversed(history):
+        if m.get("role") != "user":
+            continue
+        content = m.get("content")
+        text = content if isinstance(content, str) else " ".join(p.get("text", "") for p in content or [] if p.get("type") == "text")
+        found = AGENTS_ASKED.search(text or "")
+        if not found:
+            return None
+        word = found.group(1).lower()
+        return max(1, min(MAX_HELPERS, int(word) if word.isdigit() else _NUMBERS[word]))
+    return None
+
+
+def _ask_for_helpers(messages: list, count: int) -> list:
+    """Remind the model, on this request only, how many helpers the user asked for."""
+    note = (f"\n\n[encore: The user asked for {count} agent{'s' if count != 1 else ''}. In this reply, split the request into "
+            f"{count} self-contained part{'s' if count != 1 else ''} and call delegate {count} time{'s' if count != 1 else ''} at once, "
+            "one call per part. Then combine their results into one answer.]")
+    out = list(messages)
+    for i in range(len(out) - 1, -1, -1):
+        if out[i].get("role") == "user":
+            content = out[i].get("content")
+            out[i] = {**out[i], "content": content + note if isinstance(content, str) else list(content or []) + [{"type": "text", "text": note}]}
+            break
+    return out
+
+
+def helper_prompt(*, web: bool, mcp_on: bool, model_name: str | None) -> str:
+    now = datetime.now().astimezone()
+    s = (f"You are a helper agent for encore, an assistant. Your model is {json.dumps(model_name or 'the local model')}. "
+         f"Today is {now.strftime('%A, %B %d, %Y')}. encore gave you one part of a larger request; other helpers may be "
+         "working on the other parts at the same time.\n"
+         "- Do only your part, thoroughly. You can't see the conversation or ask questions: if something is unclear, take the "
+         "most likely reading and say which one you took.\n"
+         "- Finish with a complete, self-contained result for encore, which will combine it with the others. Lead with the "
+         "answer, then the details. Write it for encore, not for the user.")
+    if web:
+        s += ("\n- You can use web_search and open_url. Read the best sources rather than relying on snippets, and cite them "
+              "as markdown links like [1](https://example.com/page). Never invent URLs.")
+    if mcp_on:
+        s += "\n- You also have tools from connected apps; use them when your part needs them."
+    if web or mcp_on:
+        s += f"\nYou can make at most {HELPER_TOOL_BUDGET} tool calls."
+    return s
+
 TOOL_CALL_TEXT = re.compile(r"<tool_call>.*?(</tool_call>|$)", re.S)
 # GLM vision models wrap answers in these markers.
 BOX_MARKERS = re.compile(r"<\|(?:begin|end)_of_box\|>")
@@ -79,7 +143,7 @@ def with_clock(messages: list) -> list:
 
 
 def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, budget: int,
-                  memories: list | None = None, incognito: bool = False, model_name: str | None = None) -> str:
+                  memories: list | None = None, incognito: bool = False, model_name: str | None = None, helpers: bool = True) -> str:
     """memories=None means memory is turned off for this user."""
     now = datetime.now().astimezone()
     s = (f"You are encore, a helpful, friendly and knowledgeable assistant running locally "
@@ -105,6 +169,12 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
         s += "\n\nYou also have tools from connected apps (MCP servers); use them when the request needs them."
     if web or mcp_on:
         s += f"\nYou can make at most {budget} tool calls for this reply."
+    if helpers:
+        s += ("\n\nYou can hand parts of a request to helper agents with delegate; several delegate calls in one reply run in "
+              "parallel. When the user asks for a number of agents (\"use 3 agents\"), split the work into that many "
+              "self-contained parts and call delegate that many times in one reply. Otherwise delegate only when a request "
+              "has clearly separate parts that each need real work, such as researching several topics. Combine the "
+              "helpers' results into one answer; don't paste them one after another.")
     if task_mode:
         s += ("\n\nYou are running as an autonomous background task: the user is not watching and cannot answer "
               "questions. Don't ask for clarification — make reasonable assumptions and state them. Work through the job efficiently — stop researching as soon as you have enough to do it well — "
@@ -123,7 +193,7 @@ CHARS_PER_TOKEN = 3.6   # deliberately low so estimates err large
 TOOL_CHARS_PER_TOKEN = 2.8
 CONTEXT_MARGIN = 512    # chat template + first reply tokens
 # Context-overflow error wording across model servers.
-CONTEXT_OVERFLOW = re.compile(r"greater than the context length|exceeds? (?:the )?(?:available )?context|context[_ ]length[_ ]exceeded"
+CONTEXT_OVERFLOW = re.compile(r"(?:greater|longer) than the context length|exceeds? (?:the )?(?:available )?context|context[_ ]length[_ ]exceeded"
                               r"|maximum context length|context window|too many tokens|prompt is too long", re.I)
 
 
@@ -187,7 +257,8 @@ async def _fit_context(client, connection, history, body, tools, mcp_map, msg, e
     need = estimate_tokens(history, body.get("tools"))
     if need > room:
         raise RuntimeError(f"{connection['model']} is loaded with a {limit:,}-token context, but this conversation needs about {need:,} tokens. "
-                           "Raise the model's context length on the model server (in LM Studio: My Models → model settings → Context Length), reload it, and try again.")
+                           "Raise the model's context length on the model server (in LM Studio: My Models → model settings → Context Length; "
+                           "in Ollama: set OLLAMA_CONTEXT_LENGTH, e.g. 32768, and restart it), reload it, and try again.")
     return tools
 
 
@@ -284,10 +355,13 @@ def thinking_options(think=False, reasoning_level=None):
 
 
 async def run_agent(history: list, *, settings: dict, web: bool, think: bool, use_mcp: bool,
-                    budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset()) -> dict:
+                    budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset(), affinity: str | None = None,
+                    helpers: bool = False, is_helper: bool = False) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
 
-    on_event(kind, msg) is awaited on progress: "content", "reasoning", "steps", "content_set".
+    on_event(kind, msg) is awaited on progress: "content", "reasoning", "steps", "content_set", and for a helper
+    "endpoint" (the name of the server answering). helpers offers the delegate tool: helper agents that run
+    this same loop in parallel, each with its own affinity so a pool spreads them over its servers.
     """
     msg = {"role": "assistant", "content": "", "reasoning": "", "steps": []}
     emit = on_event or (lambda *a: asyncio.sleep(0))
@@ -297,10 +371,13 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     if use_mcp:
         specs, mcp_map = mcp.tool_specs()
         tools += specs
-    if user_id is not None and usage_kind == "chat":
+    if user_id is not None and usage_kind == "chat" and not is_helper:
         tools += REMINDER_TOOLS
     if use_memory and user_id is not None:
         tools += MEMORY_TOOLS
+    if helpers and not is_helper:
+        tools += [DELEGATE_TOOL]
+    asked = helpers_requested(history) if helpers and not is_helper else None
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
     started = time.perf_counter()
@@ -313,7 +390,10 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         while True:
             offer_tools = tools and calls_used < budget
             _trim_context(history)
-            body = {"messages": with_clock(history), "stream": True, "temperature": settings.get("temp", 0.7),
+            messages = with_clock(history)
+            if asked and "delegate" in allowed_tool_names:
+                messages = _ask_for_helpers(messages, asked)
+            body = {"messages": messages, "stream": True, "temperature": settings.get("temp", 0.7),
                     "stream_options": {"include_usage": True}, "top_p": 0.8, "top_k": 20, "chat_template_kwargs": thinking_options(think, reasoning_level)}
             if usage_kind == "incognito":
                 body["cache_prompt"] = False
@@ -327,7 +407,10 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             native_content = None
             streamed = False
             try:
-                async for payload in providers.stream(client, connection, body, LLAMA):
+                async for payload in providers.stream(client, connection, body, LLAMA, affinity=affinity, report_endpoint=is_helper):
+                    if "_endpoint" in payload:
+                        await emit("endpoint", payload["_endpoint"]["name"])
+                        continue
                     streamed = True
                     if loading:
                         loading = False
@@ -387,30 +470,75 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                 msg["content"] = msg["content"][: len(msg["content"]) - len(round_text)]
                 await emit("content_set", msg["content"])
             call_list = [calls[k] for k in sorted(calls)]
+            for i, c in enumerate(call_list):     # some servers leave ids out; results are matched to calls by id
+                c["id"] = c["id"] or f"call_{secrets.token_hex(6)}_{i}"
             history.append({"role": "assistant", "content": round_text, "tool_calls": call_list, **({"_anthropic_content": native_content} if native_content else {})})
+            started_helpers, over_budget = {}, set()
             for call in call_list:
-                is_memory = call["function"]["name"] in MEMORY_TOOL_NAMES and call["function"]["name"] in allowed_tool_names
-                if calls_used >= budget and not is_memory:
-                    history.append({"role": "tool", "tool_call_id": call["id"],
-                                    "content": "Skipped: tool budget used up."})
-                    continue
-                if not is_memory:          # memory tools don't count against the budget
+                if call["function"]["name"] == "delegate" and "delegate" in allowed_tool_names and len(started_helpers) < MAX_HELPERS:
+                    # Helpers count against the tool budget, or a model that keeps delegating would never stop.
+                    if calls_used >= budget:
+                        over_budget.add(call["id"])
+                        continue
                     calls_used += 1
-                try:
-                    args = json.loads(call["function"]["arguments"] or "{}")
-                except ValueError:
-                    args = {}
-                step = {"pending": True}
-                msg["steps"].append(step)
+                    try:
+                        args = json.loads(call["function"]["arguments"] or "{}")
+                    except ValueError:
+                        args = {}
+                    step = {"type": "agent", "title": str(args.get("title") or "")[:120], "task": str(args.get("task") or "")[:4000],
+                            "steps": [], "pending": True}
+                    msg["steps"].append(step)
+                    started_helpers[call["id"]] = (step, asyncio.create_task(_run_helper(
+                        step, args, msg, emit, settings=settings, web=web, use_mcp=use_mcp, user_id=user_id, usage_kind=usage_kind,
+                        reasoning_level=reasoning_level, connection=connection, affinity=f"{affinity or 'chat'}:{call['id']}")))
+            if started_helpers:
+                asked = None
                 await emit("steps", msg)
-                if call["function"]["name"] not in allowed_tool_names:
-                    step.update(type="mcp", server="encore", tool=call["function"]["name"], error="Tool unavailable in this conversation")
-                    result = "Error: tool unavailable in this conversation"
-                else:
-                    result = await _run_tool(call["function"]["name"], args, mcp_map, step, user_id)
-                step.pop("pending", None)
-                await emit("steps", msg)
-                history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+            try:
+                for call in call_list:
+                    name = call["function"]["name"]
+                    if call["id"] in started_helpers:
+                        step, task = started_helpers[call["id"]]
+                        result = await task
+                        step.pop("pending", None)
+                        await emit("steps", msg)
+                        history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+                        continue
+                    if call["id"] in over_budget:
+                        history.append({"role": "tool", "tool_call_id": call["id"], "content": "Skipped: tool budget used up."})
+                        continue
+                    if name == "delegate" and name in allowed_tool_names:
+                        history.append({"role": "tool", "tool_call_id": call["id"], "content":
+                                        f"Error: start at most {MAX_HELPERS} helpers at once. Start this one after the others report back."})
+                        continue
+                    is_memory = name in MEMORY_TOOL_NAMES and name in allowed_tool_names
+                    if calls_used >= budget and not is_memory:
+                        history.append({"role": "tool", "tool_call_id": call["id"],
+                                        "content": "Skipped: tool budget used up."})
+                        continue
+                    if not is_memory:          # memory tools don't count against the budget
+                        calls_used += 1
+                    try:
+                        args = json.loads(call["function"]["arguments"] or "{}")
+                    except ValueError:
+                        args = {}
+                    step = {"pending": True}
+                    msg["steps"].append(step)
+                    await emit("steps", msg)
+                    if name not in allowed_tool_names:
+                        step.update(type="mcp", server="encore", tool=name, error="Tool unavailable in this conversation")
+                        result = "Error: tool unavailable in this conversation"
+                    else:
+                        result = await _run_tool(name, args, mcp_map, step, user_id)
+                    step.pop("pending", None)
+                    await emit("steps", msg)
+                    history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+            finally:
+                pending = [task for _, task in started_helpers.values() if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             if calls_used >= budget:
                 history[-1]["content"] += ("\n\n[You have used all your tool calls. Do not call any more tools — "
                                            "write your final answer now using what you found.]")
@@ -419,3 +547,38 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     if tokens and gen_s:
         msg["stats"] = f"{tokens / gen_s:.1f} tok/s · {_duration(time.perf_counter() - started)}"
     return msg
+
+
+async def _run_helper(step: dict, args: dict, parent: dict, emit, *, settings: dict, web: bool, use_mcp: bool,
+                      user_id: int | None, usage_kind: str, reasoning_level: str | None, connection: dict | None, affinity: str) -> str:
+    """One helper agent: this same loop on its own conversation. Its steps show inside its step in the parent."""
+    task = step["task"].strip()
+    if not task:
+        step["error"] = "No task given"
+        return "Error: give the helper a task."
+
+    async def on_event(kind, payload):
+        if kind == "steps":
+            step["steps"] = [s for s in payload["steps"] if s.get("type") != "notice"]
+            await emit("steps", parent)
+        elif kind == "endpoint":
+            step["endpoint"] = payload
+            await emit("steps", parent)
+
+    history = [{"role": "system", "content": helper_prompt(web=web, mcp_on=use_mcp, model_name=connection["model"] if connection else None)},
+               {"role": "user", "content": task}]
+    try:
+        result = await run_agent(history, settings={"temp": settings.get("temp", 0.7)}, web=web, think=False, use_mcp=use_mcp,
+                                 budget=HELPER_TOOL_BUDGET, on_event=on_event, user_id=user_id, usage_kind=usage_kind,
+                                 reasoning_level=reasoning_level, connection=connection, affinity=affinity, is_helper=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        error = (providers.describe_error(exc, connection) if isinstance(exc, httpx.HTTPError) else str(exc))[:500] or type(exc).__name__
+        step["error"] = error
+        return f"Error: the helper failed: {error}"
+    report = result["content"].strip()
+    step["report"] = report[:20000]
+    if result.get("stats"):
+        step["stats"] = result["stats"]
+    return report or "The helper finished without a result."

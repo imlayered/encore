@@ -1,11 +1,14 @@
 """Saved model connections and streaming protocol adapters."""
+import asyncio
 import copy
+import ipaddress
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from urllib.parse import quote, urlsplit
 import httpx
-from . import db, provider_keys
+from . import db, pool, provider_keys
 
 _context_cache = {}
 
@@ -13,15 +16,94 @@ _context_cache = {}
 KEEP_LOADED_SECONDS = 30 * 86400   # idle TTL before LM Studio unloads the model
 
 
-def public(row):
-    return {key: value for key, value in row.items() if key not in ("key_cipher", "user_id", "model")} | {"has_key": bool(row["key_cipher"]), "keep_loaded": bool(row.get("keep_loaded"))}
+def policy():
+    """Server-wide rules for model connections. admins_only: only admins add them, and everyone uses the shared ones."""
+    row = db.one("SELECT data FROM server_settings WHERE key='connections'")
+    data = row["data"] if row and isinstance(row["data"], dict) else {}
+    return {"admins_only": bool(data.get("admins_only"))}
+
+
+def set_policy(admins_only):
+    db.run("INSERT INTO server_settings(key,data) VALUES('connections',?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+           {"admins_only": bool(admins_only)})
+    return policy()
+
+
+def _is_admin(user_id):
+    row = db.one("SELECT is_admin FROM users WHERE id=?", user_id)
+    return bool(row and row["is_admin"])
+
+
+# Shared connections are for everyone. Personal ones are for their owner, unless only admins may define
+# connections: then only admins keep theirs, so everyone else runs on what the admins set up.
+_VISIBLE = "(c.shared=1 OR (c.user_id=? AND (?=0 OR EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.is_admin=1))))"
+
+
+def _visible_args(user_id):
+    return (user_id, int(policy()["admins_only"]), user_id)
+
+
+def visible(user_id):
+    """The connections a user can pick, shared ones first."""
+    return db.all(f"SELECT c.* FROM model_connections c WHERE {_VISIBLE} ORDER BY c.shared DESC, c.name COLLATE NOCASE, c.id",
+                  *_visible_args(user_id))
+
+
+def find(connection_id, user_id):
+    """A connection the user may use, or None."""
+    return db.one(f"SELECT c.* FROM model_connections c WHERE c.id=? AND {_VISIBLE}", connection_id, *_visible_args(user_id))
+
+
+def can_edit(row, user_id):
+    if row.get("shared"):
+        return _is_admin(user_id)
+    return row["user_id"] == user_id and (not policy()["admins_only"] or _is_admin(user_id))
+
+
+def _own_network(url):
+    """True for servers on this machine or the local network, which ignore request fields they don't know."""
+    host = (urlsplit(url).hostname or "").lower()
+    try:
+        address = ipaddress.ip_address(host)
+        return address.is_private or address.is_loopback or address.is_link_local
+    except ValueError:
+        # localhost, mDNS and home-network names, and Docker service names such as "ollama"
+        return host == "localhost" or "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".home.arpa"))
+
+
+def thinking_mode(connection):
+    """How a request says how much to think: "llama", "openai", "both", "anthropic_…" or "none".
+
+    "auto" (the default) sends what local servers understand: LM Studio and Ollama follow OpenAI's
+    reasoning_effort, llama.cpp its chat_template_kwargs, and each ignores the other. Cloud APIs can
+    reject fields they don't support, so there "auto" sends nothing and the provider decides.
+    """
+    mode = connection.get("reasoning_mode") or "none"
+    if mode != "auto":
+        return mode
+    if connection.get("kind") == "anthropic" or not _own_network(connection.get("base_url") or ""):
+        return "none"
+    return "both" if connection.get("kind") == "llama" else "openai"
+
+
+def public(row, user_id=None):
+    out = {key: value for key, value in row.items() if key not in ("key_cipher", "user_id", "model")} | {
+        "has_key": bool(row["key_cipher"]), "keep_loaded": bool(row.get("keep_loaded")), "shared": bool(row.get("shared")),
+        "thinking": thinking_mode(row) != "none"}   # whether the thinking picker applies
+    if user_id is not None:
+        out["editable"] = can_edit(row, user_id)
+        if row.get("shared") and not out["editable"]:
+            # Everyone can use a shared endpoint; only admins see where it is.
+            out.pop("base_url", None)
+            out.pop("has_key", None)
+    return out
 
 
 def get(connection_id, user_id, model=None, *, need_model=True):
     """Load a connection with `model` filled in."""
     if connection_id is None:
         return None
-    row = db.one("SELECT * FROM model_connections WHERE id=? AND user_id=?", connection_id, user_id)
+    row = find(connection_id, user_id)
     if not row:
         raise ValueError("Model connection not found. Select another model.")
     # Only legacy connections store a model.
@@ -68,7 +150,7 @@ def system_model_set(user_id):
     row = db.one("SELECT data FROM user_settings WHERE user_id=?", user_id)
     data = row["data"] if row else {}
     return data.get("system_connection_id") is not None and bool(data.get("system_model")) and bool(
-        db.one("SELECT 1 FROM model_connections WHERE id=? AND user_id=?", data["system_connection_id"], user_id))
+        find(data["system_connection_id"], user_id))
 
 
 def system_connection(user_id, fallback_connection_id):
@@ -87,12 +169,46 @@ def system_connection(user_id, fallback_connection_id):
 
 
 async def loaded_context(client, connection):
-    """Loaded context length (LM Studio, llama.cpp), or None when unknown or not loaded yet."""
+    """Loaded context length (LM Studio, llama.cpp, Ollama), or None when unknown or not loaded yet.
+
+    For a pool it is the smallest among the servers that can take the request, so a conversation
+    trimmed to it fits whichever server serves it.
+    """
+    group = pool.members(connection)
+    if len(group) <= 1:
+        return await _context_of(client, connection)
+    now = time.time()
+    usable = [m for m in group if pool._usable(m, connection.get("model"), now)] or group
+    values = await asyncio.gather(*(_context_of(client, pool.resolve(m, connection)) for m in usable))
+    known = [v for v in values if v]
+    return min(known) if known else None
+
+
+async def _ollama_context(client, connection, root):
+    """Ollama: the context of the loaded model (/api/ps), else a num_ctx set in its Modelfile (/api/show)."""
+    response = await client.get(root + "/api/ps", headers=headers(connection), timeout=5)
+    if response.status_code != 200:
+        return None    # not Ollama
+    key = pool.model_key(connection["model"])
+    for item in response.json().get("models") or []:
+        if key in (pool.model_key(item.get("name") or ""), pool.model_key(item.get("model") or "")):
+            if isinstance(item.get("context_length"), int):
+                return item["context_length"]
+    response = await client.post(root + "/api/show", json={"model": connection["model"]}, headers=headers(connection), timeout=5)
+    if response.status_code == 200:
+        found = re.search(r"^\s*num_ctx\s+(\d+)", response.json().get("parameters") or "", re.M)
+        if found:
+            return int(found.group(1))
+    return None
+
+
+async def _context_of(client, connection):
     if connection["kind"] == "anthropic":
         return None
     key = (connection["base_url"], connection["model"])
     cached = _context_cache.get(key)
-    if cached and time.monotonic() - cached[0] < 15:
+    # Unknown often means "not loaded yet", which changes as soon as the first request loads it.
+    if cached and time.monotonic() - cached[0] < (15 if cached[1] else 3):
         return cached[1]
     root = connection["base_url"].removesuffix("/v1")
     value = None
@@ -104,7 +220,9 @@ async def loaded_context(client, connection):
             response = await client.get(root + "/props", headers=headers(connection), timeout=5)
             if response.status_code == 200:
                 value = response.json().get("default_generation_settings", {}).get("n_ctx")
-    except (httpx.HTTPError, ValueError, AttributeError):
+        if value is None and connection["kind"] == "llama":
+            value = await _ollama_context(client, connection, root)
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
         value = None
     value = value if isinstance(value, int) and value > 0 else None
     _context_cache[key] = (time.monotonic(), value)
@@ -189,7 +307,45 @@ def anthropic_body(connection, history, tools, level):
     return body
 
 
-async def completions(client, connection, body):
+# Errors that mean the request never reached a model, so another member of the pool can take it.
+_RETRYABLE = (httpx.ConnectError, httpx.ConnectTimeout)
+
+
+async def completions(client, connection, body, affinity=None, report_endpoint=False):
+    """Stream a reply from the connection, or from the least busy member of its pool.
+
+    affinity names the conversation, so its requests keep going to the same server (and hit its prompt
+    cache) for as long as that server has room. With report_endpoint, the first event says which
+    connection is serving: {"_endpoint": {"id", "name"}}.
+    """
+    tried = set()
+    group = pool.members(connection)
+    if len(group) > 1:
+        # Know which members are up and which models each one has before choosing (cached, so usually instant).
+        await pool.refresh(group)
+    while True:
+        member = pool.pick(connection, affinity, tried)
+        tried.add(member.get("id"))
+        target = pool.resolve(member, connection)
+        started = False
+        try:
+            async with pool.use(member):
+                if report_endpoint:
+                    yield {"_endpoint": {"id": member.get("id"), "name": member.get("name")}}
+                async for event in _completions(client, target, body):
+                    if not started:
+                        started = True
+                        pool.mark_up(member)
+                        pool._remember(affinity, member.get("id"))
+                    yield event
+            return
+        except _RETRYABLE as exc:
+            pool.mark_down(member, exc)
+            if started or len(tried) >= len(pool.members(connection)):
+                raise
+
+
+async def _completions(client, connection, body):
     native=connection["kind"]=="anthropic"
     level=body.get("chat_template_kwargs",{}).get("reasoning_effort","off")
     if native:
@@ -198,9 +354,9 @@ async def completions(client, connection, body):
     else:
         outgoing={"model":connection["model"],"messages":[{k:v for k,v in m.items() if not k.startswith("_")} for m in body["messages"]],"stream":True,"stream_options":{"include_usage":True}}
         outgoing["max_tokens" if connection["kind"]=="llama" else "max_completion_tokens"]=connection["max_tokens"]
-        mode=connection["reasoning_mode"]
-        if mode=="llama":outgoing["chat_template_kwargs"]=body["chat_template_kwargs"]
-        elif mode=="openai":outgoing["reasoning_effort"]={"off":"none","low":"low","high":"high","xhigh":"high"}[level]
+        mode=thinking_mode(connection)
+        if mode in ("llama","both"):outgoing["chat_template_kwargs"]=body["chat_template_kwargs"]
+        if mode in ("openai","both"):outgoing["reasoning_effort"]={"off":"none","low":"low","high":"high","xhigh":"high"}[level]
         if connection["kind"]=="llama" and mode!="openai":outgoing["temperature"]=body["temperature"]
         if body.get("tools"):outgoing["tools"]=body["tools"]
         if connection.get("keep_loaded"):
@@ -259,9 +415,9 @@ async def completions(client, connection, body):
         if native and not finished:raise RuntimeError("The API connection ended before the reply finished")
 
 
-async def stream(client, connection, body, local_url):
+async def stream(client, connection, body, local_url, affinity=None, report_endpoint=False):
     if connection is not None:
-        async for event in completions(client,connection,body):yield event
+        async for event in completions(client,connection,body,affinity,report_endpoint):yield event
         return
     async with client.stream("POST",local_url+"/v1/chat/completions",json=body) as response:
         if response.status_code!=200:raise RuntimeError(f"Model server error {response.status_code}")
