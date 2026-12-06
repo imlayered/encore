@@ -2407,10 +2407,10 @@ async function startPairing() {
     <div class="row"><div class="grow"><div class="ttl">Pair a device</div><div class="meta">Run one of these on the device. It installs the agent (a single Python file, nothing else) and connects it to your account.</div></div>
       <button class="icon-btn" id="pairClose" aria-label="Close">${icon("x")}</button></div>
     <div class="pair-code"><span>Pairing code</span><strong>${esc(p.code)}</strong><span class="meta" id="pairExpiry"></span></div>
-    ${rows.map(([label, cmd], i) => `<div class="pair-cmd"><div class="meta">${esc(label)}</div><div class="cmd-row"><code>${esc(cmd)}</code><button class="icon-btn" data-copy="${i}" title="Copy">${icon("copy")}</button></div></div>`).join("")}
+    ${rows.map(([label, cmd], i) => `<div class="pair-cmd"><div class="meta">${esc(label)}</div><div class="cmd-row"><code>${esc(cmd)}</code><button class="icon-btn copy-btn" data-copy="${i}" title="Copy" aria-label="Copy command"><span class="copy-icons">${icon("copy", "ic-copy")}${icon("check", "ic-check")}</span><span class="copied-tip" aria-hidden="true">Copied</span></button></div></div>`).join("")}
     <p class="meta">By default the agent may work anywhere in your home folder. To limit it, add <code>--root ~/code</code> (repeatable) or <code>--read-only</code> to the command. Python 3.8+ is required; the installer tells you if it's missing.</p>
     <div class="pair-wait"><span class="spin"></span><span>Waiting for the device to connect…</span></div></div>`;
-  $("pairBox").querySelectorAll("[data-copy]").forEach(b => b.onclick = () => { navigator.clipboard.writeText(rows[+b.dataset.copy][1]); flash(b); });
+  $("pairBox").querySelectorAll("[data-copy]").forEach(b => b.onclick = () => copyCommand(b, rows[+b.dataset.copy][1]));
   $("pairClose").onclick = () => { clearInterval(S.pairing?.timer); S.pairing = null; $("pairBox").innerHTML = ""; renderDevices(); };
   const tick = () => {
     const left = Math.round(p.expires - Date.now() / 1000);
@@ -2425,6 +2425,30 @@ async function startPairing() {
   };
   S.pairing = { before: new Set(S.devices.map(d => d.id)), timer: setInterval(tick, 1000) };
   tick(); renderDevices(); refreshAgents();
+}
+
+// Copy, then play the "copied" animation on the command row (restarts on repeat clicks).
+async function copyCommand(btn, text) {
+  try { await copyText(text); }
+  catch { toast("Couldn't copy. Select the command and copy it yourself."); return; }
+  const row = btn.closest(".cmd-row");
+  clearTimeout(row._copiedTimer);
+  row.classList.remove("copied"); void row.offsetWidth; row.classList.add("copied");
+  btn.setAttribute("aria-label", "Copied");
+  row._copiedTimer = setTimeout(() => { row.classList.remove("copied"); btn.setAttribute("aria-label", "Copy command"); }, 1800);
+}
+// navigator.clipboard only exists on https/localhost (self-hosted encore is often plain http on a LAN)
+// and can be refused by permissions, so fall back to execCommand.
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { return await navigator.clipboard.writeText(text); } catch { /* fall through */ }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  document.body.appendChild(ta); ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) throw new Error("copy failed");
 }
 
 // ---------------------------------------------------------------- new session

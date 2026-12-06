@@ -869,3 +869,26 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   .cmd-row { flex-wrap: wrap; }
   .cstep-meta { display: none; }
 }
+
+/* Copy button on pairing commands: icon morphs to a check, the box gets a green sweep, "Copied" floats up. */
+.cmd-row code { position: relative; overflow: hidden; transition: border-color .3s, box-shadow .3s; }
+.cmd-row code::after { content: ""; position: absolute; inset: 0; pointer-events: none; transform: translateX(-100%);
+  background: linear-gradient(100deg, transparent 15%, color-mix(in srgb, var(--green) 26%, transparent) 50%, transparent 85%); }
+.cmd-row.copied code { border-color: color-mix(in srgb, var(--green) 65%, var(--border)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 14%, transparent); }
+.cmd-row.copied code::after { animation: copy-sweep .75s cubic-bezier(.4, 0, .2, 1); }
+.copy-btn { position: relative; transition: background-color .25s, color .25s; }
+.copy-icons { position: relative; display: block; width: 18px; height: 18px; }
+.copy-icons svg.i { position: absolute; inset: 0; transition: opacity .2s ease, transform .35s cubic-bezier(.34, 1.56, .64, 1); }
+.copy-icons .ic-check { opacity: 0; transform: scale(.3) rotate(-45deg); stroke-width: 2.5; }
+.cmd-row.copied .copy-btn { color: var(--green); background: color-mix(in srgb, var(--green) 15%, transparent); animation: copy-press .45s ease-out; }
+.cmd-row.copied .ic-copy { opacity: 0; transform: scale(.3) rotate(45deg); }
+.cmd-row.copied .ic-check { opacity: 1; transform: none; }
+.copied-tip { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translate(-50%, 6px); opacity: 0; pointer-events: none;
+  font-size: 11.5px; font-weight: 500; line-height: 1; padding: 5px 8px; border-radius: 99px; white-space: nowrap;
+  background: var(--green); color: #fff; box-shadow: var(--shadow); }
+.cmd-row.copied .copied-tip { animation: copy-tip 1.8s ease forwards; }
+@keyframes copy-sweep { to { transform: translateX(100%); } }
+@keyframes copy-press { 0% { transform: scale(1); } 35% { transform: scale(.82); } 70% { transform: scale(1.08); } 100% { transform: scale(1); } }
+@keyframes copy-tip { 0% { opacity: 0; transform: translate(-50%, 6px) scale(.9); } 14%, 72% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -6px) scale(.96); } }
+@media(prefers-reduced-motion:reduce) { .cmd-row.copied .copied-tip { opacity: 1; transform: translate(-50%, 0); } }
