@@ -2349,12 +2349,12 @@ function codeHealth(c) {
 async function showAgents() {
   setView("agents");
   const view = $("view"); view.style.height = "";
-  view.innerHTML = `<div class="page-head"><h1>Coding agents</h1><button class="btn sm" id="addDevice">${icon("plus")} Add a device</button></div>
-    <p class="page-sub">Run the encore agent on any computer, server or Raspberry Pi, then give it coding tasks from here. The model runs on this server;
-    the device only reads, searches, edits and runs commands inside the folders you allow, and you choose how much it may do without asking.</p>
-    <div id="pairBox"></div><div id="newSession"></div><div id="deviceList"></div>
+  view.innerHTML = `<div class="page-head"><h1>Coding agents</h1><button class="btn sm" id="addDevice">Add device</button></div>
+    <p class="page-sub">Give coding tasks to the encore agent on any computer, server or Raspberry Pi. It only works inside the folders you allow.</p>
+    <div id="pairBox"></div><div id="deviceList"></div>
     <div class="page-head section"><h2>Sessions</h2></div><div id="codeSessions"></div>`;
-  $("addDevice").onclick = startPairing;
+  $("addDevice").onclick = () => S.pairing ? closePairing() : startPairing();
+  S.newSession = null;
   await refreshAgents();
 }
 
@@ -2374,26 +2374,42 @@ async function refreshAgents() {
   agentsPoll = setTimeout(refreshAgents, S.pairing ? 2000 : 5000);
 }
 
+// The same circled check / dash / cross the header uses for model availability.
+const STATUS_MARKS = { ok: "M8 12l3 3 5-6", wait: "M9 12h6", bad: "M9 9l6 6M15 9l-6 6" };
+function statusMark(kind) {
+  return `<svg class="status-mark ${kind}" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="${STATUS_MARKS[kind]}"/></svg>`;
+}
+
 function deviceCard(d) {
   const i = d.info || {};
   const where = i.allow_anywhere ? "Anywhere on the device" : (i.roots || []).join(", ") || "—";
   const status = d.online ? (d.busy ? "Online · working" : "Online") : d.last_seen ? `Offline · last seen ${ago(d.last_seen)}` : "Waiting for first connection";
+  const mark = d.online ? (d.busy ? "wait" : "ok") : d.last_seen ? "bad" : "wait";
   const sys = [i.os, i.arch].filter(Boolean).join(" ");
-  return `<div class="card device" data-id="${d.id}"><div class="row">
+  const open = S.newSession?.id === d.id;
+  return `<div class="card device ${open ? "open" : ""}" data-id="${d.id}"><div class="row">
     <span class="dev-icon ${d.online ? "on" : ""}">${icon("device")}</span>
     <div class="grow"><div class="ttl">${esc(d.name)}</div>
-      <div class="meta"><span class="dev-dot ${d.online ? "on" : ""}"></span>${esc(status)}${sys ? ` · ${esc(sys)}` : ""}${i.version ? ` · agent ${esc(i.version)}` : ""}</div>
+      <div class="meta dev-status">${statusMark(mark)}${esc(status)}${sys ? ` · ${esc(sys)}` : ""}${i.version ? ` · agent ${esc(i.version)}` : ""}</div>
       <div class="meta dev-where">${icon("folder")}<span>${esc(where)}</span>${i.read_only ? '<span class="tag">read-only</span>' : ""}${i.allow_anywhere ? '<span class="tag warn">unrestricted</span>' : ""}</div></div>
-    <button class="btn sm" data-a="new">${icon("plus")} New session</button>
+    <button class="btn sm ${open ? "ghost" : ""}" data-a="new" aria-expanded="${open}">${open ? `${icon("x")} Close` : `${icon("plus")} New session`}</button>
     <button class="icon-btn" data-a="rename" title="Rename" aria-label="Rename ${esc(d.name)}">${icon("edit")}</button>
-    <button class="icon-btn" data-a="delete" title="Remove device" aria-label="Remove ${esc(d.name)}">${icon("trash")}</button></div></div>`;
+    <button class="icon-btn" data-a="delete" title="Remove device" aria-label="Remove ${esc(d.name)}">${icon("trash")}</button></div>
+    <div class="ns-slot"></div></div>`;
 }
 
 function renderDevices() {
   const el = $("deviceList");
+  if (S.newSession && !S.devices.some(d => d.id === S.newSession.id)) S.newSession = null;
   const html = S.devices.length ? S.devices.map(deviceCard).join("") : S.pairing ? "" :
-    `<div class="card empty-card">${icon("device")}<div><strong>No devices yet</strong><p>Add a device to let encore work on code there. Setup takes one command.</p></div></div>`;
+    `<div class="empty-note">No devices yet.</div>`;
+  const ns = S.newSession, focused = ns && ns.el.contains(document.activeElement) ? document.activeElement : null;
   if (!setHTML(el, html)) return;
+  // The open new-session form lives in its device's card; keep the same node (and what's typed) across refreshes.
+  if (ns) {
+    el.querySelector(`.device[data-id="${ns.id}"] .ns-slot`).appendChild(ns.el);
+    focused?.focus({ preventScroll: true });
+  }
   el.querySelectorAll(".device").forEach(card => {
     const d = S.devices.find(x => x.id === +card.dataset.id);
     card.querySelectorAll("[data-a]").forEach(b => b.onclick = async () => {
@@ -2428,19 +2444,18 @@ async function startPairing() {
   const o = location.origin;
   const q = v => /^[\w:/.@-]+$/.test(v) ? v : `'${v}'`;
   const rows = [
-    ["Linux, macOS, Raspberry Pi", `curl -fsSL ${q(o + "/agent/install.sh")} | sh -s -- --server ${q(o)} --code ${p.code}`],
+    ["Linux, macOS or Raspberry Pi", `curl -fsSL ${q(o + "/agent/install.sh")} | sh -s -- --server ${q(o)} --code ${p.code}`],
     ["Windows (PowerShell)", `$env:ENCORE_SERVER='${o}'; $env:ENCORE_CODE='${p.code}'; irm ${o}/agent/install.ps1 | iex`],
-    ["No install, any OS with Python 3.8+", `curl -fsSLO ${q(o + "/agent/encore_agent.py")} && python3 encore_agent.py --server ${q(o)} --code ${p.code}`],
+    ["Any OS with Python 3.8+, without installing", `curl -fsSLO ${q(o + "/agent/encore_agent.py")} && python3 encore_agent.py --server ${q(o)} --code ${p.code}`],
   ];
-  $("pairBox").innerHTML = `<div class="card pair-box">
-    <div class="row"><div class="grow"><div class="ttl">Pair a device</div><div class="meta">Run one of these on the device. It installs the agent (a single Python file, nothing else) and connects it to your account.</div></div>
-      <button class="icon-btn" id="pairClose" aria-label="Close">${icon("x")}</button></div>
-    <div class="pair-code"><span>Pairing code</span><strong>${esc(p.code)}</strong><span class="meta" id="pairExpiry"></span></div>
-    ${rows.map(([label, cmd], i) => `<div class="pair-cmd"><div class="meta">${esc(label)}</div><div class="cmd-row"><code>${esc(cmd)}</code><button class="icon-btn copy-btn" data-copy="${i}" title="Copy" aria-label="Copy command"><span class="copy-icons">${icon("copy", "ic-copy")}${icon("check", "ic-check")}</span><span class="copied-tip" aria-hidden="true">Copied</span></button></div></div>`).join("")}
-    <p class="meta">By default the agent may work anywhere in your home folder. To limit it, add <code>--root ~/code</code> (repeatable) or <code>--read-only</code> to the command. Python 3.8+ is required; the installer tells you if it's missing.</p>
-    <div class="pair-wait"><span class="spin"></span><span>Waiting for the device to connect…</span></div></div>`;
+  $("pairBox").innerHTML = `<div class="card form-grid pair-box">
+    <div class="meta">Run one of these commands on the device to install the agent and connect it to your account.</div>
+    <div><label>Pairing code</label><div class="pair-code"><strong>${esc(p.code)}</strong><span class="meta" id="pairExpiry"></span></div></div>
+    ${rows.map(([label, cmd], i) => `<div><label>${esc(label)}</label><div class="cmd-row"><code>${esc(cmd)}</code><button class="icon-btn" data-copy="${i}" title="Copy" aria-label="Copy command">${icon("copy")}</button></div></div>`).join("")}
+    <div class="meta">The agent can work anywhere in your home folder. To limit it, add <code>--root ~/code</code> (repeatable) or <code>--read-only</code> to the command.</div>
+    <div class="row" style="gap:8px"><div class="pair-wait grow"><span class="spin"></span><span>Waiting for the device to connect…</span></div><button class="btn ghost sm" id="pairCancel">Cancel</button></div></div>`;
   $("pairBox").querySelectorAll("[data-copy]").forEach(b => b.onclick = () => copyCommand(b, rows[+b.dataset.copy][1]));
-  $("pairClose").onclick = () => { clearInterval(S.pairing?.timer); S.pairing = null; $("pairBox").innerHTML = ""; renderDevices(); };
+  $("pairCancel").onclick = closePairing;
   const tick = () => {
     const left = Math.round(p.expires - Date.now() / 1000);
     if (left <= 0) {
@@ -2456,18 +2471,16 @@ async function startPairing() {
   tick(); renderDevices(); refreshAgents();
 }
 
-// Copy, then play the "copied" animation on the command row (restarts on repeat clicks).
+function closePairing() {
+  clearInterval(S.pairing?.timer); S.pairing = null; $("pairBox").innerHTML = ""; renderDevices();
+}
+
 async function copyCommand(btn, text) {
   try { await copyText(text); }
   catch { toast("Couldn't copy. Select the command and copy it yourself."); return; }
-  const row = btn.closest(".cmd-row");
-  clearTimeout(row._copiedTimer);
-  row.classList.remove("copied"); void row.offsetWidth; row.classList.add("copied");
-  btn.setAttribute("aria-label", "Copied");
-  row._copiedTimer = setTimeout(() => { row.classList.remove("copied"); btn.setAttribute("aria-label", "Copy command"); }, 1800);
+  flash(btn);
 }
-// navigator.clipboard only exists on https/localhost (self-hosted encore is often plain http on a LAN)
-// and can be refused by permissions, so fall back to execCommand.
+
 async function copyText(text) {
   if (navigator.clipboard && window.isSecureContext) {
     try { return await navigator.clipboard.writeText(text); } catch { /* fall through */ }
@@ -2493,22 +2506,28 @@ function codeReasoningDefault() {
   return REASONING_LEVELS.includes(S.settings.default_reasoning) ? S.settings.default_reasoning : "off";
 }
 
+function closeNewSession() {
+  S.newSession = null; renderDevices();
+}
+
 function openNewSession(d) {
-  const el = $("newSession");
+  if (S.newSession?.id === d.id) return closeNewSession();
+  const el = document.createElement("div");
+  el.className = "new-session";
   prefs.codeCwd ||= {};
   const o = { connection_id: S.connectionId, model: currentModel(), reasoning_level: codeReasoningDefault(), web: false };
   let mode = prefs.codeMode || "edits";
   const cwd = prefs.codeCwd[d.id] || (d.info?.roots || [""])[0] || "";
-  el.innerHTML = `<div class="card new-session"><div class="form-grid">
-    <div class="row"><div class="grow ttl">New session on ${esc(d.name)}</div>${d.online ? "" : '<span class="tag warn">offline</span>'}<button class="icon-btn" id="nsClose" aria-label="Close">${icon("x")}</button></div>
+  el.innerHTML = `<div class="form-grid">
     <div><label for="nsCwd">Working folder</label><div class="cmd-row"><input class="field mono" id="nsCwd" value="${esc(cwd)}" spellcheck="false" autocomplete="off"><button class="btn ghost sm" id="nsBrowse" type="button">${icon("folder")} Browse</button></div><div id="nsBrowser"></div></div>
     <div><label for="nsPrompt">Task</label><textarea class="field" id="nsPrompt" rows="4" placeholder="e.g. Add a --json flag to the CLI, update the README, and make sure the tests pass."></textarea></div>
     <div class="comp-row wrap"><label class="mode-pick">${icon("term")}<select class="field" id="nsMode" aria-label="Permissions">${modeOptions(mode)}</select></label>${codeOptionsHtml(o)}
       <button class="btn sm" id="nsStart" style="margin-left:auto">${icon("play")} Start</button></div>
     <div class="meta" id="nsModeHint">${esc(modeHint(mode))}</div>
-    <div class="err" id="nsErr"></div></div></div>`;
+    <div class="err" id="nsErr"></div></div>`;
+  S.newSession = { id: d.id, el };
+  renderDevices();
   wireToggles(el, o);
-  $("nsClose").onclick = () => { el.innerHTML = ""; };
   $("nsMode").onchange = () => { mode = $("nsMode").value; $("nsModeHint").textContent = modeHint(mode); };
   $("nsBrowse").onclick = () => browseFolder(d, $("nsCwd").value);
   $("nsPrompt").focus();
@@ -2609,7 +2628,7 @@ function renderCodeHeader() {
   document.title = `${s.title} · encore`;
   $("csStatus").innerHTML = codePill(s.status);
   $("csTitle").textContent = s.title;
-  setHTML($("csMeta"), `${d ? `<span class="dev-dot ${d.online ? "on" : ""}"></span>${esc(d.name)}${d.online ? "" : " (offline)"}` : "Device removed"} · <span class="mono">${esc(s.cwd)}</span>`);
+  setHTML($("csMeta"), `${d ? `${statusMark(d.online ? (d.busy ? "wait" : "ok") : "bad")}${esc(d.name)}${d.online ? "" : " (offline)"}` : "Device removed"} · <span class="mono">${esc(s.cwd)}</span>`);
   const bar = $("csBar");
   if (bar.dataset.ready) { const sel = $("csMode"); if (sel && sel.value !== s.mode) sel.value = s.mode; return; }
   bar.dataset.ready = "1";
