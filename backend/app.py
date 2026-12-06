@@ -611,6 +611,7 @@ class IncognitoMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(default="", max_length=80000)
     images: list[str] = Field(default_factory=list, max_length=4)
+    image_prompts: list[str] = Field(default_factory=list, max_length=4)   # what an assistant reply's images were
 
 
 class Send(BaseModel):
@@ -693,6 +694,8 @@ async def chat(s: Send, u=Depends(current_user)):
         db.update("chats", c["id"], messages=messages, updated=time.time(), connection_id=s.connection_id, model_label=connection["model"] if connection else "Qwen4-35B-A3B")
 
     settings = tasks.user_settings(u["id"])
+    # Incognito images aren't saved: they come back inline and live only in the open page.
+    images = {"url": settings["comfyui_url"], "owner": None if s.incognito else u["id"]} if settings.get("comfyui_url") else None
     if s.incognito and not s.incognito_personalization:
         settings = {"temp": settings.get("temp", 0.7), "memory": False}
     use_mcp = s.mcp and bool(mcp.conns) and not s.incognito
@@ -700,12 +703,14 @@ async def chat(s: Send, u=Depends(current_user)):
     history = [{"role": "system", "content": agent.system_prompt(settings, web=s.web, mcp_on=use_mcp,
                                                                   task_mode=False, budget=tool_budget,
                                                                   memories=None if s.incognito and not s.incognito_personalization else tasks.memories_for(u["id"], settings), incognito=s.incognito, model_name=connection["model"] if connection else None,
-                                                                  images=agent.image_tools(settings, None if s.incognito else u["id"]))}]
+                                                                  images=bool(images))}]
     for m in messages:
         content = m["content"]
         if m.get("images"):
             content = [{"type": "text", "text": content or "Describe this image."}] + [
                 {"type": "image_url", "image_url": {"url": image}} for image in m["images"]]
+        if m.get("image_prompts"):
+            m = {**m, "steps": [{"type": "image", "url": "inline", "prompt": p[:1000]} for p in m["image_prompts"]]}
         history += agent.replay({**m, "content": content})
 
     queue: asyncio.Queue = asyncio.Queue()
@@ -737,7 +742,7 @@ async def chat(s: Send, u=Depends(current_user)):
                                               user_id=None if s.incognito else u["id"], use_memory=not s.incognito and settings.get("memory", True),
                                               usage_kind="incognito" if s.incognito else "chat", reasoning_level=s.reasoning_level, connection=connection,
                                               shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"},
-                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True)
+                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images)
             await queue.put({"t": "done", "message": final})
         except asyncio.CancelledError:
             raise

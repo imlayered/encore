@@ -285,7 +285,7 @@ def _trim_context(history: list):
 
 
 async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: int | None = None,
-                    settings: dict | None = None, connection: dict | None = None) -> str:
+                    settings: dict | None = None, connection: dict | None = None, images: dict | None = None) -> str:
     if name in {"create_reminder", "list_reminders", "cancel_reminder"}:
         step.update(type="reminder", action=name)
         if user_id is None:
@@ -350,11 +350,11 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
     if name == "generate_image":
         prompt = str(args.get("prompt") or "").strip()
         step.update(type="image", prompt=prompt[:1000])
-        if not prompt or user_id is None or not (settings or {}).get("comfyui_url"):
+        if not prompt or not images:
             step["error"] = "Image generation is unavailable here" if prompt else "No prompt"
             return "Error: " + step["error"]
         try:
-            out = await imagegen.generate(user_id, settings["comfyui_url"], prompt, str(args.get("shape") or "square"), connection)
+            out = await imagegen.generate(images["owner"], images["url"], prompt, str(args.get("shape") or "square"), connection)
             step.update(url=out["url"], width=out["width"], height=out["height"], secs=out["secs"])
             return f"Image created ({out['width']}x{out['height']}) and shown to the user."
         except ValueError as e:
@@ -391,7 +391,7 @@ def replay(m: dict) -> list[dict]:
     calls = [{"id": f"img{i}", "type": "function", "function": {"name": "generate_image", "arguments": json.dumps({"prompt": s.get("prompt", "")})}}
              for i, s in enumerate(made)]
     out = [{"role": "assistant", "content": "", "tool_calls": calls}]
-    out += [{"role": "tool", "tool_call_id": c["id"], "content": f"Image created ({s.get('width')}x{s.get('height')}) and shown to the user."}
+    out += [{"role": "tool", "tool_call_id": c["id"], "content": "Image created and shown to the user."}
             for c, s in zip(calls, made)]
     if m.get("content"):
         out.append({"role": "assistant", "content": m["content"]})
@@ -411,7 +411,7 @@ def thinking_options(think=False, reasoning_level=None):
 
 async def run_agent(history: list, *, settings: dict, web: bool, think: bool, use_mcp: bool,
                     budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset(), affinity: str | None = None,
-                    helpers: bool = False, is_helper: bool = False) -> dict:
+                    helpers: bool = False, is_helper: bool = False, images: dict | None = None) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
 
     on_event(kind, msg) is awaited on progress: "content", "reasoning", "steps", "content_set", and for a helper
@@ -433,7 +433,9 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     if helpers and not is_helper:
         tools += [DELEGATE_TOOL]
     asked = helpers_requested(history) if helpers and not is_helper else None
-    if image_tools(settings, user_id):
+    if images is None and image_tools(settings, user_id):
+        images = {"url": settings["comfyui_url"], "owner": user_id}
+    if images:
         tools.append(imagegen.TOOL)
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
@@ -586,7 +588,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         step.update(type="mcp", server="encore", tool=name, error="Tool unavailable in this conversation")
                         result = "Error: tool unavailable in this conversation"
                     else:
-                        result = await _run_tool(name, args, mcp_map, step, user_id, settings, connection)
+                        result = await _run_tool(name, args, mcp_map, step, user_id, settings, connection, images)
                     step.pop("pending", None)
                     await emit("steps", msg)
                     history.append({"role": "tool", "tool_call_id": call["id"], "content": result})

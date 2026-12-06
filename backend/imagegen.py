@@ -1,5 +1,6 @@
 """Image generation through a ComfyUI server running Z-Image Turbo."""
 import asyncio
+import base64
 import random
 import re
 import secrets
@@ -115,7 +116,7 @@ async def _free_llm(client, connection):
         return False
 
 
-async def generate(user_id: int, base: str, prompt: str, shape: str = "square", connection: dict | None = None) -> dict:
+async def generate(user_id: int | None, base: str, prompt: str, shape: str = "square", connection: dict | None = None) -> dict:
     width, height = SIZES.get(shape, SIZES["square"])
     seed = random.randrange(2**31)
     started = time.monotonic()
@@ -127,6 +128,9 @@ async def generate(user_id: int, base: str, prompt: str, shape: str = "square", 
                 data = await _run(client, base, prompt, width, height, seed, files, started)
         except httpx.HTTPError as exc:
             raise ValueError(f"Couldn't reach ComfyUI at {base}: {type(exc).__name__}") from exc
+    if user_id is None:   # incognito: nothing is written to disk
+        return {"url": "data:image/png;base64," + base64.b64encode(data).decode(), "width": width, "height": height, "seed": seed,
+                "secs": round(time.monotonic() - started, 1)}
     folder = IMAGE_DIR / str(user_id)
     folder.mkdir(parents=True, exist_ok=True)
     name = secrets.token_urlsafe(12) + ".png"

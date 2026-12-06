@@ -820,7 +820,9 @@ function fillAssistant(wrap, m, live, opts = {}) {
   }
 
   const imgs = steps.filter(s => s.type === "image" && s.url);
-  setHTML(wrap.querySelector(".img-slot"), imgs.map(s => `<a class="gen-image" href="${esc(s.url)}" target="_blank" rel="noopener"><img src="${esc(s.url)}" alt="${esc(s.prompt || "Generated image")}" width="${s.width || 1024}" height="${s.height || 1024}" loading="lazy"></a>`).join(""));
+  setHTML(wrap.querySelector(".img-slot"), imgs.map(s => { const img = `<img src="${esc(s.url)}" alt="${esc(s.prompt || "Generated image")}" width="${s.width || 1024}" height="${s.height || 1024}" loading="lazy">`;
+    // Incognito images are inline data, which browsers won't open in a new tab.
+    return s.url.startsWith("data:") ? `<span class="gen-image">${img}</span>` : `<a class="gen-image" href="${esc(s.url)}" target="_blank" rel="noopener">${img}</a>`; }).join(""));
   const pages = steps.filter(s => s.type === "open" && !s.error && !s.pending);
   setHTML(wrap.querySelector(".src-slot"), !live && pages.length ? `<div class="sources">${pages.map(p => chip(p.url, p.title)).join("")}</div>` : "");
 
@@ -1389,7 +1391,8 @@ async function streamReply(body, applyLocal) {
   const privateMode = S.incognito, session = S.chatSession, connectionId = S.connectionId, modelName = currentModel();
   S.apiFailed = false;
   applyLocal();
-  const privateHistory = privateMode ? S.chat.messages.map(message => ({ role: message.role, content: message.content || "", images: message.role === "user" ? message.images || [] : [] })) : [];
+  const privateHistory = privateMode ? S.chat.messages.map(message => ({ role: message.role, content: message.content || "", images: message.role === "user" ? message.images || [] : [],
+    image_prompts: message.role === "assistant" ? (message.steps || []).filter(s => s.type === "image" && s.url).map(s => s.prompt || "").slice(0, 4) : [] })) : [];
   renderChat();
   const view = $("view");
   view.style.height = "";
