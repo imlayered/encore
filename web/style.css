@@ -933,3 +933,13 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .model-policy-text { flex:1; min-width:0; }
 .model-policy .lbl { font-weight:500; margin:0; }
 .model-policy .meta { margin-top:2px; }
+
+/* Generated images */
+.img-slot:empty { display: none; }
+.img-slot { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.gen-image { display: block; max-width: min(100%, 512px); border-radius: 12px; overflow: hidden; border: 1px solid var(--border); }
+.gen-image img { display: block; width: 100%; height: auto; }
+.image-gen .row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.image-gen .row .field { flex: 1 1 220px; min-width: 0; }
+#comfyStatus:empty { display: none; }
+#comfyStatus { margin-top: 8px; }

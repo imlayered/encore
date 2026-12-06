@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, auth, clock, coder, db, devices, limits, memory, pool, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, auth, clock, coder, db, devices, imagegen, limits, memory, pool, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -168,6 +168,10 @@ def put_settings(data: dict, u=Depends(current_user)):
     if avatar and not avatar.startswith(("https://", "http://")):
         raise HTTPException(400, "Profile picture must be an http(s) URL")
     clean["avatar"] = avatar
+    try:
+        clean["comfyui_url"] = imagegen.normalize_url(str(data.get("comfyui_url") or ""))[:300]
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     clean.update(_default_model_fields(data, u["id"]), onboarded=bool(data.get("onboarded")))
     system = _default_model_fields({"default_connection_id": data.get("system_connection_id"), "default_model": data.get("system_model")}, u["id"])
     clean.update(system_connection_id=system["default_connection_id"], system_model=system["default_model"])
@@ -371,6 +375,27 @@ async def test_device_notifications(u=Depends(current_user)):
     except httpx.HTTPError as exc:
         raise HTTPException(502, "ntfy could not accept the notification. Check the server connection and try again.") from exc
     return {"ok": True}
+
+
+# ======================================================================= images
+class ComfyTest(BaseModel):
+    url: str = Field(min_length=1, max_length=300)
+
+
+@app.post("/api/images/test")
+async def test_image_server(data: ComfyTest, u=Depends(current_user)):
+    try:
+        return await imagegen.check(imagegen.normalize_url(data.url))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/images/{name}")
+def get_image(name: str, u=Depends(current_user)):
+    path = imagegen.path_for(u["id"], name)
+    if not path:
+        raise HTTPException(404, "Image not found")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 # ======================================================================= memory
@@ -674,7 +699,8 @@ async def chat(s: Send, u=Depends(current_user)):
     tool_budget = limits.get()["chat"]
     history = [{"role": "system", "content": agent.system_prompt(settings, web=s.web, mcp_on=use_mcp,
                                                                   task_mode=False, budget=tool_budget,
-                                                                  memories=None if s.incognito and not s.incognito_personalization else tasks.memories_for(u["id"], settings), incognito=s.incognito, model_name=connection["model"] if connection else None)}]
+                                                                  memories=None if s.incognito and not s.incognito_personalization else tasks.memories_for(u["id"], settings), incognito=s.incognito, model_name=connection["model"] if connection else None,
+                                                                  images=agent.image_tools(settings, None if s.incognito else u["id"]))}]
     for m in messages:
         content = m["content"]
         if m.get("images"):

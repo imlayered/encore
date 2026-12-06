@@ -7,7 +7,7 @@ import time
 
 import httpx
 
-from . import clock, memory, webtools, usage, reminders, providers
+from . import clock, imagegen, memory, webtools, usage, reminders, providers
 from .mcp_manager import manager as mcp
 
 LLAMA = "http://127.0.0.1:8081"
@@ -147,7 +147,8 @@ def _zone_label(now, settings: dict | None) -> str:
 
 
 def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, budget: int,
-                  memories: list | None = None, incognito: bool = False, model_name: str | None = None, helpers: bool = True) -> str:
+                  memories: list | None = None, incognito: bool = False, model_name: str | None = None, helpers: bool = True,
+                  images: bool = False) -> str:
     """memories=None means memory is turned off for this user."""
     now = clock.now(settings)
     s = (f"You are encore, a helpful, friendly and knowledgeable assistant running locally "
@@ -172,7 +173,11 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
               "markdown link like [1](https://example.com/page). Never invent URLs.")
     if mcp_on:
         s += "\n\nYou also have tools from connected apps (MCP servers); use them when the request needs them."
-    if web or mcp_on:
+    if images:
+        s += ("\n\nYou can create images with generate_image when the user asks for a picture, drawing, photo or similar. "
+              "Write a detailed English prompt (subject, setting, style, lighting, composition). The image appears under "
+              "your reply automatically: don't link or embed it, just add a short sentence about it.")
+    if web or mcp_on or images:
         s += f"\nYou can make at most {budget} tool calls for this reply."
     if helpers:
         s += ("\n\nYou can hand parts of a request to helper agents with delegate; several delegate calls in one reply run in "
@@ -278,7 +283,8 @@ def _trim_context(history: list):
             m["content"] = "[older tool output removed to save space]"
 
 
-async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: int | None = None) -> str:
+async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: int | None = None,
+                    settings: dict | None = None, connection: dict | None = None) -> str:
     if name in {"create_reminder", "list_reminders", "cancel_reminder"}:
         step.update(type="reminder", action=name)
         if user_id is None:
@@ -340,6 +346,19 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
         except Exception as e:
             step["error"] = str(e)
             return f"Error: {e}"
+    if name == "generate_image":
+        prompt = str(args.get("prompt") or "").strip()
+        step.update(type="image", prompt=prompt[:1000])
+        if not prompt or user_id is None or not (settings or {}).get("comfyui_url"):
+            step["error"] = "Image generation is unavailable here" if prompt else "No prompt"
+            return "Error: " + step["error"]
+        try:
+            out = await imagegen.generate(user_id, settings["comfyui_url"], prompt, str(args.get("shape") or "square"), connection)
+            step.update(url=out["url"], width=out["width"], height=out["height"], secs=out["secs"])
+            return f"Image created ({out['width']}x{out['height']}) and shown to the user."
+        except ValueError as e:
+            step["error"] = str(e)
+            return f"Error: {e}"
     if name in mcp_map:
         conn, tool = mcp_map[name]
         step.update(type="mcp", server=conn.cfg["name"], tool=tool, args=args)
@@ -350,6 +369,10 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
         return out
     step.update(type="mcp", server="?", tool=name, error="unknown tool")
     return f"Error: unknown tool {name}"
+
+
+def image_tools(settings: dict, user_id) -> bool:
+    return user_id is not None and bool(settings.get("comfyui_url"))
 
 
 def thinking_options(think=False, reasoning_level=None):
@@ -383,6 +406,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     if helpers and not is_helper:
         tools += [DELEGATE_TOOL]
     asked = helpers_requested(history) if helpers and not is_helper else None
+    if image_tools(settings, user_id):
+        tools.append(imagegen.TOOL)
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
     started = time.perf_counter()
@@ -534,7 +559,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         step.update(type="mcp", server="encore", tool=name, error="Tool unavailable in this conversation")
                         result = "Error: tool unavailable in this conversation"
                     else:
-                        result = await _run_tool(name, args, mcp_map, step, user_id)
+                        result = await _run_tool(name, args, mcp_map, step, user_id, settings, connection)
                     step.pop("pending", None)
                     await emit("steps", msg)
                     history.append({"role": "tool", "tool_call_id": call["id"], "content": result})

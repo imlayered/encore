@@ -716,6 +716,10 @@ function stepHtml(s) {
       `Read <a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title || host(s.url))}</a>`;
     return `<div class="step">${icon("page")}<div class="what">${label}</div></div>`;
   }
+  if (s.type === "image") {
+    const label = s.pending ? `<span class="shimmer">Creating an image…</span>` : s.error ? `Couldn't create the image: ${esc(s.error)}` : `Created an image${s.secs ? ` in ${s.secs}s` : ""}`;
+    return `<div class="step">${icon("image")}<div class="what">${label}${s.prompt ? `<div class="preview">${esc(s.prompt)}</div>` : ""}</div></div>`;
+  }
   if (s.type === "mcp") {
     const name = `${esc(s.server)} › ${esc(s.tool)}`;
     const label = s.pending ? `<span class="shimmer">Using ${name}</span>` : s.error ? `${name} failed: ${esc(s.error)}` : `Used ${name}`;
@@ -735,7 +739,7 @@ function stepHtml(s) {
 
 function assistantEl() {
   const wrap = document.createElement("div"); wrap.className = "msg assistant";
-  wrap.innerHTML = `<div class="mem-slot"></div><div class="act-slot"></div><div class="content"></div><div class="src-slot"></div><div class="msg-actions"></div>`;
+  wrap.innerHTML = `<div class="mem-slot"></div><div class="act-slot"></div><div class="content"></div><div class="img-slot"></div><div class="src-slot"></div><div class="msg-actions"></div>`;
   return wrap;
 }
 
@@ -763,11 +767,12 @@ function fillAssistant(wrap, m, live, opts = {}) {
     const nP = steps.filter(s => s.type === "open" && !s.error).length;
     const nT = steps.filter(s => s.type === "mcp").length;
     const nA = steps.filter(s => s.type === "agent").length;
+    const nI = steps.filter(s => s.type === "image" && !s.error).length;
     let summary;
     if (busy) {
       const p = steps.find(s => s.pending);
       const agents = steps.filter(s => s.type === "agent" && s.pending).length;
-      summary = `<span class="shimmer">${agents ? `${agents} agent${agents > 1 ? "s" : ""} working` : p ? (p.type === "search" ? "Searching the web" : p.type === "open" ? "Reading pages" : "Using tools")
+      summary = `<span class="shimmer">${agents ? `${agents} agent${agents > 1 ? "s" : ""} working` : p ? (p.type === "search" ? "Searching the web" : p.type === "open" ? "Reading pages" : p.type === "image" ? "Creating an image" : "Using tools")
         : steps.length ? (opts.taskMode ? "Working" : "Thinking") : "Thinking"}</span>`;
     } else {
       const bits = [];
@@ -776,6 +781,7 @@ function fillAssistant(wrap, m, live, opts = {}) {
       if (nP) bits.push(`read ${nP} page${nP > 1 ? "s" : ""}`);
       if (nT) bits.push(`${nT} tool call${nT > 1 ? "s" : ""}`);
       if (nA) bits.push(`${nA} agent${nA > 1 ? "s" : ""}`);
+      if (nI) bits.push(`${nI} image${nI > 1 ? "s" : ""}`);
       summary = bits.join(" · ") || "Activity";
     }
     let det = slot.querySelector("details");
@@ -813,6 +819,8 @@ function fillAssistant(wrap, m, live, opts = {}) {
     else content.appendChild(dot);
   }
 
+  const imgs = steps.filter(s => s.type === "image" && s.url);
+  setHTML(wrap.querySelector(".img-slot"), imgs.map(s => `<a class="gen-image" href="${esc(s.url)}" target="_blank" rel="noopener"><img src="${esc(s.url)}" alt="${esc(s.prompt || "Generated image")}" width="${s.width || 1024}" height="${s.height || 1024}" loading="lazy"></a>`).join(""));
   const pages = steps.filter(s => s.type === "open" && !s.error && !s.pending);
   setHTML(wrap.querySelector(".src-slot"), !live && pages.length ? `<div class="sources">${pages.map(p => chip(p.url, p.title)).join("")}</div>` : "");
 
@@ -1876,8 +1884,23 @@ function showTab(tab) {
 }
 
 async function modelsTab(panel) {
-  panel.innerHTML = `<div class="sec"><div class="line"><span class="lbl">API models</span><button class="btn sm" id="addApiModel" hidden>Add connection</button></div><div class="sub" id="apiModelPolicyNote"></div></div><div id="apiModelPolicy"></div><div id="apiModelForm"></div><div id="apiModelList"></div>`;
+  panel.innerHTML = `<div class="sec"><div class="line"><span class="lbl">API models</span><button class="btn sm" id="addApiModel" hidden>Add connection</button></div><div class="sub" id="apiModelPolicyNote"></div></div><div id="apiModelPolicy"></div><div id="apiModelForm"></div><div id="apiModelList"></div>
+    <div class="sec image-gen"><label class="lbl" for="comfyUrl">Image generation</label>
+      <div class="meta">Address of a ComfyUI server with Z-Image Turbo, such as http://192.168.1.20:8188. Chats can then create images. On a llama.cpp connection the chat model is unloaded while an image is made, so both fit on one GPU.</div>
+      <div class="row"><input class="field grow" id="comfyUrl" type="url" placeholder="http://host:8188" value="${esc(S.settings.comfyui_url || "")}"><button class="pill" id="comfyTest">Test</button><button class="pill primary" id="comfySave">Save</button></div>
+      <div class="meta" id="comfyStatus" role="status"></div></div>`;
   $("addApiModel").onclick = () => apiModelForm();
+  const comfyStatus = t => $("comfyStatus").textContent = t;
+  $("comfyTest").onclick = async () => {
+    const url = $("comfyUrl").value.trim(); if (!url) return comfyStatus("Enter the ComfyUI address first.");
+    comfyStatus("Testing…");
+    try { const r = await api("/api/images/test", { body: { url } }); comfyStatus(`Connected${r.device ? ` · ${r.device}` : ""} · using ${r.files.model}`); }
+    catch (err) { comfyStatus(err.message); }
+  };
+  $("comfySave").onclick = async () => {
+    try { S.settings = await api("/api/settings", { method: "PUT", body: { comfyui_url: $("comfyUrl").value.trim() } }); comfyStatus(S.settings.comfyui_url ? "Saved. Chats can create images now." : "Saved. Image generation is off."); }
+    catch (err) { comfyStatus(err.message); }
+  };
   await loadModelConnections();
   if (curTab !== "models") return;
   renderModelPolicy();
