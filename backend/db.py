@@ -1,0 +1,148 @@
+"""Tiny SQLite layer over data/app.db."""
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = ROOT / "data" / "app.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS model_connections (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, kind TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL,
+  key_cipher TEXT NOT NULL DEFAULT '', reasoning_mode TEXT NOT NULL DEFAULT 'none',
+  max_tokens INTEGER NOT NULL DEFAULT 4096
+);
+CREATE TABLE IF NOT EXISTS reminders (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, message TEXT NOT NULL,
+  due REAL NOT NULL, created REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+  sent REAL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL,
+  last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS reminders_due ON reminders(status,next_attempt);
+CREATE TABLE IF NOT EXISTS server_settings (
+  key TEXT PRIMARY KEY, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notification_channels (
+  user_id INTEGER PRIMARY KEY, data TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS usage_events (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, created REAL NOT NULL,
+  kind TEXT NOT NULL, prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_user_time ON usage_events(user_id, created);
+CREATE TABLE IF NOT EXISTS recommendations (
+  user_id INTEGER PRIMARY KEY, data TEXT NOT NULL DEFAULT '[]',
+  source_updated REAL NOT NULL, generated REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL COLLATE NOCASE, pw_hash TEXT NOT NULL,
+  is_admin INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created REAL NOT NULL, expires REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_settings (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS chats (
+  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL, updated REAL NOT NULL, messages TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS chats_user ON chats(user_id, updated);
+CREATE TABLE IF NOT EXISTS schedules (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, prompt TEXT NOT NULL, kind TEXT NOT NULL, spec TEXT NOT NULL,
+  options TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1,
+  next_run REAL, last_run REAL, last_task_id INTEGER, created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL, prompt TEXT NOT NULL, options TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'queued',            -- queued | running | done | error | cancelled
+  created REAL NOT NULL, started REAL, finished REAL,
+  result TEXT, reasoning TEXT, steps TEXT NOT NULL DEFAULT '[]', error TEXT, stats TEXT,
+  schedule_id INTEGER REFERENCES schedules(id) ON DELETE SET NULL, seen INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS tasks_user ON tasks(user_id, created);
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, transport TEXT NOT NULL,   -- stdio | http | sse
+  command TEXT, args TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}',
+  url TEXT, headers TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL
+);
+"""
+
+JSON_COLS = {"messages", "spec", "options", "steps", "args", "env", "headers", "data"}
+
+
+def connect():
+    c = sqlite3.connect(DB_PATH, timeout=15)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    return c
+
+
+def init():
+    DB_PATH.parent.mkdir(exist_ok=True)
+    with closing(connect()) as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.executescript(SCHEMA)
+        columns = {row[1] for row in c.execute("PRAGMA table_info(chats)")}
+        for name, definition in {
+            "title_initial": "INTEGER NOT NULL DEFAULT 0",
+            "title_idle_updated": "REAL NOT NULL DEFAULT 0",
+            "title_manual": "INTEGER NOT NULL DEFAULT 0",
+            "pinned": "INTEGER NOT NULL DEFAULT 0",
+            "connection_id": "INTEGER",
+            "model_label": "TEXT",
+        }.items():
+            if name not in columns:
+                c.execute(f"ALTER TABLE chats ADD COLUMN {name} {definition}")
+        if "keep_loaded" not in {row[1] for row in c.execute("PRAGMA table_info(model_connections)")}:
+            c.execute("ALTER TABLE model_connections ADD COLUMN keep_loaded INTEGER NOT NULL DEFAULT 0")
+        if "model" not in {row[1] for row in c.execute("PRAGMA table_info(usage_events)")}:
+            c.execute("ALTER TABLE usage_events ADD COLUMN model TEXT")
+        c.commit()
+
+
+def _row(r):
+    d = dict(r)
+    for k in JSON_COLS & d.keys():
+        if isinstance(d[k], str):
+            try:
+                d[k] = json.loads(d[k])
+            except ValueError:
+                pass
+    return d
+
+
+def _args(args):
+    return tuple(json.dumps(a) if isinstance(a, (dict, list)) else a for a in args)
+
+
+def all(sql, *args):
+    with closing(connect()) as c:
+        return [_row(r) for r in c.execute(sql, _args(args)).fetchall()]
+
+
+def one(sql, *args):
+    with closing(connect()) as c:
+        r = c.execute(sql, _args(args)).fetchone()
+        return _row(r) if r else None
+
+
+def run(sql, *args):
+    """Execute a write; returns lastrowid."""
+    with closing(connect()) as c:
+        cur = c.execute(sql, _args(args))
+        c.commit()
+        return cur.lastrowid
+
+
+def update(table, id_, **fields):
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    run(f"UPDATE {table} SET {cols} WHERE id=?", *fields.values(), id_)

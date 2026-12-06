@@ -1,0 +1,970 @@
+"""FastAPI app: auth, chats (streamed agent replies), background tasks, schedules, MCP connectors, static UI."""
+import asyncio
+import json
+import os
+import secrets
+import shlex
+import time
+from contextlib import asynccontextmanager
+from typing import Literal
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import agent, auth, db, memory, sysstats, tasks, titles, notifications, reminders, providers
+from .auth import admin_user, current_user
+from .model_manager import manager as model_manager
+from .mcp_manager import manager as mcp
+
+CHAT_TOOL_BUDGET = 6
+WEB_DIR = db.ROOT / "web"
+STARTED_AT = time.monotonic()
+
+
+@asynccontextmanager
+async def lifespan(app):
+    db.init()
+    titles.clean_existing_titles()
+    await model_manager.start()
+    bg = [asyncio.create_task(tasks.worker()), asyncio.create_task(tasks.scheduler()), asyncio.create_task(titles.worker()), asyncio.create_task(reminders.worker())]
+    asyncio.create_task(mcp.start_all())
+    yield
+    for t in bg:
+        t.cancel()
+    await asyncio.gather(*bg, return_exceptions=True)
+    await model_manager.close()
+    await mcp.stop_all()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def no_cache(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Frame-Options"] = "DENY"
+    return resp
+
+
+# ======================================================================= auth
+class Creds(BaseModel):
+    username: str
+    password: str
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    needs_setup = db.one("SELECT COUNT(*) n FROM users")["n"] == 0
+    return {"needs_setup": needs_setup, "user": auth.user_from_request(request)}
+
+
+@app.post("/api/auth/setup")
+def setup(c: Creds, response: Response):
+    if db.one("SELECT COUNT(*) n FROM users")["n"]:
+        raise HTTPException(400, "Already set up")
+    auth.validate_new(c.username, c.password)
+    uid = db.run("INSERT INTO users(username,pw_hash,is_admin,created) VALUES(?,?,1,?)",
+                 c.username, auth.hash_password(c.password), time.time())
+    auth.set_cookie(response, auth.create_session(uid))
+    return {"ok": True}
+
+
+@app.post("/api/auth/login")
+def login(c: Creds, request: Request, response: Response):
+    ip = request.client.host if request.client else "?"
+    auth.check_rate(ip)
+    u = db.one("SELECT * FROM users WHERE username=?", c.username)
+    if not u or not auth.verify_password(c.password, u["pw_hash"]):
+        auth.record_fail(ip)
+        raise HTTPException(401, "Wrong username or password")
+    auth.set_cookie(response, auth.create_session(u["id"]))
+    return {"ok": True}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    if tok := request.cookies.get(auth.COOKIE):
+        db.run("DELETE FROM sessions WHERE token=?", tok)
+    response.delete_cookie(auth.COOKIE, path="/")
+    return {"ok": True}
+
+
+class PwChange(BaseModel):
+    old: str
+    new: str
+
+
+@app.post("/api/auth/password")
+def change_password(p: PwChange, request: Request, u=Depends(current_user)):
+    row = db.one("SELECT pw_hash FROM users WHERE id=?", u["id"])
+    if not auth.verify_password(p.old, row["pw_hash"]):
+        raise HTTPException(400, "Current password is wrong")
+    auth.validate_new(u["username"], p.new)
+    db.update("users", u["id"], pw_hash=auth.hash_password(p.new))
+    db.run("DELETE FROM sessions WHERE user_id=? AND token<>?", u["id"], request.cookies.get(auth.COOKIE))
+    return {"ok": True}
+
+
+# ---- user management (admin)
+class NewUser(Creds):
+    is_admin: bool = False
+
+
+@app.get("/api/users")
+def list_users(_=Depends(admin_user)):
+    return db.all("SELECT id, username, is_admin, created FROM users ORDER BY id")
+
+
+@app.post("/api/users")
+def add_user(n: NewUser, _=Depends(admin_user)):
+    auth.validate_new(n.username, n.password)
+    if db.one("SELECT 1 FROM users WHERE username=?", n.username):
+        raise HTTPException(400, "That username is taken")
+    db.run("INSERT INTO users(username,pw_hash,is_admin,created) VALUES(?,?,?,?)",
+           n.username, auth.hash_password(n.password), int(n.is_admin), time.time())
+    return {"ok": True}
+
+
+@app.delete("/api/users/{uid}")
+def delete_user(uid: int, u=Depends(admin_user)):
+    if uid == u["id"]:
+        raise HTTPException(400, "You can't delete yourself")
+    db.run("DELETE FROM users WHERE id=?", uid)
+    return {"ok": True}
+
+
+# ======================================================================= settings & health
+@app.get("/api/settings")
+def get_settings(u=Depends(current_user)):
+    return tasks.user_settings(u["id"])
+
+
+@app.put("/api/settings")
+def put_settings(data: dict, u=Depends(current_user)):
+    data = {**tasks.user_settings(u["id"]), **data}
+    clean = {"custom": str(data.get("custom", ""))[:4000], "temp": max(0.0, min(1.5, float(data.get("temp", 0.7)))),
+             "memory": bool(data.get("memory", True))}
+    reasoning = data.get("default_reasoning", "off")
+    time_format = data.get("time_format", "system")
+    if reasoning not in ("off", "low", "high", "xhigh"):
+        raise HTTPException(400, "Invalid default reasoning level")
+    if time_format not in ("system", "12h", "24h"):
+        raise HTTPException(400, "Invalid time format")
+    clean.update(display_name=str(data.get("display_name") or "").strip()[:64],
+                 default_reasoning=reasoning, time_format=time_format)
+    for key in ("default_web", "default_apps", "auto_scroll", "suggestions_enabled", "show_metrics"):
+        if not isinstance(data.get(key), bool):
+            raise HTTPException(400, f"{key} must be true or false")
+        clean[key] = data[key]
+    avatar = str(data.get("avatar") or "").strip()[:500]
+    if avatar and not avatar.startswith(("https://", "http://")):
+        raise HTTPException(400, "Profile picture must be an http(s) URL")
+    clean["avatar"] = avatar
+    clean.update(_default_model_fields(data, u["id"]), onboarded=bool(data.get("onboarded")))
+    system = _default_model_fields({"default_connection_id": data.get("system_connection_id"), "default_model": data.get("system_model")}, u["id"])
+    clean.update(system_connection_id=system["default_connection_id"], system_model=system["default_model"])
+    db.run("INSERT INTO user_settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
+           u["id"], clean)
+    return clean
+
+
+def _default_model_fields(data, user_id):
+    """The connection and model new chats start with."""
+    cid, model = data.get("default_connection_id"), str(data.get("default_model") or "").strip()[:200]
+    if not isinstance(cid, int) or not db.one("SELECT 1 FROM model_connections WHERE id=? AND user_id=?", cid, user_id):
+        return {"default_connection_id": None, "default_model": ""}
+    return {"default_connection_id": cid, "default_model": model}
+
+
+class Onboarding(BaseModel):
+    display_name: str = Field(default="", max_length=64)
+    custom: str = Field(default="", max_length=4000)
+    default_web: bool = True
+    default_apps: bool = True
+    memory: bool = True
+    suggestions_enabled: bool = True
+    connection_id: int
+    model: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/onboarding")
+def finish_onboarding(data: Onboarding, u=Depends(current_user)):
+    """Finish guided setup; requires a model connection."""
+    if not db.one("SELECT 1 FROM model_connections WHERE id=? AND user_id=?", data.connection_id, u["id"]):
+        raise HTTPException(400, "Connect a model before finishing setup")
+    if not data.model.strip():
+        raise HTTPException(400, "Choose a model")
+    payload = data.model_dump(exclude={"connection_id", "model"})
+    payload.update(display_name=data.display_name.strip(), default_connection_id=data.connection_id,
+                   default_model=data.model.strip(), onboarded=True)
+    return put_settings(payload, u)
+
+
+class ModelConnectionIn(BaseModel):
+    name: str = Field(min_length=1,max_length=80)
+    kind: Literal["openai","llama","anthropic"]
+    base_url: str = Field(min_length=1,max_length=500)
+    api_key: str | None = Field(default=None,max_length=8192)
+    reasoning_mode: Literal["none","openai","llama","anthropic_adaptive","anthropic_budget"] = "none"
+    max_tokens: int = Field(default=4096,ge=128,le=131072)
+    keep_loaded: bool = False
+
+
+def _connection_fields(data, previous=None):
+    try:base_url=providers.normalize_url(data.base_url)
+    except ValueError as exc:raise HTTPException(400,str(exc)) from exc
+    if not data.name.strip():raise HTTPException(400,"Name is required")
+    if (data.kind=="anthropic" and data.reasoning_mode not in ("none","anthropic_adaptive","anthropic_budget")) or (data.kind!="anthropic" and data.reasoning_mode.startswith("anthropic")):
+        raise HTTPException(400,"Choose reasoning controls compatible with this API type")
+    from . import provider_keys
+    from urllib.parse import urlsplit
+    same_origin = previous and urlsplit(previous["base_url"]).netloc == urlsplit(base_url).netloc and urlsplit(previous["base_url"]).scheme == urlsplit(base_url).scheme
+    key=provider_keys.encrypt(data.api_key.strip()) if data.api_key and data.api_key.strip() else previous["key_cipher"] if same_origin else ""
+    return dict(name=data.name.strip(),kind=data.kind,base_url=base_url,key_cipher=key,reasoning_mode=data.reasoning_mode,max_tokens=data.max_tokens,keep_loaded=int(data.keep_loaded))
+
+
+@app.get("/api/model-connections")
+def model_connections(u=Depends(current_user)):
+    return [providers.public(row) for row in db.all("SELECT * FROM model_connections WHERE user_id=? ORDER BY name",u["id"])]
+
+
+@app.post("/api/model-connections")
+def add_model_connection(data:ModelConnectionIn,u=Depends(current_user)):
+    fields=_connection_fields(data)
+    cid=db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model,key_cipher,reasoning_mode,max_tokens,keep_loaded) VALUES(?,?,?,?,'',?,?,?,?)",u["id"],*(fields[k] for k in ("name","kind","base_url","key_cipher","reasoning_mode","max_tokens","keep_loaded")))
+    return providers.public(db.one("SELECT * FROM model_connections WHERE id=?",cid))
+
+
+@app.put("/api/model-connections/{cid}")
+def update_model_connection(cid:int,data:ModelConnectionIn,u=Depends(current_user)):
+    previous=db.one("SELECT * FROM model_connections WHERE id=? AND user_id=?",cid,u["id"])
+    if not previous:raise HTTPException(404,"Connection not found")
+    db.update("model_connections",cid,**_connection_fields(data,previous))
+    return providers.public(db.one("SELECT * FROM model_connections WHERE id=?",cid))
+
+
+@app.delete("/api/model-connections/{cid}")
+def delete_model_connection(cid:int,u=Depends(current_user)):
+    db.run("DELETE FROM model_connections WHERE id=? AND user_id=?",cid,u["id"])
+    return {"ok":True}
+
+
+@app.get("/api/model-connections/{cid}/models")
+async def connection_models(cid:int,u=Depends(current_user)):
+    try:
+        connection=providers.get(cid,u["id"],need_model=False)
+        async with httpx.AsyncClient(timeout=15) as client:
+            response=await client.get(connection["base_url"]+"/models",headers=providers.headers(connection))
+        if response.status_code!=200:raise ValueError(f"Model listing failed (HTTP {response.status_code}). Check the base URL and API key.")
+        data=response.json()
+        return {"models":[item["id"] for item in data.get("data",[]) if isinstance(item.get("id"),str)]}
+    except (ValueError,httpx.HTTPError) as exc:
+        raise HTTPException(400,str(exc) if isinstance(exc,ValueError) else "Could not connect to this API") from exc
+
+
+@app.get("/api/notifications/devices")
+def device_notifications(u=Depends(current_user)):
+    return notifications.device_config(u["id"])
+
+
+class DeviceNotifications(BaseModel):
+    enabled: bool = False
+    include_preview: bool = False
+    base_url: str = Field(default="", max_length=300)
+
+
+@app.put("/api/notifications/devices")
+def save_device_notifications(data: DeviceNotifications, u=Depends(current_user)):
+    from urllib.parse import urlsplit
+    base_url = data.base_url.strip().rstrip("/")
+    if base_url:
+        parts = urlsplit(base_url)
+        if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+            raise HTTPException(400, "Enter an http(s) address for encore without a query, fragment or credentials")
+    config = {**notifications.device_config(u["id"]), "enabled": data.enabled, "include_preview": data.include_preview, "base_url": base_url}
+    db.run("UPDATE notification_channels SET data=? WHERE user_id=?", config, u["id"])
+    return config
+
+
+@app.post("/api/notifications/devices/test")
+async def test_device_notifications(u=Depends(current_user)):
+    try:
+        await notifications.send_devices(notifications.device_config(u["id"]), "Test notification", "Your devices are connected to encore.")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "ntfy could not accept the notification. Check the server connection and try again.") from exc
+    return {"ok": True}
+
+
+# ======================================================================= memory
+class MemoryIn(BaseModel):
+    content: str = Field(min_length=1, max_length=memory.MAX_LEN)
+
+
+@app.get("/api/memories")
+def list_memories(u=Depends(current_user)):
+    return memory.list_for(u["id"])
+
+
+@app.post("/api/memories")
+def add_memory(m: MemoryIn, u=Depends(current_user)):
+    try:
+        return {"id": memory.add(u["id"], m.content)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.put("/api/memories/{mid}")
+def edit_memory(mid: int, m: MemoryIn, u=Depends(current_user)):
+    if not db.one("SELECT 1 FROM memories WHERE id=? AND user_id=?", mid, u["id"]):
+        raise HTTPException(404, "Memory not found")
+    db.update("memories", mid, content=" ".join(m.content.split()))
+    return {"ok": True}
+
+
+@app.delete("/api/memories/{mid}")
+def delete_memory(mid: int, u=Depends(current_user)):
+    memory.delete(u["id"], mid)
+    return {"ok": True}
+
+
+@app.delete("/api/memories")
+def clear_memories(u=Depends(current_user)):
+    db.run("DELETE FROM memories WHERE user_id=?", u["id"])
+    return {"ok": True}
+
+
+@app.get("/api/system")
+async def system_stats(_=Depends(current_user)):
+    return await asyncio.to_thread(sysstats.snapshot)
+
+
+class ReminderCreate(BaseModel):
+    message: str = Field(min_length=1, max_length=1000)
+    delay_seconds: float | None = None
+    at: str | None = None
+
+
+@app.get("/api/reminders")
+def list_reminders(u=Depends(current_user)):
+    return reminders.list_for(u["id"])
+
+
+@app.post("/api/reminders")
+def create_reminder(data: ReminderCreate, u=Depends(current_user)):
+    try:
+        return reminders.create(u["id"], data.message, delay_seconds=data.delay_seconds, at=data.at)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/api/reminders/{rid}")
+def cancel_reminder(rid: int, u=Depends(current_user)):
+    if not reminders.cancel(u["id"], rid):
+        raise HTTPException(409, "Reminder is already sent, sending, cancelled, or not found")
+    return {"ok": True}
+
+
+class ModelState(BaseModel):
+    loaded: bool
+
+
+@app.post("/api/model")
+async def change_model(data: ModelState, _=Depends(admin_user)):
+    from .model_manager import ModelUnavailable
+    try:
+        return await model_manager.set_loaded(data.loaded)
+    except ModelUnavailable as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.get("/api/health")
+async def health(u=Depends(current_user)):
+    busy = bool(titles.active or tasks.live)
+    model = "offline"
+    # Only probe llama-server when running; a refused connection takes ~2s on Windows.
+    if model_manager.state in ("ready", "loading") or model_manager.leases:
+        try:
+            async with httpx.AsyncClient(timeout=3) as c:
+                r = await c.get(f"{agent.LLAMA}/health")
+                if r.status_code == 200:
+                    slots = await c.get(f"{agent.LLAMA}/slots")
+                    if slots.status_code == 200:
+                        busy = busy or any(slot.get("is_processing", False) for slot in slots.json())
+            model = "ready" if r.status_code == 200 else "loading"
+        except httpx.HTTPError:
+            model = "offline"
+    unseen = db.one("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND seen=0 AND status IN ('done','error')", u["id"])["n"]
+    running = db.one("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND status IN ('queued','running')", u["id"])["n"]
+    mcp_tools = sum(len(c.tools) for c in mcp.conns.values() if c.status == "connected")
+    return {"model_control": model_manager.snapshot(), "model": model, "unseen_tasks": unseen, "active_tasks": running, "mcp_tools": mcp_tools, "busy": busy}
+
+
+@app.get("/api/about")
+async def about(_=Depends(current_user)):
+    import platform
+    import psutil
+    from importlib.metadata import version
+    control = model_manager.snapshot()
+    system = await asyncio.to_thread(sysstats.snapshot)
+    model = {"name": "Qwen4-35B-A3B", "quantization": "Q4_K_M", "engine": "llama.cpp",
+             "context_tokens": 32768, "vision": None, "state": control["state"],
+             "desired_loaded": control["desired_loaded"], "temporary": control["temporary"]}
+    if control["state"] == "ready":
+        try:
+            async with httpx.AsyncClient(timeout=3) as client:
+                response = await client.get(f"{agent.LLAMA}/props")
+                if response.status_code == 200:
+                    props = response.json()
+                    model["alias"] = props.get("model_alias")
+                    model["quantization"] = props.get("model_ftype") or model["quantization"]
+                    model["context_tokens"] = props.get("default_generation_settings", {}).get("n_ctx", 32768)
+                    model["vision"] = props.get("modalities", {}).get("vision", False)
+        except httpx.HTTPError:
+            pass
+    return {"system": {"os": f"{platform.system()} {platform.release()}", "architecture": platform.machine(),
+                       "processor": platform.processor(), "physical_cores": psutil.cpu_count(logical=False),
+                       "logical_cores": psutil.cpu_count(), "ram_total": system["ram_total"],
+                       "gpu": system.get("gpu")},
+            "server": {"python": platform.python_version(), "fastapi": version("fastapi"),
+                       "uptime_seconds": round(time.monotonic() - STARTED_AT)}, "model": model}
+
+
+@app.get("/api/suggestions")
+def suggestions(u=Depends(current_user)):
+    if not tasks.user_settings(u["id"]).get("suggestions_enabled", True):
+        return {"items": [], "generated": None}
+    row = db.one("SELECT data,generated FROM recommendations WHERE user_id=?", u["id"])
+    return {"items": row["data"] if row else [], "generated": row["generated"] if row else None}
+
+
+@app.get("/api/usage")
+def usage_analytics(u=Depends(current_user)):
+    totals = db.one("SELECT COUNT(*) requests, COALESCE(SUM(prompt_tokens),0) input_tokens, "
+                    "COALESCE(SUM(completion_tokens),0) output_tokens, MIN(created) started "
+                    "FROM usage_events WHERE user_id=?", u["id"])
+    events = db.all("SELECT created,kind,prompt_tokens,completion_tokens,model FROM usage_events "
+                    "WHERE user_id=? AND created>=? ORDER BY created", u["id"], time.time() - 30 * 86400)
+    return {"totals": totals, "events": events}
+
+
+# ======================================================================= chats
+def _chat(cid: str, u):
+    c = db.one("SELECT * FROM chats WHERE id=? AND user_id=?", cid, u["id"])
+    if not c:
+        raise HTTPException(404, "Chat not found")
+    return c
+
+
+@app.get("/api/chats")
+def list_chats(q: str = "", u=Depends(current_user)):
+    if q:
+        like = f"%{q}%"
+        return db.all("SELECT id,title,updated,pinned FROM chats WHERE user_id=? AND (title LIKE ? OR messages LIKE ?) "
+                      "ORDER BY pinned DESC, updated DESC", u["id"], like, like)
+    return db.all("SELECT id,title,updated,pinned FROM chats WHERE user_id=? ORDER BY pinned DESC, updated DESC", u["id"])
+
+
+@app.get("/api/chats/{cid}")
+def get_chat(cid: str, u=Depends(current_user)):
+    return _chat(cid, u)
+
+
+class ChatPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    pinned: bool | None = None
+
+
+@app.patch("/api/chats/{cid}")
+def rename_chat(cid: str, p: ChatPatch, u=Depends(current_user)):
+    _chat(cid, u)
+    fields = {}
+    if p.title is not None:
+        if not p.title.strip():
+            raise HTTPException(400, "Title cannot be blank")
+        fields.update(title=p.title.strip(), title_manual=1)
+    if p.pinned is not None:
+        fields["pinned"] = int(p.pinned)
+    db.update("chats", cid, **fields)
+    return {"ok": True}
+
+
+@app.delete("/api/chats/{cid}")
+def delete_chat(cid: str, u=Depends(current_user)):
+    db.run("DELETE FROM chats WHERE id=? AND user_id=?", cid, u["id"])
+    db.run("DELETE FROM recommendations WHERE user_id=?", u["id"])
+    return {"ok": True}
+
+
+@app.delete("/api/chats")
+def delete_all_chats(u=Depends(current_user)):
+    db.run("DELETE FROM chats WHERE user_id=?", u["id"])
+    db.run("DELETE FROM recommendations WHERE user_id=?", u["id"])
+    return {"ok": True}
+
+
+class IncognitoMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(default="", max_length=80000)
+    images: list[str] = Field(default_factory=list, max_length=4)
+
+
+class Send(BaseModel):
+    connection_id: int | None = Field(default=None, gt=0)
+    model: str | None = Field(default=None, max_length=200)
+    incognito: bool = False
+    incognito_personalization: bool = False
+    incognito_history: list[IncognitoMessage] = Field(default_factory=list, max_length=80)
+    chat_id: str | None = None
+    content: str | None = None       # new user message
+    images: list[str] = Field(default_factory=list, max_length=4)
+    edit_index: int | None = None    # replace the user message at this index (drops everything after)
+    regenerate: bool = False         # drop the last assistant reply and answer again
+    web: bool = True
+    think: bool = False
+    reasoning_level: Literal["off", "low", "high", "xhigh"] | None = None
+    mcp: bool = True
+
+
+def _sse(obj) -> str:
+    return f"data: {json.dumps(obj)}\n\n"
+
+
+@app.post("/api/chat")
+async def chat(s: Send, u=Depends(current_user)):
+    try:connection = providers.get(s.connection_id,u["id"],s.model)
+    except ValueError as exc:raise HTTPException(400,str(exc)) from exc
+    if connection is None and not model_manager.desired_loaded:
+        raise HTTPException(400, "Choose a model to chat with.")
+    import base64
+    import binascii
+    import re
+    if s.incognito and s.chat_id:
+        raise HTTPException(400, "Incognito chats cannot reference saved chats")
+    if s.incognito_history and not s.incognito:
+        raise HTTPException(400, "Incognito history requires incognito mode")
+    private_messages = [message.model_dump() for message in s.incognito_history] if s.incognito else []
+    if s.incognito:
+        if not private_messages or private_messages[0]["role"] != "user" or private_messages[-1]["role"] != "user":
+            raise HTTPException(400, "An incognito request must end with a user message")
+        if sum(len(m["content"]) for m in private_messages) > 100000 or sum(len(image) for m in private_messages for image in m["images"]) > 56000000:
+            raise HTTPException(400, "This incognito conversation is too large. Start a new chat.")
+    for image in s.images + [image for message in private_messages for image in message["images"]]:
+        if len(image) > 7_000_000 or not re.fullmatch(r"data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+", image):
+            raise HTTPException(400, "Invalid image attachment")
+        try:
+            raw = base64.b64decode(image.split(",", 1)[1], validate=True)
+        except (ValueError, binascii.Error):
+            raise HTTPException(400, "Invalid image attachment")
+        if len(raw) > 5 * 1024 * 1024:
+            raise HTTPException(400, "Each image must be 5 MB or smaller")
+    if s.incognito:
+        c = {"id": None, "title": "Incognito"}
+        messages = private_messages
+    elif s.chat_id:
+        c = _chat(s.chat_id, u)
+        messages = c["messages"]
+    else:
+        if not s.content and not s.images:
+            raise HTTPException(400, "Empty message")
+        c = {"id": secrets.token_urlsafe(9), "title": "New conversation"}
+        messages = []
+        db.run("INSERT INTO chats(id,user_id,title,updated,messages) VALUES(?,?,?,?,?)",
+               c["id"], u["id"], c["title"], time.time(), [])
+    if not s.incognito:
+        if s.regenerate:
+            if messages and messages[-1]["role"] == "assistant":
+                messages.pop()
+        elif s.edit_index is not None:
+            if not (0 <= s.edit_index < len(messages)) or messages[s.edit_index]["role"] != "user" or not s.content:
+                raise HTTPException(400, "Bad edit")
+            messages = messages[: s.edit_index] + [{"role": "user", "content": s.content or "", "images": s.images}]
+        else:
+            if not s.content and not s.images:
+                raise HTTPException(400, "Empty message")
+            messages.append({"role": "user", "content": s.content or "", "images": s.images})
+    if not messages or messages[-1]["role"] != "user":
+        raise HTTPException(400, "Nothing to answer")
+    if not s.incognito:
+        db.update("chats", c["id"], messages=messages, updated=time.time(), connection_id=s.connection_id, model_label=connection["model"] if connection else "Qwen4-35B-A3B")
+
+    settings = tasks.user_settings(u["id"])
+    if s.incognito and not s.incognito_personalization:
+        settings = {"temp": settings.get("temp", 0.7), "memory": False}
+    use_mcp = s.mcp and bool(mcp.conns) and not s.incognito
+    history = [{"role": "system", "content": agent.system_prompt(settings, web=s.web, mcp_on=use_mcp,
+                                                                  task_mode=False, budget=CHAT_TOOL_BUDGET,
+                                                                  memories=None if s.incognito and not s.incognito_personalization else tasks.memories_for(u["id"], settings), incognito=s.incognito, model_name=connection["model"] if connection else None)}]
+    for m in messages:
+        content = m["content"]
+        if m.get("images"):
+            content = [{"type": "text", "text": content or "Describe this image."}] + [
+                {"type": "image_url", "image_url": {"url": image}} for image in m["images"]]
+        history.append({"role": m["role"], "content": content})
+
+    queue: asyncio.Queue = asyncio.Queue()
+    partial = {"content": "", "reasoning": "", "steps": []}
+
+    async def on_event(kind, payload):
+        if kind == "content":
+            partial["content"] += payload
+            await queue.put({"t": "content", "d": payload})
+        elif kind == "content_set":
+            partial["content"] = payload
+            await queue.put({"t": "content_set", "v": payload})
+        elif kind == "reasoning":
+            partial["reasoning"] += payload
+            await queue.put({"t": "reasoning", "d": payload})
+        elif kind == "steps":
+            partial["steps"] = payload["steps"]
+            await queue.put({"t": "steps", "v": payload["steps"]})
+        elif kind == "loading":
+            await queue.put({"t": "loading", "model": payload})
+        elif kind == "loaded":
+            await queue.put({"t": "loaded"})
+
+    async def work():
+        try:
+            async with providers.model_lease(connection):
+                final = await agent.run_agent(history, settings=settings, web=s.web, think=s.think, use_mcp=use_mcp,
+                                              budget=CHAT_TOOL_BUDGET, on_event=on_event,
+                                              user_id=None if s.incognito else u["id"], use_memory=not s.incognito and settings.get("memory", True),
+                                              usage_kind="incognito" if s.incognito else "chat", reasoning_level=s.reasoning_level, connection=connection,
+                                              shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"})
+            await queue.put({"t": "done", "message": final})
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            await queue.put({"t": "error", "error": str(e)})
+
+    def save(msg):
+        msg.setdefault("role", "assistant")
+        if connection:
+            msg.setdefault("model", connection["model"])
+        if s.incognito:
+            return
+        db.update("chats", c["id"], messages=messages + [msg], updated=time.time())
+
+    async def stream():
+        active_key = c["id"] or secrets.token_urlsafe(9)
+        titles.active.add(active_key)
+        job = asyncio.create_task(work())
+        saved = False
+        try:
+            if not s.incognito:
+                yield _sse({"t": "chat", "id": c["id"], "title": c["title"]})
+            else:
+                yield _sse({"t": "incognito"})
+            while True:
+                ev = await queue.get()
+                if ev["t"] == "done":
+                    ev["message"]["content"] = ev["message"]["content"] or "*(no answer)*"
+                    save(ev["message"]); saved = True
+                elif ev["t"] == "error":
+                    save({**partial, "content": partial["content"].strip(), "error": ev["error"]}); saved = True
+                yield _sse(ev)
+                if ev["t"] in ("done", "error"):
+                    break
+        finally:
+            if not saved:     # disconnected or stopped: keep the partial reply
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+                for st in partial["steps"]:
+                    st.pop("pending", None)
+                save({**partial, "content": partial["content"] or "*(stopped)*"})
+            titles.active.discard(active_key)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"X-Accel-Buffering": "no"})
+
+
+@app.post("/api/incognito/chat")
+async def incognito_chat(s: Send, u=Depends(current_user)):
+    if not s.incognito:
+        raise HTTPException(400, "Incognito mode is required")
+    return await chat(s, u)
+
+
+# ======================================================================= tasks
+class NewTask(BaseModel):
+    connection_id: int | None = Field(default=None, gt=0)
+    model: str | None = Field(default=None, max_length=200)
+    prompt: str = Field(min_length=1, max_length=20000)
+    title: str | None = None
+    web: bool = True
+    think: bool = False
+    reasoning_level: Literal["off", "low", "high", "xhigh"] | None = None
+    mcp: bool = True
+
+
+def _task(tid: int, u):
+    t = db.one("SELECT * FROM tasks WHERE id=? AND user_id=?", tid, u["id"])
+    if not t:
+        raise HTTPException(404, "Task not found")
+    return t
+
+
+@app.get("/api/tasks")
+def list_tasks(u=Depends(current_user)):
+    rows = db.all("""SELECT t.id,t.title,t.status,t.created,t.started,t.finished,t.seen,t.schedule_id,s.name schedule_name
+                     FROM tasks t LEFT JOIN schedules s ON s.id=t.schedule_id
+                     WHERE t.user_id=? ORDER BY t.id DESC LIMIT 300""", u["id"])
+    for r in rows:
+        if r["id"] in tasks.live:
+            r["progress"] = len(tasks.live[r["id"]]["steps"])
+    return rows
+
+
+@app.post("/api/tasks")
+def new_task(t: NewTask, u=Depends(current_user)):
+    try:connection = providers.get(t.connection_id,u["id"],t.model)
+    except ValueError as exc:raise HTTPException(400,str(exc)) from exc
+    if connection is None and not model_manager.desired_loaded:
+        raise HTTPException(400, "Choose a model before starting a background task.")
+    tid = tasks.create_task(u["id"], t.prompt, t.title, {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp, "connection_id": t.connection_id, "model": connection["model"] if connection else None})
+    return {"id": tid}
+
+
+@app.get("/api/tasks/{tid}")
+def get_task(tid: int, u=Depends(current_user)):
+    t = _task(tid, u)
+    if tid in tasks.live:
+        lv = tasks.live[tid]
+        t.update(result=lv["content"], reasoning=lv["reasoning"], steps=lv["steps"])
+    return t
+
+
+@app.post("/api/tasks/{tid}/seen")
+def task_seen(tid: int, u=Depends(current_user)):
+    _task(tid, u)
+    db.update("tasks", tid, seen=1)
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{tid}/cancel")
+def task_cancel(tid: int, u=Depends(current_user)):
+    _task(tid, u)
+    tasks.cancel_task(tid)
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{tid}/rerun")
+def task_rerun(tid: int, u=Depends(current_user)):
+    t = _task(tid, u)
+    return {"id": tasks.create_task(u["id"], t["prompt"], t["title"], t["options"])}
+
+
+@app.delete("/api/tasks/{tid}")
+def task_delete(tid: int, u=Depends(current_user)):
+    _task(tid, u)
+    tasks.cancel_task(tid)
+    db.run("DELETE FROM tasks WHERE id=?", tid)
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{tid}/to-chat")
+def task_to_chat(tid: int, u=Depends(current_user)):
+    t = _task(tid, u)
+    cid = secrets.token_urlsafe(9)
+    msgs = [{"role": "user", "content": t["prompt"]},
+            {"role": "assistant", "content": t["result"] or "", "steps": t["steps"], "reasoning": t["reasoning"] or ""}]
+    db.run("INSERT INTO chats(id,user_id,title,updated,messages) VALUES(?,?,?,?,?)",
+           cid, u["id"], t["title"][:60], time.time(), msgs)
+    return {"id": cid}
+
+
+# ======================================================================= schedules
+class ScheduleIn(BaseModel):
+    connection_id: int | None = Field(default=None, gt=0)
+    model: str | None = Field(default=None, max_length=200)
+    name: str = Field(min_length=1, max_length=80)
+    prompt: str = Field(min_length=1, max_length=20000)
+    kind: str
+    spec: dict
+    web: bool = True
+    think: bool = False
+    reasoning_level: Literal["off", "low", "high", "xhigh"] | None = None
+    mcp: bool = True
+    enabled: bool = True
+
+
+def _sched(sid: int, u):
+    s = db.one("SELECT * FROM schedules WHERE id=? AND user_id=?", sid, u["id"])
+    if not s:
+        raise HTTPException(404, "Schedule not found")
+    return s
+
+
+@app.get("/api/schedules")
+def list_schedules(u=Depends(current_user)):
+    return db.all("SELECT * FROM schedules WHERE user_id=? ORDER BY id DESC", u["id"])
+
+
+def _sched_fields(s: ScheduleIn):
+    try:
+        tasks.validate_schedule(s.kind, s.spec)
+    except (ValueError, KeyError, TypeError) as e:
+        raise HTTPException(400, f"Invalid schedule: {e}")
+    return dict(name=s.name, prompt=s.prompt, kind=s.kind, spec=s.spec,
+                options={"web": s.web, "think": s.think, "reasoning_level": s.reasoning_level, "mcp": s.mcp, "connection_id": s.connection_id, "model": (s.model or "").strip() or None if s.connection_id else None},
+                enabled=int(s.enabled), next_run=tasks.next_run(s.kind, s.spec) if s.enabled else None)
+
+
+@app.post("/api/schedules")
+def add_schedule(s: ScheduleIn, u=Depends(current_user)):
+    try:providers.get(s.connection_id,u["id"],s.model)
+    except ValueError as exc:raise HTTPException(400,str(exc)) from exc
+    f = _sched_fields(s)
+    sid = db.run("INSERT INTO schedules(user_id,name,prompt,kind,spec,options,enabled,next_run,created) "
+                 "VALUES(?,?,?,?,?,?,?,?,?)", u["id"], f["name"], f["prompt"], f["kind"], f["spec"],
+                 f["options"], f["enabled"], f["next_run"], time.time())
+    return {"id": sid}
+
+
+@app.put("/api/schedules/{sid}")
+def edit_schedule(sid: int, s: ScheduleIn, u=Depends(current_user)):
+    _sched(sid, u)
+    try:providers.get(s.connection_id,u["id"],s.model)
+    except ValueError as exc:raise HTTPException(400,str(exc)) from exc
+    db.update("schedules", sid, **_sched_fields(s))
+    return {"ok": True}
+
+
+@app.delete("/api/schedules/{sid}")
+def delete_schedule(sid: int, u=Depends(current_user)):
+    _sched(sid, u)
+    db.run("DELETE FROM schedules WHERE id=?", sid)
+    return {"ok": True}
+
+
+@app.post("/api/schedules/{sid}/run")
+def run_schedule_now(sid: int, u=Depends(current_user)):
+    s = _sched(sid, u)
+    tid = tasks.create_task(u["id"], s["prompt"], s["name"], s["options"], schedule_id=sid)
+    db.update("schedules", sid, last_run=time.time(), last_task_id=tid)
+    return {"id": tid}
+
+
+# ======================================================================= MCP connectors
+class McpIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    transport: str
+    command: str | None = None       # full command line for stdio, e.g. "npx -y @modelcontextprotocol/server-memory"
+    env: dict[str, str] = {}
+    url: str | None = None
+    headers: dict[str, str] = {}
+    enabled: bool = True
+
+
+def _mcp_fields(m: McpIn):
+    if m.transport not in ("stdio", "http", "sse"):
+        raise HTTPException(400, "Transport must be stdio, http or sse")
+    if m.transport == "stdio":
+        parts = shlex.split(m.command or "", posix=os.name != "nt")
+        parts = [p.strip('"') for p in parts]
+        if not parts:
+            raise HTTPException(400, "Enter the command to launch the server")
+        return dict(name=m.name.strip(), transport="stdio", command=parts[0], args=parts[1:], env=m.env,
+                    url=None, headers={}, enabled=int(m.enabled))
+    if not (m.url or "").startswith(("http://", "https://")):
+        raise HTTPException(400, "Enter the server URL (http:// or https://)")
+    return dict(name=m.name.strip(), transport=m.transport, command=None, args=[], env={}, url=m.url,
+                headers=m.headers, enabled=int(m.enabled))
+
+
+def _mcp_out(row, admin: bool):
+    out = {k: row[k] for k in ("id", "name", "transport", "enabled")}
+    out.update(mcp.info(row["id"]))
+    if admin:
+        out.update(command=" ".join([row["command"] or ""] + [shlex.quote(a) if " " in a else a for a in row["args"]]).strip(),
+                   env=row["env"], url=row["url"], headers=row["headers"])
+    return out
+
+
+@app.get("/api/mcp")
+def list_mcp(u=Depends(current_user)):
+    return [_mcp_out(r, bool(u["is_admin"])) for r in db.all("SELECT * FROM mcp_servers ORDER BY id")]
+
+
+@app.post("/api/mcp")
+async def add_mcp(m: McpIn, _=Depends(admin_user)):
+    f = _mcp_fields(m)
+    if db.one("SELECT 1 FROM mcp_servers WHERE name=?", f["name"]):
+        raise HTTPException(400, "A connector with that name already exists")
+    sid = db.run("INSERT INTO mcp_servers(name,transport,command,args,env,url,headers,enabled,created) "
+                 "VALUES(?,?,?,?,?,?,?,?,?)", f["name"], f["transport"], f["command"], f["args"], f["env"],
+                 f["url"], f["headers"], f["enabled"], time.time())
+    await mcp.reload(sid)
+    return _mcp_out(db.one("SELECT * FROM mcp_servers WHERE id=?", sid), True)
+
+
+@app.put("/api/mcp/{sid}")
+async def edit_mcp(sid: int, m: McpIn, _=Depends(admin_user)):
+    if not db.one("SELECT 1 FROM mcp_servers WHERE id=?", sid):
+        raise HTTPException(404, "Not found")
+    db.update("mcp_servers", sid, **_mcp_fields(m))
+    await mcp.reload(sid)
+    return _mcp_out(db.one("SELECT * FROM mcp_servers WHERE id=?", sid), True)
+
+
+@app.post("/api/mcp/{sid}/restart")
+async def restart_mcp(sid: int, _=Depends(admin_user)):
+    await mcp.reload(sid)
+    return _mcp_out(db.one("SELECT * FROM mcp_servers WHERE id=?", sid), True)
+
+
+@app.delete("/api/mcp/{sid}")
+async def delete_mcp(sid: int, _=Depends(admin_user)):
+    await mcp.remove(sid)
+    db.run("DELETE FROM mcp_servers WHERE id=?", sid)
+    return {"ok": True}
+
+
+@app.post("/api/mcp/import")
+async def import_mcp(data: dict, _=Depends(admin_user)):
+    """Import the common `{"mcpServers": {...}}` JSON format."""
+    servers = data.get("mcpServers", data)
+    if not isinstance(servers, dict) or not servers:
+        raise HTTPException(400, 'Paste JSON like {"mcpServers": {"name": {"command": "...", "args": [...]}}}')
+    added, skipped = [], []
+    for name, cfg in servers.items():
+        if not isinstance(cfg, dict) or db.one("SELECT 1 FROM mcp_servers WHERE name=?", name):
+            skipped.append(name)
+            continue
+        if cfg.get("url"):
+            transport = "sse" if cfg.get("type") == "sse" or cfg["url"].rstrip("/").endswith("/sse") else "http"
+            sid = db.run("INSERT INTO mcp_servers(name,transport,url,headers,enabled,created) VALUES(?,?,?,?,1,?)",
+                         name, transport, cfg["url"], cfg.get("headers") or {}, time.time())
+        elif cfg.get("command"):
+            sid = db.run("INSERT INTO mcp_servers(name,transport,command,args,env,enabled,created) "
+                         "VALUES(?,'stdio',?,?,?,1,?)", name, cfg["command"], cfg.get("args") or [],
+                         cfg.get("env") or {}, time.time())
+        else:
+            skipped.append(name)
+            continue
+        added.append(name)
+        await mcp.reload(sid)
+    return {"added": added, "skipped": skipped}
+
+
+# ======================================================================= static UI
+@app.get("/")
+def index():
+    return FileResponse(WEB_DIR / "index.html")
+
+
+app.mount("/", StaticFiles(directory=WEB_DIR), name="web")
+
+
+def main():
+    import uvicorn
+    # QWEN_* are the older names, still honored.
+    host = os.environ.get("ENCORE_HOST") or os.environ.get("QWEN_HOST", "127.0.0.1")
+    port = int(os.environ.get("ENCORE_PORT") or os.environ.get("QWEN_PORT", "8080"))
+    print(f"encore running at http://localhost:{port}" + (f"  (also on your network via {host})" if host != "127.0.0.1" else ""), flush=True)
+    uvicorn.run(app, host=host, port=port, log_level="warning")

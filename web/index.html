@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>encore</title>
+<meta name="theme-color" content="#212121">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="encore">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="icon" id="favicon" href="/icons/favicon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="/icons/icon-192.png" type="image/png">
+<link rel="stylesheet" href="/style.css?v=api-models-41">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="i-new" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-side" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18"/></symbol>
+  <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18h6"/><path d="M10 21h4"/><path d="M12 3a6 6 0 0 0-4 10.5c.8.8 1.3 1.6 1.5 2.5h5c.2-.9.7-1.7 1.5-2.5A6 6 0 0 0 12 3Z"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2v6"/><path d="M15 2v6"/><path d="M6 8h12v3a6 6 0 0 1-12 0Z"/><path d="M12 17v5"/></symbol>
+  <symbol id="i-bg" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M4 12h10"/><path d="M4 17h7"/><circle cx="18" cy="16" r="4"/><path d="M18 14.5V16l1 1"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-page" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6"/></symbol>
+  <symbol id="i-tasks" viewBox="0 0 24 24"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><path d="m3 6 1.5 1.5L7 5"/><path d="m3 12 1.5 1.5L7 11"/><path d="m3 18 1.5 1.5L7 17"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="m6 4 14 8-14 8Z"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.8 7L3 21l2-6.2A8 8 0 1 1 21 12Z"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+  <symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 5a3 3 0 0 0-5.8-1A3 3 0 0 0 3 7.5a3 3 0 0 0 .5 5.3A3.5 3.5 0 0 0 7 18a3 3 0 0 0 5 1.5Z"/><path d="M12 5a3 3 0 0 1 5.8-1A3 3 0 0 1 21 7.5a3 3 0 0 1-.5 5.3A3.5 3.5 0 0 1 17 18a3 3 0 0 1-5 1.5Z"/><path d="M12 5v14.5"/></symbol>
+  <symbol id="i-incognito" viewBox="0 0 24 24"><path d="m6 9 2-6h8l2 6M3 9h18M10 16h4"/><circle cx="7" cy="16" r="3"/><circle cx="17" cy="16" r="3"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7h.01"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></symbol>
+  <symbol id="i-usage" viewBox="0 0 24 24"><path d="M4 3v17h17M8 16v-5M13 16V7M18 16V4"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="m16 3 5 5-4 2-3 6-3-3-6 6M11 13l-3-3 6-3 2-4"/></symbol>
+  <symbol id="i-plus"viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+</svg>
+
+<!-- Login / first-run setup -->
+<div id="auth" hidden>
+  <form class="auth-card" id="authForm">
+    <div class="logo"><svg viewBox="0 0 256 256" aria-hidden="true"><path class="logo-body" d="M42 126L48 49C49 39 57 36 65 43L96 71C116 66 140 66 160 71L191 43C199 36 207 39 208 49L214 126C219 181 184 214 128 214C72 214 37 181 42 126Z"/><g transform="translate(128 144) scale(1.18) translate(-128 -144)"><ellipse class="logo-face" cx="94" cy="133" rx="8" ry="12"/><ellipse class="logo-face" cx="162" cy="133" rx="8" ry="12"/><path class="logo-mouth" d="M112 157C112 167 124 170 128 159C132 170 144 167 144 157" fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></g></svg></div>
+    <h1 id="authTitle">Welcome back</h1>
+    <p id="authSub">Log in to encore.</p>
+    <input class="field" id="authUser" placeholder="Username" autocomplete="username" required>
+    <input class="field" id="authPass" type="password" placeholder="Password" autocomplete="current-password" required>
+    <input class="field" id="authPass2" type="password" placeholder="Confirm password" autocomplete="new-password" hidden>
+    <button class="btn" id="authBtn">Log in</button>
+    <div class="err" id="authErr"></div>
+    <footer class="project-credit"><a href="https://auri.lol/encore" target="_blank" rel="noopener noreferrer"><span>Encore is open source.</span><span>Copyright 2026 auri &amp; contributors</span></a></footer>
+  </form>
+</div>
+
+<!-- Guided setup -->
+<div id="setup" hidden>
+  <form class="auth-card setup-card" id="setupForm" novalidate>
+    <div class="setup-steps" id="setupSteps" aria-hidden="true"><i></i><i></i><i></i></div>
+    <section data-step="0">
+      <h1>What should encore call you?</h1>
+      <p>It uses this name when it greets you and talks to you.</p>
+      <input class="field" id="setupName" maxlength="64" placeholder="Your name" autocomplete="nickname">
+    </section>
+    <section data-step="1" hidden>
+      <h1>What should it do?</h1>
+      <p>Pick what it can use by default. You can change any of this later in Settings.</p>
+      <div class="setup-options" id="setupOptions"></div>
+      <textarea class="field" id="setupCustom" maxlength="4000" rows="3" placeholder="Anything it should know about you or how to reply (optional)"></textarea>
+    </section>
+    <section data-step="2" hidden>
+      <h1>Connect a model</h1>
+      <p>encore needs a model server or API to run on. Pick where yours is.</p>
+      <div class="setup-providers" id="setupProviders" role="radiogroup" aria-label="Model source"></div>
+      <input class="field" id="setupBase" type="url" placeholder="Base URL" aria-label="Base URL">
+      <input class="field" id="setupKey" type="password" autocomplete="new-password" placeholder="API key" aria-label="API key">
+      <button class="btn ghost" type="button" id="setupConnect">Connect</button>
+      <select class="field" id="setupModel" aria-label="Default model" hidden></select>
+      <p class="setup-hint" id="setupHint" role="status"></p>
+    </section>
+    <div class="row setup-nav">
+      <button class="btn ghost" type="button" id="setupBack">Back</button>
+      <button class="btn" id="setupNext">Continue</button>
+    </div>
+    <div class="err" id="setupErr" role="alert"></div>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <aside id="sidebar">
+    <div class="side-top">
+      <div class="mobile-side-heading"><span>encore</span><button class="icon-btn" id="closeSide" aria-label="Close navigation"><svg class="i"><use href="#i-x"/></svg></button></div>
+      <button class="side-btn" id="newChat"><svg class="i"><use href="#i-new"/></svg>New chat</button>
+      <button class="side-btn" id="navTasks"><svg class="i"><use href="#i-tasks"/></svg>Tasks<span id="taskBadge"></span></button>
+      <button class="side-btn" id="navSched"><svg class="i"><use href="#i-clock"/></svg>Scheduled</button>
+      <button class="side-btn" id="openSearch"><svg class="i"><use href="#i-search"/></svg>Search chats<kbd>Ctrl K</kbd></button>
+    </div>
+    <div id="chats"></div>
+    <div class="side-foot">
+      <div class="menu" id="userMenu" hidden>
+        <button id="navUsage"><svg class="i"><use href="#i-usage"/></svg>Usage</button>
+        <button id="modelMenu" hidden><svg class="i"><use href="#i-power"/></svg><span id="modelMenuLabel">Unload model</span></button>
+        <button id="openSettings"><svg class="i"><use href="#i-gear"/></svg>Settings</button>
+        <button id="logout"><svg class="i"><use href="#i-logout"/></svg>Log out</button>
+      </div>
+      <div class="foot-row">
+        <button class="side-btn" id="userBtn"><span class="avatar" id="avatar"></span><span id="userName"></span></button>
+        <div class="dials" id="dials" title="System usage"></div>
+      </div>
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <button class="icon-btn" id="toggleSide" title="Toggle sidebar" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="true"><svg class="i"><use href="#i-side"/></svg></button>
+      <span class="title">encore</span>
+      <span class="status wait" id="status" role="status" aria-label="Busy" title="Busy"><svg class="status-symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path id="statusMark" d="M9 12h6"/></svg></span>
+      <button class="icon-btn" id="incognitoToggle" title="Start incognito chat" aria-label="Start incognito chat" aria-pressed="false"><svg class="i"><use href="#i-incognito"/></svg></button>
+      <button class="icon-btn" id="newChat2" title="New chat (Ctrl+Shift+O)"><svg class="i"><use href="#i-new"/></svg></button>
+    <div class="incognito-options" id="incognitoOptions" hidden><button class="incognito-personalization" id="incognitoPersonalization" role="switch" aria-checked="false" aria-label="Include saved personalization in incognito" title="Include memories, display name and custom instructions"><svg class="i"><use href="#i-user"/></svg><span>Personalization</span><span id="incognitoPersonalizationValue">Off</span></button></div>
+    </header>
+    <div id="modelBanner" class="model-banner" hidden><span>Choose a model to keep chatting</span><button class="pill" id="bannerLoad">Load model</button></div>
+    <div id="scroll"><div class="wrapw" id="view"></div></div>
+    <div class="composer-wrap" id="composerWrap">
+      <button id="toBottom" title="Scroll to bottom"><svg class="i"><use href="#i-down"/></svg></button>
+      <div class="composer" id="composer">
+        <div class="composer-progress" id="composerProgress" hidden><span class="kaomoji" aria-hidden="true">(=｀ω´=)</span><span id="generationLabel" role="status">Working on it…</span></div>
+        <div id="attachments" class="attachments" hidden></div>
+        <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <div class="composer-input-row"><textarea id="input" rows="1" placeholder="Ask anything"></textarea><button class="model-selector" id="modelSelector" title="Choose model" aria-label="Choose model" aria-haspopup="menu" aria-expanded="false" aria-controls="modelSelectMenu"><span>Choose model</span><svg class="i"><use href="#i-chev"/></svg></button></div>
+        <div class="comp-row">
+          <button class="icon-btn composer-plus" id="composerPlus" title="Add images and tools" aria-label="Add images and tools" aria-haspopup="true" aria-expanded="false" aria-controls="composerMenu"><svg class="i"><use href="#i-plus"/></svg></button>
+          <div id="composerMenu" class="composer-menu" popover="auto" aria-label="Images and tools">
+            <button id="attachImage"><svg class="i"><use href="#i-plus"/></svg><span>Upload images</span></button>
+            <div class="composer-menu-divider"></div>
+            <button id="webToggle" aria-pressed="false"><svg class="i"><use href="#i-globe"/></svg><span>Search the web</span></button>
+            <button id="mcpToggle" aria-pressed="false" hidden><svg class="i"><use href="#i-plug"/></svg><span>Connected apps</span></button>
+          </div>
+          <span class="background-tooltip-anchor" id="bgTooltipAnchor" tabindex="-1" role="group" aria-label="Background" aria-describedby="bgTooltip"><button class="toggle" id="bgToggle" aria-describedby="bgTooltip"><svg class="i"><use href="#i-bg"/></svg>Background</button><span class="background-tooltip" id="bgTooltip" role="tooltip">Run as a background task</span></span>
+          <div class="composer-spacer"></div>
+          <button class="toggle" id="thinkToggle" title="Reasoning level" aria-haspopup="true" aria-expanded="false" aria-controls="reasoningMenu"><svg class="i"><use href="#i-bulb"/></svg><span id="thinkLevelLabel">Think</span></button>
+          <div id="reasoningMenu" class="reasoning-menu" popover="auto"><div class="reasoning-header"><span><svg class="i"><use href="#i-bulb"/></svg>Reasoning</span><button class="icon-btn" id="closeReasoning" aria-label="Close reasoning"><svg class="i"><use href="#i-x"/></svg></button></div><div class="reasoning-rail" id="reasoningRail"><div class="reasoning-selection" aria-hidden="true"></div><div class="reasoning-options" aria-hidden="true"><span class="reasoning-option" data-effort="0"><svg class="i"><use href="#i-power"/></svg><span>Off</span></span><span class="reasoning-option" data-effort="1"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="" style="height:9px"></i><i class="" style="height:12px"></i><i class="" style="height:15px"></i></span><span>Low</span></span><span class="reasoning-option" data-effort="2"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="lit" style="height:9px"></i><i class="lit" style="height:12px"></i><i class="" style="height:15px"></i></span><span>High</span></span><span class="reasoning-option" data-effort="3"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="lit" style="height:9px"></i><i class="lit" style="height:12px"></i><i class="lit" style="height:15px"></i></span><span>Extra High</span></span></div><input id="reasoningSlider" type="range" min="0" max="3" step="1" value="0" aria-label="Reasoning level" aria-valuetext="Off"></div></div>
+          <button class="send" id="send" disabled title="Send"></button>
+        </div>
+      </div>
+    </div>
+  </main>
+  <button id="sidebarBackdrop" class="sidebar-backdrop" aria-label="Close navigation" tabindex="-1" hidden></button>
+</div>
+
+<!-- Settings -->
+<div class="modal" id="settingsModal">
+  <div class="sheet">
+    <h2>Settings <button class="icon-btn" data-close><svg class="i"><use href="#i-x"/></svg></button></h2>
+    <div class="sheet-body">
+      <div class="tabs" id="setTabs">
+        <button data-tab="general" class="on"><svg class="i"><use href="#i-gear"/></svg>General</button>
+        <button data-tab="memory"><svg class="i"><use href="#i-brain"/></svg>Memory</button>
+        <button data-tab="connectors"><svg class="i"><use href="#i-plug"/></svg>Connectors</button>
+        <button data-tab="account"><svg class="i"><use href="#i-user"/></svg>Account</button>
+        <button data-tab="models"><svg class="i"><use href="#i-plug"/></svg>Models</button>
+        <button data-tab="about"><svg class="i"><use href="#i-info"/></svg>About</button>
+      </div>
+      <div class="tab-pane" id="tabPane"></div>
+    </div>
+  </div>
+</div>
+
+<div id="modelSelectMenu" class="composer-menu model-select-menu" popover="auto" role="menu" aria-label="Model"></div>
+
+<dialog id="searchDialog" class="search-dialog" aria-labelledby="searchTitle">
+  <h2 id="searchTitle" class="sr-only">Search chats</h2>
+  <div class="search-dialog-input"><svg class="i"><use href="#i-search"/></svg><input id="filter" placeholder="Search your conversations…" aria-label="Search chats" role="combobox" aria-controls="searchResults" aria-expanded="true" aria-autocomplete="list" autocomplete="off"><button class="icon-btn" id="closeSearch" aria-label="Close search"><svg class="i"><use href="#i-x"/></svg></button></div>
+  <div class="search-caption" id="searchCaption" role="status">Recent conversations</div>
+  <div id="searchResults" role="listbox" aria-label="Conversations"></div>
+  <div class="search-footer"><span>↑ ↓ to navigate · Enter to open</span><span>Esc to close</span></div>
+</dialog>
+<dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
+  <form method="dialog">
+    <div class="confirm-heading"><h2 id="confirmTitle">Confirm action</h2><button class="icon-btn" value="cancel" aria-label="Close dialog"><svg class="i"><use href="#i-x"/></svg></button></div>
+    <p id="confirmMessage"></p>
+    <div class="confirm-actions"><button class="btn ghost" value="cancel" autofocus>Cancel</button><button class="btn danger" id="confirmAccept" value="confirm">Delete</button></div>
+  </form>
+</dialog>
+<div id="imageDropZone" class="image-drop-zone" hidden><div><svg class="i"><use href="#i-plus"/></svg><strong>Drop images to attach</strong><span>PNG, JPEG, WebP or GIF · Up to 4 images, 5 MB each</span></div></div>
+<div id="toasts"></div>
+<script src="/app.js?v=api-models-41"></script>
+</body>
+</html>
