@@ -1478,7 +1478,7 @@ function wireToggles(root, o) {
       const fixed = !!connection && connection.reasoning_mode === "none";
       levelSelect.disabled = fixed;
       levelSelect.closest("label").title = fixed ? `Thinking is set by the server for ${connection.name}. To control it here, set Reasoning controls on this connection in Settings → Models.` : "Thinking";
-      levelSelect.options[0].textContent = fixed ? "Think: provider default" : "Think: Off";
+      levelSelect.options[0].textContent = fixed ? "Default" : "Off";
       if (fixed) levelSelect.value = "off"; else levelSelect.value = o.reasoning_level || "off";
     }
     if (!slider) return;
@@ -2415,7 +2415,7 @@ function renderCodeSessions(list) {
   const el = $("codeSessions");
   setHTML(el, list.length ? list.map(s => `<div class="card click" data-id="${esc(s.id)}"><div class="row">
       <div class="grow"><div class="ttl">${esc(s.title)}</div>
-      <div class="meta">${icon("device")} ${esc(s.device_name || "Removed device")} · <span class="mono">${esc(s.cwd)}</span> · ${ago(s.updated)}</div></div>
+      <div class="meta"><span class="nowrap">${icon("device")} ${esc(s.device_name || "Removed device")}</span> · <span class="mono">${esc(s.cwd)}</span> · ${ago(s.updated)}</div></div>
       ${codePill(s.status)}</div></div>`).join("") : `<div class="empty-note">No coding sessions yet.</div>`);
   el.querySelectorAll(".card.click").forEach(c => c.onclick = () => go("#code/" + c.dataset.id));
 }
@@ -2482,10 +2482,10 @@ async function copyText(text) {
 
 // ---------------------------------------------------------------- new session
 function codeOptionsHtml(o) {
-  return `<button type="button" class="toggle ${o.web ? "on" : ""}" data-o="web" title="Let the agent search the web and read docs">${icon("globe")}Web</button>
+  return `<button type="button" class="toggle ${o.web ? "on" : ""}" data-o="web" title="Let the agent search the web and read docs" aria-label="Web">${icon("globe")}<span class="lbl">Web</span></button>
     <select class="field form-model-select" data-model-connection aria-label="Model">${modelSelectOptions(o)}</select>
     <label class="mode-pick" title="Thinking">${icon("bulb")}<select class="field" data-reasoning-select aria-label="Thinking">${REASONING_LEVELS.map((level, i) =>
-      `<option value="${level}" ${level === (o.reasoning_level || "off") ? "selected" : ""}>${i ? "Think: " + REASONING_NAMES[i] : "Think: Off"}</option>`).join("")}</select></label>`;
+      `<option value="${level}" ${level === (o.reasoning_level || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></label>`;
 }
 // The thinking level a new coding session starts with: the last one picked here, else the chat default.
 function codeReasoningDefault() {
@@ -2614,8 +2614,8 @@ function renderCodeHeader() {
   if (bar.dataset.ready) { const sel = $("csMode"); if (sel && sel.value !== s.mode) sel.value = s.mode; return; }
   bar.dataset.ready = "1";
   bar.innerHTML = `<label class="mode-pick" title="What the agent may do without asking">${icon("term")}<select class="field" id="csMode" aria-label="Permissions">${modeOptions(s.mode)}</select></label>
-    <button class="btn ghost sm" data-a="rename">${icon("edit")} Rename</button>
-    <button class="btn ghost sm" data-a="delete">${icon("trash")} Delete</button>`;
+    <button class="btn ghost sm" data-a="rename" aria-label="Rename" title="Rename">${icon("edit")}<span class="lbl"> Rename</span></button>
+    <button class="btn ghost sm" data-a="delete" aria-label="Delete" title="Delete">${icon("trash")}<span class="lbl"> Delete</span></button>`;
   $("csMode").onchange = async () => {
     try { await api(`/api/code/sessions/${S.code.id}`, { method: "PATCH", body: { mode: $("csMode").value } }); toast(`Permissions: ${modeHint($("csMode").value)}`); }
     catch (e) { toast(e.message); $("csMode").value = S.code.session.mode; }
