@@ -21,6 +21,7 @@ def user_settings(user_id: int) -> dict:
             "system_connection_id": None, "system_model": "",
             "custom": "", "temp": 0.7, "memory": True, "display_name": "", "default_reasoning": "off",
             "default_web": True, "default_apps": True, "auto_scroll": True, "suggestions_enabled": True, "show_metrics": True,
+            "system_tasks": True,   # chat titles and suggestions written by the System model
             "time_format": "system", **(row["data"] if row else {})}
 
 
@@ -85,7 +86,7 @@ async def _run(tid: int):
         async with providers.model_lease(connection,scheduled=t.get("schedule_id") is not None):
             final = await agent.run_agent(history, settings=settings, web=opts["web"], think=opts["think"],
                                           use_mcp=opts["mcp"], budget=TASK_TOOL_BUDGET, on_event=on_event,
-                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection)
+                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True)
         db.update("tasks", tid, status="done", finished=time.time(), result=final["content"],
                   reasoning=final.get("reasoning") or None, steps=final["steps"], stats=final.get("stats"), seen=0)
     except asyncio.CancelledError:

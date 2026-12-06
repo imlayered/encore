@@ -34,5 +34,15 @@ class GeneralPreferencesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.get('/api/suggestions').json()['items'],[])
         with patch.object(recommendations.httpx,'AsyncClient') as client:
             await recommendations.tick();client.assert_not_called()
+    async def test_system_tasks_off_stops_suggestions_and_defaults_on(self):
+        self.assertTrue(self.client.get('/api/settings').json()['system_tasks'])
+        db.run('INSERT INTO chats(id,user_id,title,updated,messages) VALUES(?,1,?,?,?)','chat','Garden',time.time()-120,[{'role':'user','content':'Garden advice'}])
+        db.run('INSERT INTO recommendations(user_id,data,source_updated,generated) VALUES(1,?,?,?)',[{'title':'Old suggestion'}],1,1)
+        self.assertFalse(self.client.put('/api/settings',json={'system_tasks':False}).json()['system_tasks'])
+        self.assertTrue(self.client.get('/api/settings').json()['suggestions_enabled'])   # its own switch is kept
+        self.assertEqual(self.client.get('/api/suggestions').json()['items'],[])
+        with patch.object(recommendations.httpx,'AsyncClient') as client:
+            await recommendations.tick();client.assert_not_called()
+        self.assertEqual(self.client.put('/api/settings',json={'system_tasks':'no'}).status_code,400)
 
 if __name__=='__main__':unittest.main()

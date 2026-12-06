@@ -39,6 +39,18 @@ class ChatTitlesTest(unittest.IsolatedAsyncioTestCase):
         titles.clean_existing_titles()
         self.assertEqual(self.chat()['title'], 'Title: My choice')
 
+    async def test_system_tasks_off_names_chats_without_a_model(self):
+        db.run('INSERT INTO user_settings(user_id,data) VALUES(1,?)', {'system_tasks': False})
+        db.run('INSERT INTO chats(id,user_id,title,updated,messages) VALUES(?,1,?,?,?)', 'long', 'New conversation', 1000,
+               [{'role': 'user', 'content': [{'type': 'text', 'text': 'Please help me ' + 'plan my vegetable garden for spring ' * 3}]}])
+        with patch.object(titles, 'generate_title', AsyncMock(return_value='Model Title')) as generate:
+            await titles.tick(now=10_000)
+            await titles.tick(now=99_999)        # idle retitling stays off too
+        generate.assert_not_awaited()
+        self.assertEqual(self.chat()['title'], 'Help plan my garden')
+        self.assertTrue(db.one('SELECT title FROM chats WHERE id=?', 'long')['title'].endswith('…'))
+        self.assertLessEqual(len(db.one('SELECT title FROM chats WHERE id=?', 'long')['title']), 61)
+
     async def test_initial_then_idle_once_per_message_version(self):
         with patch.object(titles, 'generate_title', AsyncMock(return_value='Planning a Garden')) as generate:
             titles.active.add('chat')

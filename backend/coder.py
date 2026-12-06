@@ -20,8 +20,14 @@ WRITE_TOOLS = {"write_file", "edit_file"}
 EXEC_TOOLS = {"run_command", "process"}
 WEB_TOOL_NAMES = {"web_search", "open_url"}
 MODEL_RESULT_CHARS = 30_000      # one tool result, as the model sees it
+CHARS_PER_TOKEN = 3
+MIN_HISTORY_CHARS = 8_000        # room a session needs besides its system prompt and tools
 KEEP_RECENT_TOOL_RESULTS = 6     # never trim these when the context gets tight
 DEFAULT_CONTEXT_CHARS = 200_000
+HELPER_TOOLS = {"list_dir", "read_file", "search", "find_files"}
+HELPER_TOOL_BUDGET = 30          # tool calls per helper
+MAX_HELPERS = 8                  # helpers one reply can start at once
+HELPER_STEPS_SHOWN = 60
 
 
 def _fn(name, description, properties, required=()):
@@ -58,6 +64,15 @@ CODE_TOOLS = [
         {"action": {"type": "string", "enum": ["list", "status", "stop"]}, "handle": {"type": "string"}}, ["action"]),
 ]
 
+DELEGATE_TOOL = _fn(
+    "delegate", "Hand a self-contained investigation to a helper agent and get its report back. The helper can list, read "
+    "and search files (and use the web when you can), but can't edit files or run commands, and it can't see this "
+    "conversation, so say everything it needs: what to find out, where to look, and what to put in the report. Several "
+    "delegate calls in one reply run at the same time, on separate GPUs when there are several. Use it for broad searches "
+    "and independent questions; make changes yourself.",
+    {"task": {"type": "string", "description": "The complete task for the helper"},
+     "title": {"type": "string", "description": "A short label for the user, e.g. 'Find the auth middleware'"}}, ["task"])
+
 MODE_TEXT = {
     "read_only": "Mode: read-only. You can explore and read but not change files or run commands. Answer questions, "
                  "explain code, and when asked for changes describe them precisely (with code) instead of making them.",
@@ -82,7 +97,11 @@ class Run:
 # ------------------------------------------------------------------ helpers
 def tool_specs(mode: str, web: bool) -> list:
     tools = [t for t in CODE_TOOLS if mode != "read_only" or t["function"]["name"] not in WRITE_TOOLS | EXEC_TOOLS]
-    return tools + (agent.WEB_TOOLS if web else [])
+    return tools + (agent.WEB_TOOLS if web else []) + [DELEGATE_TOOL]
+
+
+def helper_tool_specs(web: bool) -> list:
+    return [t for t in CODE_TOOLS if t["function"]["name"] in HELPER_TOOLS] + (agent.WEB_TOOLS if web else [])
 
 
 def needs_approval(mode: str, tool: str) -> bool:
@@ -304,6 +323,8 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
             "watchers with background=true and stop them when you're done.\n"
             "- Don't do destructive or irreversible things the user didn't ask for (deleting data, git reset/force-push, "
             "global installs, editing files outside the project). Never reveal secrets such as API keys or .env values.\n"
+            "- For broad exploration or several independent questions, use delegate: each helper investigates with read-only "
+            "tools and reports back, and several delegate calls in one reply run in parallel. Give each a complete task.\n"
             "- Before a group of tool calls, say in one short sentence what you're about to do. Work autonomously; only ask "
             "the user when you're truly blocked or a decision is theirs.\n"
             "- Finish with a concise summary in Markdown: what you changed (files), how you verified it, and anything left to do.")
@@ -312,6 +333,35 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
     if settings.get("custom", "").strip():
         text += "\n\n## The user's custom instructions\n" + settings["custom"].strip()
     return text + _context_text(ctx)
+
+
+def helper_prompt(s: dict, device: dict, ctx: dict | None, model_name: str | None) -> str:
+    info = device.get("info") or {}
+    now = datetime.now().astimezone()
+    return (f"You are a helper for encore's coding agent. You investigate one task on the user's device \"{device['name']}\" "
+            f"({info.get('os', 'unknown OS')}) through read-only tools that run there. Your model is "
+            f"{json.dumps(model_name or 'the local model')}. Today is {now.strftime('%A, %B %d, %Y')}.\n"
+            f"Working directory: {s['cwd']} (relative paths resolve against it).\n\n"
+            "## How to work\n"
+            "- You can list, read and search files (and use the web if those tools are offered). You can't change files or run commands.\n"
+            "- Work efficiently: search before reading, read only the parts you need, and make independent lookups together.\n"
+            "- You can't ask questions. If the task is ambiguous, take the most likely reading and say which one you took.\n"
+            "- Finish with a report for the agent that sent you; it is all that agent sees of your work. Lead with the answer, then "
+            "the evidence: file paths with line numbers, and short code excerpts where they help. Say what you didn't check.") + _context_text(ctx)
+
+
+def _budget(limit: int | None, shrink: int, system: str, tools: list, model: str | None) -> int:
+    """Characters of history that fit the model's context; raises when even a short session can't fit."""
+    if not limit:
+        return DEFAULT_CONTEXT_CHARS // shrink
+    fixed = len(system) + len(json.dumps(tools))
+    if limit * CHARS_PER_TOKEN < fixed + MIN_HISTORY_CHARS:
+        need = (fixed + MIN_HISTORY_CHARS) // CHARS_PER_TOKEN
+        raise RuntimeError(f"{model or 'The model'} has a {limit:,}-token context, too small for coding sessions (they need about "
+                           f"{need:,}, and more as they grow; 32,768 is a good size). Raise the context length on the model server: in "
+                           "Ollama, set OLLAMA_CONTEXT_LENGTH=32768 and restart it; in LM Studio, raise Context Length in the model's "
+                           "settings and reload it.")
+    return max(MIN_HISTORY_CHARS, limit * CHARS_PER_TOKEN // shrink - fixed)
 
 
 async def _turn(run: Run, prompt: str):
@@ -397,15 +447,15 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     s = run.session
     msg = s["messages"][idx]
     opts = s["options"]
-    calls_used, tokens, gen_s, overflow_retry = 0, 0, 0.0, False
+    calls_used, tokens, gen_s, overflow_retry, shrink = 0, 0, 0.0, False, 1
     started = time.perf_counter()
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
-        limit = await providers.loaded_context(client, connection) if connection else None
-        budget = int(limit * 3) if limit else DEFAULT_CONTEXT_CHARS
         while True:
             tools = tool_specs(s["mode"], bool(opts.get("web")))
             names = {t["function"]["name"] for t in tools}
-            _trim(s["history"], budget - len(system) - len(json.dumps(tools)))
+            # Asked every round (it's cached): some servers only report it once the first request has loaded the model.
+            limit = await providers.loaded_context(client, connection) if connection else None
+            _trim(s["history"], _budget(limit, shrink, system, tools, connection and connection["model"]))
             body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"]), "stream": True, "temperature": 0.3,
                     "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
@@ -416,7 +466,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             streamed = False
             t0 = time.perf_counter()
             try:
-                async for payload in providers.stream(client, connection, body, agent.LLAMA):
+                async for payload in providers.stream(client, connection, body, agent.LLAMA, affinity=f"code:{s['id']}"):
                     streamed = True
                     if "_native_content" in payload:
                         native = payload["_native_content"]
@@ -453,11 +503,12 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             except RuntimeError as exc:
                 if not streamed and not overflow_retry and agent.CONTEXT_OVERFLOW.search(str(exc)):
                     overflow_retry = True
-                    budget = max(20_000, budget // 2)
+                    shrink *= 2
                     continue
                 if agent.CONTEXT_OVERFLOW.search(str(exc)):
                     raise RuntimeError("This session no longer fits the model's context. Start a new session (the files on the "
-                                       "device keep your changes), or raise the model's context length on the model server.") from exc
+                                       "device keep your changes), or raise the model's context length on the model server "
+                                       "(in Ollama: OLLAMA_CONTEXT_LENGTH=32768; in LM Studio: Context Length in the model's settings).") from exc
                 raise
             gen_s += time.perf_counter() - t0
             overflow_retry = False
@@ -474,11 +525,28 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                 c["id"] = c["id"] or f"call_{secrets.token_hex(6)}_{i}"
             s["history"].append({"role": "assistant", "content": round_text, "tool_calls": call_list,
                                  **({"_anthropic_content": native} if native else {})})
-            for call in call_list:
-                calls_used += 1
-                result = await _run_call(run, idx, call, names)
-                s["history"].append({"role": "tool", "tool_call_id": call["id"], "content": result[:MODEL_RESULT_CHARS]})
-                _maybe_save(run)
+            # Helpers start together and run in parallel; the other calls run one by one, in order.
+            helpers = {}
+            try:
+                for call in call_list:
+                    if call["function"]["name"] == "delegate" and "delegate" in names and len(helpers) < MAX_HELPERS:
+                        helpers[call["id"]] = asyncio.create_task(_run_call(run, idx, call, names))
+                for call in call_list:
+                    calls_used += 1
+                    if call["id"] in helpers:
+                        result = await helpers[call["id"]]
+                    elif call["function"]["name"] == "delegate":
+                        result = f"Error: start at most {MAX_HELPERS} helpers at once. Start this one after the others report back."
+                    else:
+                        result = await _run_call(run, idx, call, names)
+                    s["history"].append({"role": "tool", "tool_call_id": call["id"], "content": result[:MODEL_RESULT_CHARS]})
+                    _maybe_save(run)
+            finally:
+                pending = [t for t in helpers.values() if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             if calls_used >= TOOL_BUDGET:
                 s["history"][-1]["content"] += ("\n\n[Tool budget for this turn is used up. Don't call more tools: summarize what "
                                                 "you did, what's verified, and what's left so the user can continue.]")
@@ -519,6 +587,9 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
         why = "not available in read-only mode" if name in WRITE_TOOLS | EXEC_TOOLS else "unknown"
         return finish("error", f"Error: tool {name} is {why}.", error=f"Tool {why}")
 
+    if name == "delegate":
+        return await _delegate(run, idx, p, step, args, finish)
+
     if needs_approval(s["mode"], name):
         step["status"] = "approval"
         if name == "write_file":
@@ -549,33 +620,151 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
         t0[0] = time.perf_counter()     # time the work, not the wait for approval
         _update(run, idx, p)
 
-    if name in WEB_TOOL_NAMES:
-        web_step = {}
-        output = await agent._run_tool(name, args, {}, web_step, None)
-        return finish("error" if web_step.get("error") else "done", output,
-                      **{k: web_step[k] for k in ("query", "url", "title", "error") if k in web_step},
-                      results=[{"url": r.get("url"), "title": r.get("title")} for r in web_step.get("results", [])[:6]] or None)
-
-    live = {"buf": "", "last": 0.0}
+    live = {"buf": ""}
 
     def on_progress(chunk: str):
         live["buf"] = (live["buf"] + chunk)[-12000:]
         step["live"] = live["buf"]
         _emit(s["id"], {"t": "out", "i": idx, "p": p, "d": chunk})
 
+    status, output, shown = await _exec(s, name, args, on_progress if name == "run_command" else None)
+    step.pop("live", None)
+    return finish(status, output, **shown)
+
+
+async def _exec(s: dict, name: str, args: dict, on_progress=None) -> tuple[str, str, dict]:
+    """Run a tool on the session's device, or on the web. Returns (status, text for the model, fields to show)."""
+    if name in WEB_TOOL_NAMES:
+        web_step = {}
+        output = await agent._run_tool(name, args, {}, web_step, None)
+        return ("error" if web_step.get("error") else "done", output,
+                {k: web_step[k] for k in ("query", "url", "title", "error") if k in web_step} |
+                {"results": [{"url": r.get("url"), "title": r.get("title")} for r in web_step.get("results", [])[:6]] or None})
     timeout = 60
     if name == "run_command":
         timeout = (3 + 30) if args.get("background") else min(float(args.get("timeout") or 120), 3600) + 30
     try:
         res = await devices.call(s["device_id"], name, args, cwd=s["cwd"], timeout=timeout,
-                                 on_progress=on_progress if name == "run_command" else None, wait_online=60)
+                                 on_progress=on_progress, wait_online=60)
     except (devices.DeviceOffline, TimeoutError) as exc:
-        step.pop("live", None)
-        return finish("error", f"Error: {exc}", error=str(exc))
-    step.pop("live", None)
+        return "error", f"Error: {exc}", {"error": str(exc)}
     display = {k: v for k, v in res["display"].items() if k in ("path", "lines", "total", "count", "preview", "diff", "added",
                                                                   "removed", "created", "exit_code", "secs", "timed_out",
                                                                   "output", "handle", "background", "error")}
     display.pop("secs", None)
     ok = res["ok"] and not (name == "run_command" and (display.get("timed_out") or display.get("exit_code") not in (0, None)))
-    return finish("done" if ok else "error", res["output"] or "(no output)", **display)
+    return "done" if ok else "error", res["output"] or "(no output)", display
+
+
+# ------------------------------------------------------------------ helpers (subagents)
+async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) -> str:
+    """Run a read-only helper agent on its own conversation and return its report.
+
+    Each helper has its own affinity key, so when the session's connection is part of a pool, helpers
+    started together land on different servers.
+    """
+    s = run.session
+    task = str(args.get("task") or "").strip()
+    if not task:
+        return finish("error", "Error: give the helper a task.", error="No task given")
+    opts = s["options"]
+    step.update(steps=[], calls=0)
+    connection = None
+    try:
+        connection = providers.get(opts.get("connection_id"), s["user_id"], opts.get("model"))
+        device = db.one("SELECT * FROM devices WHERE id=?", s["device_id"])
+        if not device:
+            raise RuntimeError("This session's device was removed.")
+        model_name = connection["model"] if connection else None
+        system = helper_prompt(s, device, opts.get("snapshot"), model_name)
+        tools = helper_tool_specs(bool(opts.get("web")))
+        names = {t["function"]["name"] for t in tools}
+        history = [{"role": "user", "content": task}]
+        affinity = f"code:{s['id']}:{step['id']}"
+        report = ""
+        async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
+            shrink = 1
+            while True:
+                limit = await providers.loaded_context(client, connection) if connection else None
+                _trim(history, _budget(limit, shrink, system, tools, model_name))
+                body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history), "stream": True,
+                        "temperature": 0.3, "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
+                        "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
+                if step["calls"] < HELPER_TOOL_BUDGET:
+                    body["tools"] = tools
+                calls, finish_reason, native, text = {}, None, None, ""
+                try:
+                    async for payload in providers.stream(client, connection, body, agent.LLAMA, affinity=affinity, report_endpoint=True):
+                        if "_endpoint" in payload:
+                            step["endpoint"] = payload["_endpoint"]["name"]
+                            _update(run, idx, p)
+                            continue
+                        if "_native_content" in payload:
+                            native = payload["_native_content"]
+                        if payload.get("usage"):
+                            usage.record(s["user_id"], "code", payload["usage"], model_name)
+                        ch = (payload.get("choices") or [None])[0]
+                        if not ch:
+                            continue
+                        d = ch.get("delta") or {}
+                        finish_reason = ch.get("finish_reason") or finish_reason
+                        text += d.get("content") or ""
+                        for tc in d.get("tool_calls") or []:
+                            c = calls.setdefault(tc.get("index", 0), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                            c["id"] = tc.get("id") or c["id"]
+                            fn = tc.get("function") or {}
+                            c["function"]["name"] += fn.get("name") or ""
+                            c["function"]["arguments"] += fn.get("arguments") or ""
+                except RuntimeError as exc:
+                    if shrink == 1 and not text and not calls and agent.CONTEXT_OVERFLOW.search(str(exc)):
+                        shrink = 2      # the size estimate was off: retry once with half the history
+                        continue
+                    raise
+                text = agent.TOOL_CALL_TEXT.sub("", agent.BOX_MARKERS.sub("", text))
+                if not calls or finish_reason == "length":
+                    report = text
+                    break
+                call_list = [calls[k] for k in sorted(calls)]
+                for i, c in enumerate(call_list):
+                    c["id"] = c["id"] or f"call_{secrets.token_hex(6)}_{i}"
+                history.append({"role": "assistant", "content": text, "tool_calls": call_list,
+                                **({"_anthropic_content": native} if native else {})})
+                for call in call_list:
+                    step["calls"] += 1
+                    result = await _helper_call(run, idx, p, step, call, names)
+                    history.append({"role": "tool", "tool_call_id": call["id"], "content": result[:MODEL_RESULT_CHARS]})
+                if step["calls"] >= HELPER_TOOL_BUDGET:
+                    history[-1]["content"] += "\n\n[Your tool budget is used up. Don't call more tools: write your report now.]"
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        error = (providers.describe_error(exc, connection) if isinstance(exc, httpx.HTTPError)
+                 else str(exc)[:500] or type(exc).__name__)
+        return finish("error", f"Error: the helper failed: {error}", error=error)
+    report = report.strip()
+    if not report:
+        return finish("error", "The helper stopped without writing a report.", error="No report")
+    return finish("done", report, report=report[:20000])
+
+
+async def _helper_call(run: Run, idx: int, p: int, step: dict, call: dict, allowed: set) -> str:
+    """One tool call by a helper, shown as a line inside the helper's step."""
+    name = call["function"]["name"]
+    try:
+        args = json.loads(call["function"]["arguments"] or "{}")
+        if not isinstance(args, dict):
+            raise ValueError
+    except ValueError:
+        return "Error: the tool arguments were not valid JSON. Try again."
+    if name not in allowed:
+        return f"Error: tool {name} isn't available to helpers. Helpers can only read and search."
+    sub = {"tool": name, "args": _display_args(name, args), "status": "running"}
+    shown = len(step["steps"]) < HELPER_STEPS_SHOWN
+    if shown:
+        step["steps"].append(sub)
+        _update(run, idx, p)
+    status, output, display = await _exec(run.session, name, args)
+    sub.update(status=status, **{k: v for k, v in display.items() if k in ("path", "lines", "total", "count", "error", "url", "title", "query")})
+    if shown:
+        _update(run, idx, p)
+    return output
