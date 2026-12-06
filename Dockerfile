@@ -23,6 +23,7 @@ RUN pip install -r requirements.txt
 COPY server.py .
 COPY backend ./backend
 COPY web ./web
+COPY agent ./agent
 
 RUN useradd --create-home --uid 1000 encore \
  && mkdir -p /app/data /mcp \

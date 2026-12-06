@@ -67,6 +67,23 @@ CREATE TABLE IF NOT EXISTS tasks (
   schedule_id INTEGER REFERENCES schedules(id) ON DELETE SET NULL, seen INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS tasks_user ON tasks(user_id, created);
+CREATE TABLE IF NOT EXISTS devices (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, info TEXT NOT NULL DEFAULT '{}',
+  created REAL NOT NULL, last_seen REAL
+);
+CREATE TABLE IF NOT EXISTS device_pairings (
+  code_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created REAL NOT NULL, expires REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS code_sessions (
+  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL, title TEXT NOT NULL, cwd TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'edits', status TEXT NOT NULL DEFAULT 'idle',   -- idle | running | waiting | error
+  options TEXT NOT NULL DEFAULT '{}', messages TEXT NOT NULL DEFAULT '[]', history TEXT NOT NULL DEFAULT '[]',
+  created REAL NOT NULL, updated REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS code_sessions_user ON code_sessions(user_id, updated);
 CREATE TABLE IF NOT EXISTS mcp_servers (
   id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, transport TEXT NOT NULL,   -- stdio | http | sse
   command TEXT, args TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}',
@@ -74,7 +91,7 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 );
 """
 
-JSON_COLS = {"messages", "spec", "options", "steps", "args", "env", "headers", "data"}
+JSON_COLS = {"messages", "spec", "options", "steps", "args", "env", "headers", "data", "info", "history"}
 
 
 def connect():
