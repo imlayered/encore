@@ -96,8 +96,8 @@ def needs_approval(mode: str, tool: str) -> bool:
 def public(s: dict) -> dict:
     """A session for the dashboard (without the model-side history)."""
     device = db.one("SELECT * FROM devices WHERE id=?", s["device_id"]) if s.get("device_id") else None
-    return {k: s[k] for k in ("id", "title", "cwd", "mode", "status", "options", "messages", "created", "updated", "device_id")} | {
-        "device": devices.public(device) if device else None}
+    return {k: s[k] for k in ("id", "title", "cwd", "mode", "status", "messages", "created", "updated", "device_id")} | {
+        "options": {k: v for k, v in s["options"].items() if k != "snapshot"}, "device": devices.public(device) if device else None}
 
 
 def load(sid: str, user_id: int) -> dict | None:
@@ -276,7 +276,7 @@ def _trim(history: list, budget: int):
 def _context_text(ctx: dict | None) -> str:
     if not ctx:
         return ""
-    out = f"\n\n## Project snapshot\nTop level of {ctx.get('cwd')}:\n{ctx.get('listing', '')}"
+    out = f"\n\n## Project snapshot (taken when this session started; check again with tools if it matters)\nTop level of {ctx.get('cwd')}:\n{ctx.get('listing', '')}"
     if ctx.get("git"):
         out += f"\n\nGit: {ctx['git']}"
     if ctx.get("instructions"):
@@ -290,7 +290,7 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
     shell = info.get("shell") or "sh"
     text = (f"You are encore's coding agent, an expert software engineer working on the user's device "
             f"\"{device['name']}\" ({info.get('os', 'unknown OS')}, {info.get('arch', '')}) through tools that run there. "
-            f"Your model is {json.dumps(model_name or 'the local model')}. Today is {now.strftime('%A, %B %d, %Y %H:%M')} ({now.tzname()}).\n"
+            f"Your model is {json.dumps(model_name or 'the local model')}. Today is {now.strftime('%A, %B %d, %Y')} ({now.tzname()}).\n"
             f"Working directory: {s['cwd']} (relative paths resolve against it). Commands run with {shell}"
             + (" (PowerShell syntax)" if shell == "powershell" else "") + ".\n"
             + MODE_TEXT[s["mode"]] + "\n\n"
@@ -340,8 +340,15 @@ async def _turn(run: Run, prompt: str):
         device = db.one("SELECT * FROM devices WHERE id=?", s["device_id"])
         if not device:
             raise RuntimeError("This session's device was removed.")
+        # The project snapshot is taken once per session and kept: it sits at the top of the prompt, and
+        # retaking it each turn (git status changes after every edit) would make the model server
+        # re-read the whole conversation instead of reusing what it already processed.
+        ctx = opts.get("snapshot")
         try:
-            ctx = (await devices.call(device["id"], "_context", {}, cwd=s["cwd"], timeout=30, wait_online=20))["display"].get("context")
+            if ctx is None:
+                ctx = (await devices.call(device["id"], "_context", {}, cwd=s["cwd"], timeout=30, wait_online=20))["display"].get("context")
+                if ctx is not None:
+                    s["options"] = opts = {**opts, "snapshot": ctx}
         except devices.DeviceOffline:
             raise RuntimeError(f"{device['name']} is offline. Start the encore agent on it and send your message again.") from None
         except (TimeoutError, KeyError):
@@ -398,7 +405,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             tools = tool_specs(s["mode"], bool(opts.get("web")))
             names = {t["function"]["name"] for t in tools}
             _trim(s["history"], budget - len(system) - len(json.dumps(tools)))
-            body = {"messages": [{"role": "system", "content": system}] + s["history"], "stream": True, "temperature": 0.3,
+            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"]), "stream": True, "temperature": 0.3,
                     "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
             if calls_used < TOOL_BUDGET:

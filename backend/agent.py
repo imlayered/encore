@@ -57,13 +57,34 @@ TOOL_CALL_TEXT = re.compile(r"<tool_call>.*?(</tool_call>|$)", re.S)
 BOX_MARKERS = re.compile(r"<\|(?:begin|end)_of_box\|>")
 
 
+def with_clock(messages: list) -> list:
+    """The messages to send, with the current time on the newest user message.
+
+    The time lives there rather than in the system prompt because the server reuses the processed
+    start of a conversation only while it stays byte-identical: a clock at the top changes every
+    minute and forces it to re-read the whole conversation (minutes, on a long chat)."""
+    out = list(messages)
+    for i in range(len(out) - 1, -1, -1):
+        m = out[i]
+        if m.get("role") != "user":
+            continue
+        stamp = f"[Sent {datetime.now().astimezone().strftime('%a %Y-%m-%d %H:%M %Z')}]\n"
+        content = m.get("content")
+        if isinstance(content, str):
+            out[i] = {**m, "content": stamp + content}
+        elif isinstance(content, list):
+            out[i] = {**m, "content": [{"type": "text", "text": stamp}] + content}
+        break
+    return out
+
+
 def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, budget: int,
                   memories: list | None = None, incognito: bool = False, model_name: str | None = None) -> str:
     """memories=None means memory is turned off for this user."""
     now = datetime.now().astimezone()
     s = (f"You are encore, a helpful, friendly and knowledgeable assistant running locally "
          f"as encore. Your current model is {json.dumps(model_name or 'Qwen4-35B-A3B (local)')}. "
-         f"The current date and time is {now.strftime('%A, %B %d, %Y %H:%M')} ({now.tzname()}). "
+         f"Today is {now.strftime('%A, %B %d, %Y')} ({now.tzname()}, UTC{now.strftime('%z')}); the time of the latest message is noted on it. "
          "Answer clearly. Use Markdown (headings, lists, tables, code blocks) when it improves readability. "
          "Speak directly to the user: never narrate your own reasoning, plans or tool use in the reply "
          "(no \"The user wants…\" or \"I should call…\") — just give the answer.")
@@ -292,7 +313,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         while True:
             offer_tools = tools and calls_used < budget
             _trim_context(history)
-            body = {"messages": history, "stream": True, "temperature": settings.get("temp", 0.7),
+            body = {"messages": with_clock(history), "stream": True, "temperature": settings.get("temp", 0.7),
                     "stream_options": {"include_usage": True}, "top_p": 0.8, "top_k": 20, "chat_template_kwargs": thinking_options(think, reasoning_level)}
             if usage_kind == "incognito":
                 body["cache_prompt"] = False
