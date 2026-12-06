@@ -706,6 +706,8 @@ async def chat(s: Send, u=Depends(current_user)):
         if m.get("images"):
             content = [{"type": "text", "text": content or "Describe this image."}] + [
                 {"type": "image_url", "image_url": {"url": image}} for image in m["images"]]
+        if m["role"] == "assistant":
+            content = (content or "") + agent.image_note(m)
         history.append({"role": m["role"], "content": content})
 
     queue: asyncio.Queue = asyncio.Queue()
@@ -765,7 +767,8 @@ async def chat(s: Send, u=Depends(current_user)):
             while True:
                 ev = await queue.get()
                 if ev["t"] == "done":
-                    ev["message"]["content"] = ev["message"]["content"] or "*(no answer)*"
+                    if not any(st.get("type") == "image" and st.get("url") for st in ev["message"].get("steps") or []):
+                        ev["message"]["content"] = ev["message"]["content"] or "*(no answer)*"
                     save(ev["message"]); saved = True
                 elif ev["t"] == "error":
                     save({**partial, "content": partial["content"].strip(), "error": ev["error"]}); saved = True

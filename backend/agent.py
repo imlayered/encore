@@ -176,7 +176,8 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
     if images:
         s += ("\n\nYou can create images with generate_image when the user asks for a picture, drawing, photo or similar. "
               "Write a detailed English prompt (subject, setting, style, lighting, composition). The image appears under "
-              "your reply automatically: don't link or embed it, just add a short sentence about it.")
+              "your reply automatically: don't link or embed it. Your reply may end as soon as the image is ready, so put "
+              "anything you want to say with it (one short sentence is plenty) in the same message as the tool call.")
     if web or mcp_on or images:
         s += f"\nYou can make at most {budget} tool calls for this reply."
     if helpers:
@@ -369,6 +370,22 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
         return out
     step.update(type="mcp", server="?", tool=name, error="unknown tool")
     return f"Error: unknown tool {name}"
+
+
+def _images_finish_reply(call_list, msg, connection) -> bool:
+    """True when this round only made images, all of them worked, and the model shares its GPU with them."""
+    if not connection or connection.get("kind") != "llama" or not call_list:
+        return False
+    if any(c["function"]["name"] != "generate_image" for c in call_list):
+        return False
+    made = [s for s in msg["steps"] if s.get("type") == "image"][-len(call_list):]
+    return len(made) == len(call_list) and all(s.get("url") for s in made)
+
+
+def image_note(m: dict) -> str:
+    """What a saved reply's images were, for the model on later turns (the images themselves aren't sent)."""
+    return "".join(f"\n\n[You created an image for this reply from the prompt: {s.get('prompt', '')}]"
+                   for s in m.get("steps") or [] if s.get("type") == "image" and s.get("url"))
 
 
 def image_tools(settings: dict, user_id) -> bool:
@@ -569,6 +586,13 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                     task.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
+            if _images_finish_reply(call_list, msg, connection):
+                # The image is the answer. A caption would first reload the chat model onto the GPU the image
+                # model just used and re-read the whole conversation, which takes far longer than the image.
+                if round_text:
+                    msg["content"] += round_text
+                    await emit("content_set", msg["content"])
+                break
             if calls_used >= budget:
                 history[-1]["content"] += ("\n\n[You have used all your tool calls. Do not call any more tools — "
                                            "write your final answer now using what you found.]")
