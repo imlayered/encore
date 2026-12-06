@@ -1,0 +1,176 @@
+"""Keeps a live connection to every enabled MCP server (stdio, Streamable HTTP or SSE) and exposes their tools."""
+import asyncio
+import json
+import os
+import re
+from contextlib import AsyncExitStack
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.sse import sse_client
+from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared._httpx_utils import create_mcp_http_client
+
+from . import db
+
+MAX_RESULT_CHARS = 8000
+
+
+def _unwrap(e: BaseException) -> str:
+    while isinstance(e, BaseExceptionGroup) and e.exceptions:
+        e = e.exceptions[0]
+    msg = str(e) or type(e).__name__
+    return f"{type(e).__name__}: {msg}" if type(e).__name__ not in msg else msg
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_]", "_", s).strip("_").lower() or "server"
+
+
+class Connection:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.session: ClientSession | None = None
+        self.tools = []
+        self.status = "starting"
+        self.error = None
+        self._stop = asyncio.Event()
+        self._ready = asyncio.Event()
+        self._task = None
+        self._errlog = None
+
+    async def start(self, timeout=90):
+        self._task = asyncio.create_task(self._run())
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout)
+        except asyncio.TimeoutError:
+            self.status, self.error = "error", f"Timed out after {timeout}s while connecting"
+            await self.stop()
+
+    async def _run(self):
+        c = self.cfg
+        try:
+            async with AsyncExitStack() as stack:
+                if c["transport"] == "stdio":
+                    params = StdioServerParameters(command=c["command"], args=c.get("args") or [],
+                                                   env={**os.environ, **(c.get("env") or {})})
+                    log_path = db.ROOT / "data" / f"mcp-{_slug(c['name'])}.log"
+                    self._errlog = stack.enter_context(open(log_path, "a", encoding="utf-8", errors="replace"))
+                    read, write = await stack.enter_async_context(stdio_client(params, errlog=self._errlog))
+                elif c["transport"] == "http":
+                    client = create_mcp_http_client(headers=c.get("headers") or None)
+                    await stack.enter_async_context(client)
+                    read, write = await stack.enter_async_context(streamable_http_client(c["url"], http_client=client))
+                elif c["transport"] == "sse":
+                    read, write = await stack.enter_async_context(sse_client(c["url"], headers=c.get("headers") or None))
+                else:
+                    raise ValueError(f"Unknown transport {c['transport']}")
+                session = await stack.enter_async_context(ClientSession(read, write))
+                await session.initialize()
+                self.tools = (await session.list_tools()).tools
+                self.session, self.status, self.error = session, "connected", None
+                self._ready.set()
+                await self._stop.wait()
+        except asyncio.CancelledError:
+            pass
+        except BaseException as e:  # noqa: BLE001
+            self.status, self.error = "error", _unwrap(e)
+        finally:
+            self.session = None
+            if self.status == "connected":
+                self.status = "stopped"
+            self._ready.set()
+
+    async def stop(self):
+        self._stop.set()
+        if self._task:
+            try:
+                await asyncio.wait_for(asyncio.shield(self._task), 10)
+            except (asyncio.TimeoutError, Exception):
+                self._task.cancel()
+
+    def info(self):
+        return {"status": self.status, "error": self.error,
+                "tools": [{"name": t.name, "description": (t.description or "")[:300]} for t in self.tools]}
+
+
+class Manager:
+    def __init__(self):
+        self.conns: dict[int, Connection] = {}
+        self._lock = asyncio.Lock()
+
+    async def start_all(self):
+        for cfg in db.all("SELECT * FROM mcp_servers WHERE enabled=1"):
+            await self.reload(cfg["id"])
+
+    async def reload(self, server_id: int):
+        async with self._lock:
+            old = self.conns.pop(server_id, None)
+            if old:
+                await old.stop()
+            cfg = db.one("SELECT * FROM mcp_servers WHERE id=?", server_id)
+            if cfg and cfg["enabled"]:
+                conn = Connection(cfg)
+                self.conns[server_id] = conn
+                await conn.start()
+
+    async def remove(self, server_id: int):
+        async with self._lock:
+            old = self.conns.pop(server_id, None)
+            if old:
+                await old.stop()
+
+    async def stop_all(self):
+        for conn in list(self.conns.values()):
+            await conn.stop()
+
+    def info(self, server_id: int):
+        conn = self.conns.get(server_id)
+        return conn.info() if conn else {"status": "disabled", "error": None, "tools": []}
+
+    # ---- exposed to the agent
+    def tool_specs(self):
+        """OpenAI-style tool definitions plus a name → (conn, tool) map."""
+        specs, mapping = [], {}
+        for conn in self.conns.values():
+            if conn.status != "connected":
+                continue
+            prefix = _slug(conn.cfg["name"])
+            for t in conn.tools:
+                name = f"{prefix}__{_slug(t.name)}"[:64]
+                mapping[name] = (conn, t.name)
+                specs.append({"type": "function", "function": {
+                    "name": name,
+                    "description": f"[{conn.cfg['name']}] {(t.description or t.name)[:1000]}",
+                    "parameters": getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {"type": "object", "properties": {}},
+                }})
+        return specs, mapping
+
+    @staticmethod
+    async def call(conn: Connection, tool: str, args: dict) -> str:
+        if not conn.session:
+            return f"Error: MCP server '{conn.cfg['name']}' is not connected"
+        try:
+            res = await conn.session.call_tool(tool, args, read_timeout_seconds=180)
+        except BaseException as e:  # noqa: BLE001
+            if isinstance(e, asyncio.CancelledError):
+                raise
+            return "Error: " + _unwrap(e)
+        parts = []
+        for block in getattr(res, "content", None) or []:
+            kind = getattr(block, "type", "")
+            if kind == "text":
+                parts.append(block.text)
+            elif kind == "resource" and getattr(block.resource, "text", None):
+                parts.append(block.resource.text)
+            else:
+                parts.append(f"[{kind or 'non-text'} content omitted]")
+        if not parts and (getattr(res, "structured_content", None) or getattr(res, "structuredContent", None)):
+            parts.append(json.dumps(getattr(res, "structured_content", None) or getattr(res, "structuredContent", None)))
+        out = "\n".join(parts) or "(no output)"
+        if getattr(res, "is_error", False) or getattr(res, "isError", False):
+            out = "Error: " + out
+        return out[:MAX_RESULT_CHARS] + ("\n[output truncated]" if len(out) > MAX_RESULT_CHARS else "")
+
+
+manager = Manager()
