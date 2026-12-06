@@ -1450,14 +1450,23 @@ function wireToggles(root, o) {
     });
   }
   root.querySelectorAll("[data-o]").forEach(b => b.onclick = () => { o[b.dataset.o] = !o[b.dataset.o]; b.classList.toggle("on", o[b.dataset.o]); });
-  const slider = root.querySelector("[data-reasoning]");
+  const slider = root.querySelector("[data-reasoning]"), levelSelect = root.querySelector("[data-reasoning-select]");
   function syncReasoning() {
     const connection = S.connections.find(c => c.id === o.connection_id);
+    if (levelSelect) {
+      // "Provider default": encore sends no thinking switch, so the server decides (llama.cpp: its --reasoning flag).
+      const fixed = !!connection && connection.reasoning_mode === "none";
+      levelSelect.disabled = fixed;
+      levelSelect.closest("label").title = fixed ? `Thinking is set by the server for ${connection.name}. To control it here, set Reasoning controls on this connection in Settings → Models.` : "Thinking";
+      levelSelect.options[0].textContent = fixed ? "Think: provider default" : "Think: Off";
+      if (fixed) levelSelect.value = "off"; else levelSelect.value = o.reasoning_level || "off";
+    }
     if (!slider) return;
     slider.disabled = !!connection && connection.reasoning_mode === "none";
     root.querySelector("[data-reasoning-name]").textContent = slider.disabled ? "Provider default" : REASONING_NAMES[Number(slider.value)];
   }
   syncReasoning();
+  if (levelSelect) levelSelect.onchange = () => { o.reasoning_level = levelSelect.value; o.think = o.reasoning_level !== "off"; };
   if (slider) slider.oninput = () => {
     const index = Number(slider.value);
     o.reasoning_level = REASONING_LEVELS[index]; o.think = index > 0;
@@ -2452,17 +2461,22 @@ async function copyText(text) {
 }
 
 // ---------------------------------------------------------------- new session
-function codeOptionsHtml(o, compact = false) {
-  const index = REASONING_LEVELS.indexOf(o.reasoning_level || "off");
+function codeOptionsHtml(o) {
   return `<button type="button" class="toggle ${o.web ? "on" : ""}" data-o="web" title="Let the agent search the web and read docs">${icon("globe")}Web</button>
     <select class="field form-model-select" data-model-connection aria-label="Model">${modelSelectOptions(o)}</select>
-    ${compact ? "" : `<label class="form-reasoning"><span>Reasoning <output data-reasoning-name>${REASONING_NAMES[index]}</output></span><input data-reasoning type="range" min="0" max="3" step="1" value="${index}" aria-label="Reasoning level" aria-valuetext="${REASONING_NAMES[index]}"></label>`}`;
+    <label class="mode-pick" title="Thinking">${icon("bulb")}<select class="field" data-reasoning-select aria-label="Thinking">${REASONING_LEVELS.map((level, i) =>
+      `<option value="${level}" ${level === (o.reasoning_level || "off") ? "selected" : ""}>${i ? "Think: " + REASONING_NAMES[i] : "Think: Off"}</option>`).join("")}</select></label>`;
+}
+// The thinking level a new coding session starts with: the last one picked here, else the chat default.
+function codeReasoningDefault() {
+  if (REASONING_LEVELS.includes(prefs.codeReasoning)) return prefs.codeReasoning;
+  return REASONING_LEVELS.includes(S.settings.default_reasoning) ? S.settings.default_reasoning : "off";
 }
 
 function openNewSession(d) {
   const el = $("newSession");
   prefs.codeCwd ||= {};
-  const o = { connection_id: S.connectionId, model: currentModel(), reasoning_level: "off", web: false };
+  const o = { connection_id: S.connectionId, model: currentModel(), reasoning_level: codeReasoningDefault(), web: false };
   let mode = prefs.codeMode || "edits";
   const cwd = prefs.codeCwd[d.id] || (d.info?.roots || [""])[0] || "";
   el.innerHTML = `<div class="card new-session"><div class="form-grid">
@@ -2486,7 +2500,7 @@ function openNewSession(d) {
     const btn = $("nsStart"); btn.disabled = true; $("nsErr").textContent = "";
     try {
       const { id } = await api("/api/code/sessions", { body: { device_id: d.id, cwd: $("nsCwd").value.trim(), prompt, mode, ...o } });
-      prefs.codeMode = mode; prefs.codeCwd[d.id] = $("nsCwd").value.trim(); savePrefs();
+      prefs.codeMode = mode; prefs.codeCwd[d.id] = $("nsCwd").value.trim(); prefs.codeReasoning = o.reasoning_level; savePrefs();
       askNotify(); go("#code/" + id);
     } catch (e) { $("nsErr").textContent = e.message; btn.disabled = false; }
   };
@@ -2606,7 +2620,7 @@ function renderCodeComposer(rebuild = false) {
   const busy = s.status === "running" || s.status === "waiting";
   if (rebuild || !c.o) {
     c.o = { connection_id: s.options.connection_id ?? null, model: s.options.model ?? null, reasoning_level: s.options.reasoning_level || "off", web: !!s.options.web };
-    $("csOptions").innerHTML = `${codeOptionsHtml(c.o, true)}<span class="grow"></span><span class="meta" id="csHint"></span><button class="btn sm" id="csSend"></button>`;
+    $("csOptions").innerHTML = `${codeOptionsHtml(c.o)}<span class="grow"></span><span class="meta" id="csHint"></span><button class="btn sm" id="csSend"></button>`;
     wireToggles($("csOptions"), c.o);
     const input = $("csInput");
     input.oninput = () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 260) + "px"; renderCodeComposer(); };
@@ -2616,7 +2630,7 @@ function renderCodeComposer(rebuild = false) {
       if (busyNow()) { btn.disabled = true; try { await api(`/api/code/sessions/${id}/stop`, { body: {} }); } catch (e) { toast(e.message); } btn.disabled = false; return; }
       const prompt = input.value.trim(); if (!prompt) return;
       btn.disabled = true;
-      try { await api(`/api/code/sessions/${id}/messages`, { body: { prompt, ...c.o } }); input.value = ""; input.style.height = "auto"; stick = true; }
+      try { await api(`/api/code/sessions/${id}/messages`, { body: { prompt, ...c.o } }); Object.assign(c.session.options, c.o); input.value = ""; input.style.height = "auto"; stick = true; }
       catch (e) { toast(e.message); }
       btn.disabled = false; renderCodeComposer();
     };
