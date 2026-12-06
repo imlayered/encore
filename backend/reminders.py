@@ -4,7 +4,7 @@ import math
 import time
 from contextlib import closing
 from datetime import datetime
-from . import db, notifications
+from . import clock, db, notifications
 
 
 def create(user_id, message, *, delay_seconds=None, at=None):
@@ -22,7 +22,10 @@ def create(user_id, message, *, delay_seconds=None, at=None):
     else:
         when = datetime.fromisoformat(str(at).replace("Z", "+00:00"))
         if when.tzinfo is None:
-            raise ValueError("Include a timezone offset in the reminder time")
+            tz = clock.zone(clock.for_user(user_id))
+            if tz is None:
+                raise ValueError("Include a timezone offset in the reminder time")
+            when = when.replace(tzinfo=tz)   # a bare wall-clock time is in the user's chosen zone
         due = when.timestamp()
         if not now < due <= now + 5 * 366 * 86400:
             raise ValueError("Choose a future time within five years")

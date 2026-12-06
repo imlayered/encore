@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, auth, coder, db, devices, limits, memory, pool, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, auth, clock, coder, db, devices, limits, memory, pool, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -140,12 +140,13 @@ def delete_user(uid: int, u=Depends(admin_user)):
 # ======================================================================= settings & health
 @app.get("/api/settings")
 def get_settings(u=Depends(current_user)):
-    return tasks.user_settings(u["id"])
+    return {**tasks.user_settings(u["id"]), "server_timezone": clock.server_zone_name()}
 
 
 @app.put("/api/settings")
 def put_settings(data: dict, u=Depends(current_user)):
-    data = {**tasks.user_settings(u["id"]), **data}
+    previous = tasks.user_settings(u["id"])
+    data = {**previous, **data}
     clean = {"custom": str(data.get("custom", ""))[:4000], "temp": max(0.0, min(1.5, float(data.get("temp", 0.7)))),
              "memory": bool(data.get("memory", True))}
     reasoning = data.get("default_reasoning", "off")
@@ -154,8 +155,11 @@ def put_settings(data: dict, u=Depends(current_user)):
         raise HTTPException(400, "Invalid default reasoning level")
     if time_format not in ("system", "12h", "24h"):
         raise HTTPException(400, "Invalid time format")
+    timezone = data.get("timezone")
+    if timezone is not None and (not isinstance(timezone, str) or not clock.valid(timezone)):
+        raise HTTPException(400, "Unknown time zone")
     clean.update(display_name=str(data.get("display_name") or "").strip()[:64],
-                 default_reasoning=reasoning, time_format=time_format)
+                 default_reasoning=reasoning, time_format=time_format, timezone=timezone)
     for key in ("default_web", "default_apps", "auto_scroll", "suggestions_enabled", "show_metrics", "system_tasks"):
         if not isinstance(data.get(key), bool):
             raise HTTPException(400, f"{key} must be true or false")
@@ -169,7 +173,9 @@ def put_settings(data: dict, u=Depends(current_user)):
     clean.update(system_connection_id=system["default_connection_id"], system_model=system["default_model"])
     db.run("INSERT INTO user_settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
            u["id"], clean)
-    return clean
+    if (timezone or "") != (previous.get("timezone") or ""):
+        tasks.reschedule_for(u["id"])
+    return {**clean, "server_timezone": clock.server_zone_name()}
 
 
 def _default_model_fields(data, user_id):
@@ -187,6 +193,7 @@ class Onboarding(BaseModel):
     default_apps: bool = True
     memory: bool = True
     suggestions_enabled: bool = True
+    timezone: str | None = Field(default=None, max_length=64)
     connection_id: int
     model: str = Field(min_length=1, max_length=200)
 
@@ -874,21 +881,22 @@ def list_schedules(u=Depends(current_user)):
     return db.all("SELECT * FROM schedules WHERE user_id=? ORDER BY id DESC", u["id"])
 
 
-def _sched_fields(s: ScheduleIn):
+def _sched_fields(s: ScheduleIn, user_id: int | None = None):
+    tz = clock.zone(tasks.user_settings(user_id)) if user_id is not None else None
     try:
-        tasks.validate_schedule(s.kind, s.spec)
+        tasks.validate_schedule(s.kind, s.spec, tz)
     except (ValueError, KeyError, TypeError) as e:
         raise HTTPException(400, f"Invalid schedule: {e}")
     return dict(name=s.name, prompt=s.prompt, kind=s.kind, spec=s.spec,
                 options={"web": s.web, "think": s.think, "reasoning_level": s.reasoning_level, "mcp": s.mcp, "connection_id": s.connection_id, "model": (s.model or "").strip() or None if s.connection_id else None},
-                enabled=int(s.enabled), next_run=tasks.next_run(s.kind, s.spec) if s.enabled else None)
+                enabled=int(s.enabled), next_run=tasks.next_run(s.kind, s.spec, tz=tz) if s.enabled else None)
 
 
 @app.post("/api/schedules")
 def add_schedule(s: ScheduleIn, u=Depends(current_user)):
     try:providers.get(s.connection_id,u["id"],s.model)
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
-    f = _sched_fields(s)
+    f = _sched_fields(s, u["id"])
     sid = db.run("INSERT INTO schedules(user_id,name,prompt,kind,spec,options,enabled,next_run,created) "
                  "VALUES(?,?,?,?,?,?,?,?,?)", u["id"], f["name"], f["prompt"], f["kind"], f["spec"],
                  f["options"], f["enabled"], f["next_run"], time.time())
@@ -900,7 +908,7 @@ def edit_schedule(sid: int, s: ScheduleIn, u=Depends(current_user)):
     _sched(sid, u)
     try:providers.get(s.connection_id,u["id"],s.model)
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
-    db.update("schedules", sid, **_sched_fields(s))
+    db.update("schedules", sid, **_sched_fields(s, u["id"]))
     return {"ok": True}
 
 

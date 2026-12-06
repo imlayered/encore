@@ -1,4 +1,6 @@
 import tempfile,time,unittest
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from unittest.mock import patch
 from fastapi.testclient import TestClient
@@ -44,5 +46,25 @@ class GeneralPreferencesTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(recommendations.httpx,'AsyncClient') as client:
             await recommendations.tick();client.assert_not_called()
         self.assertEqual(self.client.put('/api/settings',json={'system_tasks':'no'}).status_code,400)
+    async def test_timezone_setting_validates_and_drives_schedules(self):
+        self.assertIsNone(self.client.get('/api/settings').json()['timezone'])   # unset until the app sends the device's zone
+        self.assertEqual(self.client.put('/api/settings',json={'time_format':'24h'}).json()['timezone'],None)   # other saves keep it unset
+        self.assertEqual(self.client.put('/api/settings',json={'timezone':''}).json()['timezone'],'')   # explicit server default sticks
+        self.assertEqual(self.client.put('/api/settings',json={'timezone':'Mars/Olympus'}).status_code,400)
+        self.assertEqual(self.client.put('/api/settings',json={'timezone':'Asia/Tokyo'}).json()['timezone'],'Asia/Tokyo')
+        body={'name':'Briefing','prompt':'News','kind':'daily','spec':{'time':'09:00'}}
+        self.assertEqual(self.client.post('/api/schedules',json=body).status_code,200)
+        nxt=datetime.fromtimestamp(db.one('SELECT next_run FROM schedules')['next_run'],ZoneInfo('Asia/Tokyo'))
+        self.assertEqual((nxt.hour,nxt.minute),(9,0))
+        self.client.put('/api/settings',json={'timezone':'America/New_York'})   # changing zone moves upcoming runs
+        nxt=datetime.fromtimestamp(db.one('SELECT next_run FROM schedules')['next_run'],ZoneInfo('America/New_York'))
+        self.assertEqual((nxt.hour,nxt.minute),(9,0))
+    def test_next_run_uses_wall_clock_in_zone_across_dst(self):
+        tz=ZoneInfo('America/New_York')
+        after=datetime(2026,3,7,12,0,tzinfo=tz).timestamp()   # the day before DST starts
+        nxt=tasks.next_run('daily',{'time':'08:00'},after,tz)
+        self.assertEqual(datetime.fromtimestamp(nxt,tz),datetime(2026,3,8,8,0,tzinfo=tz))
+        once=tasks.next_run('once',{'at':'2026-03-09T07:30'},after,tz)
+        self.assertEqual(once,datetime(2026,3,9,7,30,tzinfo=tz).timestamp())
 
 if __name__=='__main__':unittest.main()

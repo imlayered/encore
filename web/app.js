@@ -224,7 +224,7 @@ $("setupForm").onsubmit = async (e) => {
   try {
     const [managedId, managedModel] = $("setupModel").value.split("\t");
     S.settings = await api("/api/onboarding", { body: { display_name: $("setupName").value.trim(), custom: $("setupCustom").value.trim(),
-      ...setup.prefs, connection_id: setup.managed ? Number(managedId) : setup.connectionId, model: setup.managed ? managedModel : $("setupModel").value } });
+      ...setup.prefs, timezone: deviceTz(), connection_id: setup.managed ? Number(managedId) : setup.connectionId, model: setup.managed ? managedModel : $("setupModel").value } });
     $("setup").hidden = true;
     await boot();
   } catch (err) { $("setupErr").textContent = err.message; $("setupNext").disabled = false; }
@@ -241,6 +241,10 @@ async function boot() {
   S.settings = settings;
   if (!S.settings.onboarded) return showSetup();
   $("setup").hidden = true;
+  // Never chosen (accounts from before the setting): start from this device's zone. "" means "server default" on purpose.
+  if (S.settings.timezone == null) {
+    try { S.settings = await api("/api/settings", { method: "PUT", body: { timezone: deviceTz() } }); } catch {}
+  }
   $("userName").textContent = S.settings.display_name || S.user.username;
   Object.assign(prefs, defaultComposerOptions()); savePrefs();
   applyDefaultModel();
@@ -431,11 +435,21 @@ function ago(ts) {
   if (s < 86400) return f(s / 3600, "hour") + " ago";
   return f(s / 86400, "day") + " ago";
 }
-function timeOptions() { return S.settings.time_format === "12h" ? { hourCycle: "h12" } : S.settings.time_format === "24h" ? { hourCycle: "h23" } : {}; }
+// The zone chosen in Settings (undefined = this device's own zone). Schedules and reminders run in it.
+const userTz = () => S.settings.timezone || undefined;
+const deviceTz = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+function hourOptions() { return S.settings.time_format === "12h" ? { hourCycle: "h12" } : S.settings.time_format === "24h" ? { hourCycle: "h23" } : {}; }
+function timeOptions() { return { ...hourOptions(), timeZone: userTz() }; }
+// Calendar fields of a moment in the user's zone.
+function zonedParts(date) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: userTz(), year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+    .formatToParts(date).map(p => [p.type, p.value]));
+  return { year: +parts.year, month: +parts.month, day: +parts.day, hour: +parts.hour % 24, minute: +parts.minute };
+}
 const fmtTime = (ts) => new Date(ts * 1000).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", ...timeOptions() });
 function fmtClock(value) {
   const [hour, minute] = value.split(":").map(Number);
-  return new Date(2000, 0, 1, hour, minute).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", ...timeOptions() });
+  return new Date(2000, 0, 1, hour, minute).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", ...hourOptions() });
 }
 function defaultComposerOptions() {
   const level = REASONING_LEVELS.includes(S.settings.default_reasoning) ? S.settings.default_reasoning : "off";
@@ -1468,10 +1482,10 @@ async function showUsage() {
     if (S.view !== "usage") return;
     const draw = () => {
       const { totals } = data, nf = n => Number(n || 0).toLocaleString();
-      const dayKey = d => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      const dayKey = d => { const p = zonedParts(d); return `${p.year}-${p.month}-${p.day}`; };
       const days = Array.from({ length: usageRange }, (_, i) => {
-        const date = new Date(); date.setHours(0, 0, 0, 0); date.setDate(date.getDate() - usageRange + 1 + i);
-        return { key: dayKey(date), date, label: date.toLocaleDateString(undefined, { month: "short", day: "numeric" }), input: 0, output: 0 };
+        const date = new Date(Date.now() - (usageRange - 1 - i) * 864e5);
+        return { key: dayKey(date), date, label: date.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: userTz() }), input: 0, output: 0 };
       });
       const byDay = new Map(days.map(d => [d.key, d])), hours = Array(24).fill(0), kinds = {}, models = {};
       let input = 0, output = 0, requests = 0;
@@ -1480,7 +1494,7 @@ async function showUsage() {
         if (!day) continue;
         day.input += e.prompt_tokens; day.output += e.completion_tokens;
         input += e.prompt_tokens; output += e.completion_tokens; requests++;
-        hours[date.getHours()] += e.prompt_tokens + e.completion_tokens;
+        hours[zonedParts(date).hour] += e.prompt_tokens + e.completion_tokens;
         const k = kinds[e.kind] ||= { input: 0, output: 0, requests: 0 };
         k.input += e.prompt_tokens; k.output += e.completion_tokens; k.requests++;
         const m = models[e.model || ""] ||= { input: 0, output: 0, requests: 0, kinds: {} };
@@ -1505,7 +1519,7 @@ async function showUsage() {
         <div class="usage-cards"><div class="usage-hero"><span>Total tokens</span><strong>${nf(total)}</strong><small>Over the last ${usageRange} days</small></div><div><span><i class="legend-dot input"></i>Input tokens</span><strong>${nf(input)}</strong><small>Prompts & conversation context</small></div><div><span><i class="legend-dot output"></i>Output tokens</span><strong>${nf(output)}</strong><small>Replies & reasoning</small></div><div><span>Model requests</span><strong>${nf(requests)}</strong><small>${nf(activeDays)} active day${activeDays===1?"":"s"}</small></div></div>
         ${!requests ? '<div class="usage-zero"><span class="kaomoji" aria-hidden="true">(=^･ω･^=)</span><div><strong>No usage yet</strong></div></div>' : ""}
         <section class="usage-section"><div class="usage-section-head"><div><h2>Token activity</h2></div><div class="usage-legend"><span><i class="legend-dot input"></i>Input</span><span><i class="legend-dot output"></i>Output</span></div></div><div class="usage-chart"><div class="chart-scale"><span>${nf(max===1?0:max)}</span><span>${nf(Math.round((max===1?0:max)/2))}</span><span>0</span></div><div class="usage-bars">${bars}</div></div><div class="usage-axis"><span>${esc(days[0].label)}</span><span>${esc(days[Math.floor(days.length/2)].label)}</span><span>${esc(days.at(-1).label)}</span></div></section>
-        <div class="usage-bottom"><section class="usage-section"><div class="usage-section-head"><div><h2>When you use encore</h2></div></div><div class="usage-bars hourly">${hours.map((n,h)=>`<div tabindex="0" title="${esc(fmtClock(`${h}:00`))} · ${nf(n)} tokens" aria-label="${esc(fmtClock(`${h}:00`))}: ${nf(n)} tokens"><i style="height:${n/maxHour*100}%"></i></div>`).join("")}</div><div class="usage-axis"><span>${esc(fmtClock("00:00"))}</span><span>${esc(fmtClock("12:00"))}</span><span>${esc(fmtClock("23:00"))}</span></div><p class="usage-footnote">${esc(Intl.DateTimeFormat().resolvedOptions().timeZone)}</p></section>
+        <div class="usage-bottom"><section class="usage-section"><div class="usage-section-head"><div><h2>When you use encore</h2></div></div><div class="usage-bars hourly">${hours.map((n,h)=>`<div tabindex="0" title="${esc(fmtClock(`${h}:00`))} · ${nf(n)} tokens" aria-label="${esc(fmtClock(`${h}:00`))}: ${nf(n)} tokens"><i style="height:${n/maxHour*100}%"></i></div>`).join("")}</div><div class="usage-axis"><span>${esc(fmtClock("00:00"))}</span><span>${esc(fmtClock("12:00"))}</span><span>${esc(fmtClock("23:00"))}</span></div><p class="usage-footnote">${esc(userTz() || deviceTz())}</p></section>
         <section class="usage-section"><div class="usage-section-head"><div><h2>Where tokens go</h2></div></div><div class="usage-activities">${activity.map(([kind,n])=>`<div class="usage-activity"><div><span>${esc(names[kind]||kind)}</span><strong>${nf(n.input+n.output)} <small>${Math.round((n.input+n.output)/Math.max(1,total)*100)}%</small></strong></div><div class="usage-track"><i style="width:${(n.input+n.output)/Math.max(1,total)*100}%"></i></div><small>${nf(n.requests)} requests · ${nf(n.input)} in / ${nf(n.output)} out</small></div>`).join("") || '<p class="sub">No activity in this period.</p>'}</div></section></div>
         <section class="usage-section"><div class="usage-section-head"><div><h2>By model</h2></div></div><div class="usage-activities usage-models">${modelRows || '<p class="sub">No activity in this period.</p>'}</div></section>
         </div>`;
@@ -1695,7 +1709,10 @@ async function showTask(id) {
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 function describeSchedule(s) {
   const sp = s.spec;
-  if (s.kind === "once") return `Once, on ${new Date(sp.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short", ...timeOptions() })}`;
+  if (s.kind === "once") {
+    const [d, t = "00:00"] = String(sp.at).split("T"), [y, mo, day] = d.split("-").map(Number), [h, mi] = t.split(":").map(Number);
+    return `Once, on ${new Date(Date.UTC(y, mo - 1, day, h, mi)).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short", ...hourOptions(), timeZone: "UTC" })}`;
+  }
   if (s.kind === "interval") {
     const m = +sp.minutes;
     return m % 1440 === 0 ? `Every ${m / 1440 === 1 ? "day" : m / 1440 + " days"}` : m % 60 === 0 ? `Every ${m / 60 === 1 ? "hour" : m / 60 + " hours"}` : `Every ${m} minutes`;
@@ -1734,7 +1751,7 @@ function renderReminderForm() {
     event.preventDefault(); $("reminderSave").disabled = true;
     try {
       const body = { message: $("reminderMessage").value.trim() };
-      if ($("reminderMode").value === "at") body.at = new Date($("reminderAt").value).toISOString();
+      if ($("reminderMode").value === "at") body.at = userTz() ? $("reminderAt").value : new Date($("reminderAt").value).toISOString();
       else body.delay_seconds = Number($("reminderDelay").value) * Number($("reminderUnit").value);
       const reminder = await api("/api/reminders", { body });
       panel.hidden = true; toast(`Reminder set for ${fmtTime(reminder.due)}`); await refreshReminders();
@@ -1791,8 +1808,8 @@ function renderSchedForm() {
   const o = { ...defaultComposerOptions(), ...(ex?.options || {}) };
   const kind = ex?.kind || "daily", sp = ex?.spec || {};
   const days = new Set(sp.days || [0, 1, 2, 3, 4]);
-  const tomorrow = new Date(Date.now() + 864e5); tomorrow.setHours(9, 0, 0, 0);
-  const localIso = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  const pad = n => String(n).padStart(2, "0"), t = zonedParts(new Date(Date.now() + 864e5));
+  const tomorrowAt9 = `${t.year}-${pad(t.month)}-${pad(t.day)}T09:00`;
   const iv = +(sp.minutes || 60), ivUnit = iv % 1440 === 0 ? 1440 : iv % 60 === 0 ? 60 : 1;
   el.innerHTML = `<div class="card"><div class="form-grid">
     <div><label>Name</label><input class="field" id="sfName" placeholder="Morning briefing" value="${esc(ex?.name || "")}"></div>
@@ -1802,7 +1819,7 @@ function renderSchedForm() {
         <option value="daily">Every day</option><option value="weekly">On certain days</option>
         <option value="interval">Every N minutes / hours</option><option value="once">Once</option></select></div>
       <div id="sfTimeBox"><label>Time</label><input class="field" type="time" id="sfTime" value="${esc(sp.time || "08:00")}"></div>
-      <div id="sfAtBox"><label>Date & time</label><input class="field" type="datetime-local" id="sfAt" value="${esc(sp.at || localIso(tomorrow))}"></div>
+      <div id="sfAtBox"><label>Date & time</label><input class="field" type="datetime-local" id="sfAt" value="${esc(sp.at || tomorrowAt9)}"></div>
       <div id="sfIvBox"><label>Every</label><div class="row"><input class="field" type="number" min="1" id="sfIv" value="${iv / ivUnit}" style="width:90px">
         <select class="field" id="sfIvUnit"><option value="1">minutes</option><option value="60">hours</option><option value="1440">days</option></select></div></div>
     </div>
@@ -2036,7 +2053,7 @@ function generalPreferenceEffects(key) {
     S.suggestions = [];
     if (S.settings.suggestions_enabled !== false) loadSuggestions();
   }
-  if (["display_name", "suggestions_enabled", "time_format"].includes(key)) {
+  if (["display_name", "suggestions_enabled", "time_format", "timezone"].includes(key)) {
     if (S.view === "chat" && !S.controller) renderChat();
     else if (S.view === "scheduled") { refreshSchedules(); refreshReminders(); }
     else if (S.view === "tasks") refreshTaskList();
@@ -2059,6 +2076,14 @@ function persistGeneralPreference(key, value) {
   return request;
 }
 
+function timezoneOptions() {
+  const current = S.settings.timezone || "", here = deviceTz();
+  let zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
+  zones = [...new Set([...zones, here, "UTC", current].filter(Boolean))].sort();
+  return `<option value="" ${!current ? "selected" : ""}>Server default (${esc(S.settings.server_timezone || "UTC")})</option>`
+    + zones.map(z => `<option value="${esc(z)}" ${z === current ? "selected" : ""}>${esc(z.replace(/_/g, " "))}</option>`).join("");
+}
+
 function generalTab(p) {
   p.innerHTML = `
     <div class="sec"><div class="line"><span class="lbl">Theme</span>
@@ -2071,6 +2096,7 @@ function generalTab(p) {
     <div class="sec"><span class="lbl">Default tools</span>${[["defaultWebPref","default_web","Search"],["defaultAppsPref","default_apps","Apps"]].map(([id,key,label]) => `<div class="line preference-line"><span id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div>`).join("")}</div>
     ${[["autoScrollPref","auto_scroll","Auto-scroll to new messages"],["suggestionsPref","suggestions_enabled","Personalized suggestions"],["metricsPref","show_metrics","Show system metrics (CPU, RAM, GPU)"]].map(([id,key,label]) => `<div class="sec"><div class="line"><span class="lbl" id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div></div>`).join("")}
     <div class="sec"><div class="line"><label for="timeFormatPref">Time format</label><select class="field preference-select" id="timeFormatPref">${[["system","Automatic"],["12h","12-hour"],["24h","24-hour"]].map(([value,label]) => `<option value="${value}" ${value === (S.settings.time_format || "system") ? "selected" : ""}>${label}</option>`).join("")}</select></div></div>
+    <div class="sec"><div class="line"><div><label for="timezonePref">Time zone</label>${!S.settings.timezone && S.settings.server_timezone !== deviceTz() ? `<div class="sub" style="margin:0">This device is in ${esc(deviceTz())}</div>` : ""}</div><select class="field preference-select" id="timezonePref">${timezoneOptions()}</select></div></div>
     <div class="sec"><div class="line"><span class="lbl" id="tokenSpeedLabel">Show token speed (tok/s)</span><button class="switch ${prefs.showTokenSpeed ? "on" : ""}" id="tokenSpeedToggle" role="switch" aria-checked="${!!prefs.showTokenSpeed}" aria-labelledby="tokenSpeedLabel"></button></div></div>
     <div class="sec"><label for="customInstr">Custom instructions</label>
       
@@ -2102,7 +2128,7 @@ function generalTab(p) {
     catch (err) { toast(err.message); }
     finally { systemModel.innerHTML = systemOptions(); systemModel.disabled = false; }
   };
-  for (const [id, key] of [["displayNamePref","display_name"],["defaultReasoningPref","default_reasoning"],["timeFormatPref","time_format"]]) {
+  for (const [id, key] of [["displayNamePref","display_name"],["defaultReasoningPref","default_reasoning"],["timeFormatPref","time_format"],["timezonePref","timezone"]]) {
     const input = $(id);
     input.onchange = async () => {
       input.disabled = true;

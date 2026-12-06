@@ -4,11 +4,10 @@ import json
 import re
 import secrets
 import time
-from datetime import datetime
 
 import httpx
 
-from . import memory, webtools, usage, reminders, providers
+from . import clock, memory, webtools, usage, reminders, providers
 from .mcp_manager import manager as mcp
 
 LLAMA = "http://127.0.0.1:8081"
@@ -98,8 +97,8 @@ def _ask_for_helpers(messages: list, count: int) -> list:
     return out
 
 
-def helper_prompt(*, web: bool, mcp_on: bool, model_name: str | None) -> str:
-    now = datetime.now().astimezone()
+def helper_prompt(*, web: bool, mcp_on: bool, model_name: str | None, settings: dict | None = None) -> str:
+    now = clock.now(settings)
     s = (f"You are a helper agent for encore, an assistant. Your model is {json.dumps(model_name or 'the local model')}. "
          f"Today is {now.strftime('%A, %B %d, %Y')}. encore gave you one part of a larger request; other helpers may be "
          "working on the other parts at the same time.\n"
@@ -121,7 +120,7 @@ TOOL_CALL_TEXT = re.compile(r"<tool_call>.*?(</tool_call>|$)", re.S)
 BOX_MARKERS = re.compile(r"<\|(?:begin|end)_of_box\|>")
 
 
-def with_clock(messages: list) -> list:
+def with_clock(messages: list, settings: dict | str | None = None) -> list:
     """The messages to send, with the current time on the newest user message.
 
     The time lives there rather than in the system prompt because the server reuses the processed
@@ -132,7 +131,7 @@ def with_clock(messages: list) -> list:
         m = out[i]
         if m.get("role") != "user":
             continue
-        stamp = f"[Sent {datetime.now().astimezone().strftime('%a %Y-%m-%d %H:%M %Z')}]\n"
+        stamp = f"[Sent {clock.now(settings).strftime('%a %Y-%m-%d %H:%M %Z')}]\n"
         content = m.get("content")
         if isinstance(content, str):
             out[i] = {**m, "content": stamp + content}
@@ -142,13 +141,18 @@ def with_clock(messages: list) -> list:
     return out
 
 
+def _zone_label(now, settings: dict | None) -> str:
+    """The zone's IANA name when the user picked one (e.g. Europe/London), else its abbreviation."""
+    return (settings or {}).get("timezone") or now.tzname()
+
+
 def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, budget: int,
                   memories: list | None = None, incognito: bool = False, model_name: str | None = None, helpers: bool = True) -> str:
     """memories=None means memory is turned off for this user."""
-    now = datetime.now().astimezone()
+    now = clock.now(settings)
     s = (f"You are encore, a helpful, friendly and knowledgeable assistant running locally "
          f"as encore. Your current model is {json.dumps(model_name or 'Qwen4-35B-A3B (local)')}. "
-         f"Today is {now.strftime('%A, %B %d, %Y')} ({now.tzname()}, UTC{now.strftime('%z')}); the time of the latest message is noted on it. "
+         f"Today is {now.strftime('%A, %B %d, %Y')} ({_zone_label(now, settings)}, UTC{now.strftime('%z')}); the time of the latest message is noted on it. "
          "Answer clearly. Use Markdown (headings, lists, tables, code blocks) when it improves readability. "
          "Speak directly to the user: never narrate your own reasoning, plans or tool use in the reply "
          "(no \"The user wants…\" or \"I should call…\") — just give the answer.")
@@ -157,7 +161,8 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
     if not task_mode and not incognito:
         s += ("\nYou can create, list and cancel real reminders via create_reminder, list_reminders and cancel_reminder. "
               "For explicit reminder requests, call the tool; only confirm a reminder after it succeeds. "
-              "Use delay_seconds for relative times, and include the correct timezone offset for absolute times. "
+              "Use delay_seconds for relative times, and include the correct timezone offset for absolute times "
+              "(times the user gives are in their time zone, noted above, unless they say otherwise). "
               "Reminder delivery uses ntfy without loading the model. If setup is missing, explain how to enable it.")
     if web:
         s += ("\n\nYou have web access via web_search and open_url. Use them for current events, prices, weather, "
@@ -283,7 +288,7 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
             if name == "create_reminder":
                 result = reminders.create(user_id, args.get("message"), delay_seconds=args.get("delay_seconds"), at=args.get("at"))
                 step.update(message=result["message"], due=result["due"])
-                return json.dumps({"id": result["id"], "message": result["message"], "due": datetime.fromtimestamp(result["due"]).astimezone().isoformat(), "status": "pending", "delivery": "ntfy; keep the encore web server running"})
+                return json.dumps({"id": result["id"], "message": result["message"], "due": clock.from_ts(result["due"], clock.for_user(user_id)).isoformat(), "status": "pending", "delivery": "ntfy; keep the encore web server running"})
             if name == "list_reminders":
                 return json.dumps(reminders.list_for(user_id))
             cancelled = reminders.cancel(user_id, int(args["id"]))
@@ -390,7 +395,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         while True:
             offer_tools = tools and calls_used < budget
             _trim_context(history)
-            messages = with_clock(history)
+            messages = with_clock(history, settings)
             if asked and "delegate" in allowed_tool_names:
                 messages = _ask_for_helpers(messages, asked)
             body = {"messages": messages, "stream": True, "temperature": settings.get("temp", 0.7),
@@ -565,10 +570,10 @@ async def _run_helper(step: dict, args: dict, parent: dict, emit, *, settings: d
             step["endpoint"] = payload
             await emit("steps", parent)
 
-    history = [{"role": "system", "content": helper_prompt(web=web, mcp_on=use_mcp, model_name=connection["model"] if connection else None)},
+    history = [{"role": "system", "content": helper_prompt(web=web, mcp_on=use_mcp, model_name=connection["model"] if connection else None, settings=settings)},
                {"role": "user", "content": task}]
     try:
-        result = await run_agent(history, settings={"temp": settings.get("temp", 0.7)}, web=web, think=False, use_mcp=use_mcp,
+        result = await run_agent(history, settings={"temp": settings.get("temp", 0.7), "timezone": settings.get("timezone", "")}, web=web, think=False, use_mcp=use_mcp,
                                  budget=HELPER_TOOL_BUDGET, on_event=on_event, user_id=user_id, usage_kind=usage_kind,
                                  reasoning_level=reasoning_level, connection=connection, affinity=affinity, is_helper=True)
     except asyncio.CancelledError:

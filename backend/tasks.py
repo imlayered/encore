@@ -4,7 +4,7 @@ import json
 import time
 from datetime import datetime, timedelta
 
-from . import agent, db, limits, memory, notifications, providers
+from . import agent, clock, db, limits, memory, notifications, providers
 from .model_manager import manager as model_manager
 
 live: dict[int, dict] = {}          # task id -> in-progress message
@@ -21,7 +21,8 @@ def user_settings(user_id: int) -> dict:
             "custom": "", "temp": 0.7, "memory": True, "display_name": "", "default_reasoning": "off",
             "default_web": True, "default_apps": True, "auto_scroll": True, "suggestions_enabled": True, "show_metrics": True,
             "system_tasks": True,   # chat titles and suggestions written by the System model
-            "time_format": "system", **(row["data"] if row else {})}
+            "time_format": "system", "timezone": None,   # IANA name; "" = the server's zone; None = not chosen yet (the app sets the device's)
+            **(row["data"] if row else {})}
 
 
 def memories_for(user_id: int, settings: dict):
@@ -118,11 +119,17 @@ async def worker():
 
 
 # ------------------------------------------------------------------ scheduling
-def next_run(kind: str, spec: dict, after: float | None = None) -> float | None:
-    """kinds: once {at:'YYYY-MM-DDTHH:MM'} | interval {minutes:N} | daily {time:'HH:MM'} | weekly {time, days:[0-6, Mon=0]}"""
-    now = datetime.fromtimestamp(after or time.time())
+def next_run(kind: str, spec: dict, after: float | None = None, tz=None) -> float | None:
+    """kinds: once {at:'YYYY-MM-DDTHH:MM'} | interval {minutes:N} | daily {time:'HH:MM'} | weekly {time, days:[0-6, Mon=0]}
+
+    Times are wall-clock times in tz (a ZoneInfo, or None for the server's local time)."""
+    now = datetime.fromtimestamp(after or time.time(), tz)
     if kind == "once":
         at = datetime.fromisoformat(spec["at"])
+        if at.tzinfo is None and tz is not None:
+            at = at.replace(tzinfo=tz)
+        elif at.tzinfo is not None and tz is None:
+            at = at.astimezone().replace(tzinfo=None)
         return at.timestamp() if at > now else None
     if kind == "interval":
         return (now + timedelta(minutes=max(1, int(spec["minutes"])))).timestamp()
@@ -135,16 +142,27 @@ def next_run(kind: str, spec: dict, after: float | None = None) -> float | None:
     return None
 
 
-def validate_schedule(kind: str, spec: dict):
+def validate_schedule(kind: str, spec: dict, tz=None):
     if kind not in ("once", "interval", "daily", "weekly"):
         raise ValueError("Unknown schedule type")
-    if kind == "once" and next_run(kind, spec) is None:
+    if kind == "once" and next_run(kind, spec, tz=tz) is None:
         raise ValueError("That time is in the past")
     if kind == "interval" and int(spec.get("minutes", 0)) < 5:
         raise ValueError("Interval must be at least 5 minutes")
     if kind == "weekly" and not spec.get("days"):
         raise ValueError("Pick at least one day")
-    next_run(kind, spec)  # raises on bad time format
+    next_run(kind, spec, tz=tz)  # raises on bad time format
+
+
+def reschedule_for(user_id: int):
+    """Recompute upcoming runs after the user's time zone changes (intervals keep their pace)."""
+    tz = clock.zone(user_settings(user_id))
+    for s in db.all("SELECT * FROM schedules WHERE user_id=? AND enabled=1 AND kind!='interval'", user_id):
+        try:
+            nxt = next_run(s["kind"], s["spec"], tz=tz)
+        except (ValueError, KeyError, TypeError):
+            continue
+        db.update("schedules", s["id"], next_run=nxt, enabled=1 if nxt else 0)
 
 
 async def scheduler():
@@ -153,7 +171,7 @@ async def scheduler():
             now = time.time()
             for s in db.all("SELECT * FROM schedules WHERE enabled=1 AND next_run IS NOT NULL AND next_run <= ?", now):
                 tid = create_task(s["user_id"], s["prompt"], s["name"], s["options"], schedule_id=s["id"])
-                nxt = next_run(s["kind"], s["spec"], now)
+                nxt = next_run(s["kind"], s["spec"], now, clock.zone(user_settings(s["user_id"])))
                 db.update("schedules", s["id"], last_run=now, last_task_id=tid, next_run=nxt,
                           enabled=1 if nxt else 0)
         except Exception as e:  # noqa: BLE001

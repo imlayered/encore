@@ -8,11 +8,10 @@ import json
 import logging
 import secrets
 import time
-from datetime import datetime
 
 import httpx
 
-from . import agent, db, devices, limits, notifications, providers, tasks, usage
+from . import agent, clock, db, devices, limits, notifications, providers, tasks, usage
 
 MODES = ("read_only", "ask", "edits", "auto")
 WRITE_TOOLS = {"write_file", "edit_file"}
@@ -304,11 +303,11 @@ def _context_text(ctx: dict | None) -> str:
 
 def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model_name: str | None) -> str:
     info = device.get("info") or {}
-    now = datetime.now().astimezone()
+    now = clock.now(settings)
     shell = info.get("shell") or "sh"
     text = (f"You are encore's coding agent, an expert software engineer working on the user's device "
             f"\"{device['name']}\" ({info.get('os', 'unknown OS')}, {info.get('arch', '')}) through tools that run there. "
-            f"Your model is {json.dumps(model_name or 'the local model')}. Today is {now.strftime('%A, %B %d, %Y')} ({now.tzname()}).\n"
+            f"Your model is {json.dumps(model_name or 'the local model')}. Today is {now.strftime('%A, %B %d, %Y')} ({settings.get('timezone') or now.tzname()}).\n"
             f"Working directory: {s['cwd']} (relative paths resolve against it). Commands run with {shell}"
             + (" (PowerShell syntax)" if shell == "powershell" else "") + ".\n"
             + MODE_TEXT[s["mode"]] + "\n\n"
@@ -336,7 +335,7 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
 
 def helper_prompt(s: dict, device: dict, ctx: dict | None, model_name: str | None) -> str:
     info = device.get("info") or {}
-    now = datetime.now().astimezone()
+    now = clock.now(clock.for_user(s["user_id"]))
     return (f"You are a helper for encore's coding agent. You investigate one task on the user's device \"{device['name']}\" "
             f"({info.get('os', 'unknown OS')}) through read-only tools that run there. Your model is "
             f"{json.dumps(model_name or 'the local model')}. Today is {now.strftime('%A, %B %d, %Y')}.\n"
@@ -456,7 +455,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             # Asked every round (it's cached): some servers only report it once the first request has loaded the model.
             limit = await providers.loaded_context(client, connection) if connection else None
             _trim(s["history"], _budget(limit, shrink, system, tools, connection and connection["model"]))
-            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"]), "stream": True, "temperature": 0.3,
+            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"], clock.for_user(s["user_id"])), "stream": True, "temperature": 0.3,
                     "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
             if calls_used < tool_budget:
@@ -687,7 +686,7 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
             while True:
                 limit = await providers.loaded_context(client, connection) if connection else None
                 _trim(history, _budget(limit, shrink, system, tools, model_name))
-                body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history), "stream": True,
+                body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history, clock.for_user(s["user_id"])), "stream": True,
                         "temperature": 0.3, "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                         "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
                 if step["calls"] < HELPER_TOOL_BUDGET:
