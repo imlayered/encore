@@ -38,6 +38,7 @@ class Connection:
         self._ready = asyncio.Event()
         self._task = None
         self._errlog = None
+        self._errlog_start = 0
 
     async def start(self, timeout=90):
         self._task = asyncio.create_task(self._run())
@@ -56,6 +57,7 @@ class Connection:
                                                    env={**os.environ, **(c.get("env") or {})})
                     log_path = db.ROOT / "data" / f"mcp-{_slug(c['name'])}.log"
                     self._errlog = stack.enter_context(open(log_path, "a", encoding="utf-8", errors="replace"))
+                    self._errlog_start = self._errlog.tell()
                     read, write = await stack.enter_async_context(stdio_client(params, errlog=self._errlog))
                 elif c["transport"] == "http":
                     client = create_mcp_http_client(headers=c.get("headers") or None)
@@ -75,11 +77,28 @@ class Connection:
             pass
         except BaseException as e:  # noqa: BLE001
             self.status, self.error = "error", _unwrap(e)
+            if self._errlog is not None and (said := self._stderr_tail()):
+                self.error += f" — the server said: {said}"
         finally:
             self.session = None
             if self.status == "connected":
                 self.status = "stopped"
             self._ready.set()
+
+    def _stderr_tail(self, lines=4, limit=600) -> str:
+        """What a stdio server printed to stderr this run: usually why it exited ("Connection closed" alone says nothing)."""
+        try:
+            if not self._errlog.closed:
+                self._errlog.flush()
+            with open(self._errlog.name, encoding="utf-8", errors="replace") as f:
+                f.seek(self._errlog_start)
+                text = f.read()
+        except (OSError, ValueError):
+            return ""
+        if "spawn git" in text:
+            return "git isn't installed where encore runs, and npx needs it to install github: packages."
+        keep = [ln.strip() for ln in text.splitlines() if ln.strip() and "complete log of this run" not in ln]
+        return " / ".join(keep[-lines:])[-limit:]
 
     async def stop(self):
         self._stop.set()
