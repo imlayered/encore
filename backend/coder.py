@@ -331,7 +331,7 @@ async def _turn(run: Run, prompt: str):
     _repair_history(s["history"])
     s["history"].append({"role": "user", "content": prompt})
     _maybe_save(run, force=True)
-    failed = False
+    failed, connection = False, None
     try:
         opts = s["options"]
         connection = providers.get(opts.get("connection_id"), s["user_id"], opts.get("model"))
@@ -361,7 +361,8 @@ async def _turn(run: Run, prompt: str):
         msg["stopped"] = True
     except Exception as exc:  # noqa: BLE001
         failed = True
-        msg["error"] = str(exc)[:2000] or type(exc).__name__
+        msg["error"] = (providers.describe_error(exc, connection) if isinstance(exc, httpx.HTTPError)
+                        else str(exc)[:2000] or type(exc).__name__)
         logging.debug("coding turn failed", exc_info=True)
     finally:
         for p, part in enumerate(msg["parts"]):

@@ -1394,7 +1394,7 @@ async function showUsage() {
       const activeDays = days.filter(d => d.input + d.output > 0).length;
       const peak = hours.indexOf(Math.max(...hours));
       const activity = Object.entries(kinds).sort((a,b) => b[1].input+b[1].output-a[1].input-a[1].output);
-      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", incognito:"Incognito" };
+      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", incognito:"Incognito", code:"Code" };
       const perModel = Object.entries(models).sort((a,b) => (!a[0]) - (!b[0]) || b[1].input+b[1].output-a[1].input-a[1].output);
       const modelLabel = id => id ? id.split("/").pop() : "Not recorded";
       const modelRows = perModel.map(([id,n]) => {
