@@ -345,7 +345,32 @@ async def completions(client, connection, body, affinity=None, report_endpoint=F
                 raise
 
 
+# Model servers whose GPU is lent to image generation: root URL → event set when it's free again.
+_gpu_lent: dict[str, asyncio.Event] = {}
+
+
+@asynccontextmanager
+async def lend_gpu(connection):
+    """Hold this server's requests while its GPU makes an image, so nothing loads a model back in meanwhile."""
+    root = connection["base_url"].removesuffix("/v1") if connection else None
+    if not root or root in _gpu_lent:
+        yield
+        return
+    _gpu_lent[root] = asyncio.Event()
+    try:
+        yield
+    finally:
+        _gpu_lent.pop(root).set()
+
+
+async def _gpu_free(connection):
+    event = _gpu_lent.get(connection["base_url"].removesuffix("/v1"))
+    if event:
+        await asyncio.wait_for(event.wait(), 660)
+
+
 async def _completions(client, connection, body):
+    await _gpu_free(connection)
     native=connection["kind"]=="anthropic"
     level=body.get("chat_template_kwargs",{}).get("reasoning_effort","off")
     if native:

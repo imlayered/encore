@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import db
+from . import db, providers
 
 IMAGE_DIR = db.ROOT / "data" / "images"
 NAME = re.compile(r"[A-Za-z0-9_-]{8,40}\.png")
@@ -122,48 +122,56 @@ async def generate(user_id: int, base: str, prompt: str, shape: str = "square", 
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10)) as client:
         try:
             files = await find_files(client, base)
-            await _free_llm(client, connection)
-            r = await client.post(f"{base}/prompt", json={"prompt": _workflow(prompt, width, height, seed, files),
-                                                          "client_id": secrets.token_hex(8)})
-            if r.status_code != 200:
-                err = r.json()
-                detail = (err.get("error") or {}).get("message") or str(err)[:300]
-                for node in (err.get("node_errors") or {}).values():
-                    detail += " " + "; ".join(e.get("details") or e.get("message", "") for e in node.get("errors", []))
-                raise ValueError(f"ComfyUI rejected the request: {detail.strip()}")
-            pid = r.json()["prompt_id"]
-            entry = None
-            while time.monotonic() - started < 600:
-                await asyncio.sleep(0.5)
-                h = (await client.get(f"{base}/history/{pid}")).json()
-                entry = h.get(pid)
-                if entry and (entry.get("status") or {}).get("completed") or (entry and (entry.get("status") or {}).get("status_str") == "error"):
-                    break
-            else:
-                raise ValueError("ComfyUI took longer than 10 minutes.")
-            status = entry.get("status") or {}
-            if status.get("status_str") == "error":
-                msg = next((m[1].get("exception_message") for m in status.get("messages", []) if m[0] == "execution_error"), "unknown error")
-                raise ValueError(f"ComfyUI failed: {msg.strip()}")
-            image = entry["outputs"]["10"]["images"][0]
-            r = await client.get(f"{base}/view", params={"filename": image["filename"], "subfolder": image.get("subfolder", ""),
-                                                         "type": image.get("type", "temp")})
-            r.raise_for_status()
-            data = r.content
+            async with providers.lend_gpu(connection if connection and connection.get("kind") == "llama" else None):
+                await _free_llm(client, connection)
+                data = await _run(client, base, prompt, width, height, seed, files, started)
         except httpx.HTTPError as exc:
             raise ValueError(f"Couldn't reach ComfyUI at {base}: {type(exc).__name__}") from exc
-        finally:
-            # Give the GPU back to the chat model.
-            try:
-                await client.post(f"{base}/free", json={"unload_models": True, "free_memory": True}, timeout=10)
-            except httpx.HTTPError:
-                pass
     folder = IMAGE_DIR / str(user_id)
     folder.mkdir(parents=True, exist_ok=True)
     name = secrets.token_urlsafe(12) + ".png"
     (folder / name).write_bytes(data)
     return {"url": f"/api/images/{name}", "width": width, "height": height, "seed": seed,
             "secs": round(time.monotonic() - started, 1)}
+
+
+async def _run(client, base, prompt, width, height, seed, files, started) -> bytes:
+    """Queue the workflow, wait for it and return the PNG; always frees ComfyUI's GPU memory after."""
+    try:
+        r = await client.post(f"{base}/prompt", json={"prompt": _workflow(prompt, width, height, seed, files),
+                                                      "client_id": secrets.token_hex(8)})
+        if r.status_code != 200:
+            err = r.json()
+            detail = (err.get("error") or {}).get("message") or str(err)[:300]
+            for node in (err.get("node_errors") or {}).values():
+                detail += " " + "; ".join(e.get("details") or e.get("message", "") for e in node.get("errors", []))
+            raise ValueError(f"ComfyUI rejected the request: {detail.strip()}")
+        pid = r.json()["prompt_id"]
+        entry = None
+        while time.monotonic() - started < 600:
+            await asyncio.sleep(0.5)
+            h = (await client.get(f"{base}/history/{pid}")).json()
+            entry = h.get(pid)
+            if entry and (entry.get("status") or {}).get("completed") or (entry and (entry.get("status") or {}).get("status_str") == "error"):
+                break
+        else:
+            raise ValueError("ComfyUI took longer than 10 minutes.")
+        status = entry.get("status") or {}
+        if status.get("status_str") == "error":
+            msg = next((m[1].get("exception_message") for m in status.get("messages", []) if m[0] == "execution_error"), "unknown error")
+            raise ValueError(f"ComfyUI failed: {msg.strip()}")
+        image = entry["outputs"]["10"]["images"][0]
+        r = await client.get(f"{base}/view", params={"filename": image["filename"], "subfolder": image.get("subfolder", ""),
+                                                     "type": image.get("type", "temp")})
+        r.raise_for_status()
+        return r.content
+    finally:
+        # Give the GPU back to the chat model.
+        try:
+            await client.post(f"{base}/free", json={"unload_models": True, "free_memory": True}, timeout=10)
+            await asyncio.sleep(1.5)   # ComfyUI frees on its next queue check, not before answering
+        except httpx.HTTPError:
+            pass
 
 
 def path_for(user_id: int, name: str):
