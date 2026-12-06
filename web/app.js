@@ -1787,7 +1787,7 @@ function apiModelForm(connection = null) {
 }
 
 async function aboutTab(panel) {
-  panel.innerHTML = `<section class="about-project"><div class="about-title"><h3>encore</h3><button class="icon-btn" id="refreshAbout" title="Refresh system information" aria-label="Refresh system information">${icon("redo")}</button></div><a href="https://auri.lol/encore" target="_blank" rel="noopener noreferrer">Encore is open source.</a><p class="about-copyright">Copyright 2026 auri &amp; contributors</p></section><div id="aboutDetails" role="status">Loading system information…</div>`;
+  panel.innerHTML = `<section class="about-project"><div class="about-title"><h3>encore</h3><button class="icon-btn" id="refreshAbout" title="Refresh system information" aria-label="Refresh system information">${icon("redo")}</button></div><a href="https://encore.auri.lol/" target="_blank" rel="noopener noreferrer">Encore is open source.</a><p class="about-copyright">Copyright 2026 auri &amp; contributors</p></section><div id="aboutDetails" role="status">Loading system information…</div>`;
   $("refreshAbout").onclick = () => aboutTab(panel);
   try {
     const data = await api("/api/about");
