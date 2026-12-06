@@ -706,9 +706,7 @@ async def chat(s: Send, u=Depends(current_user)):
         if m.get("images"):
             content = [{"type": "text", "text": content or "Describe this image."}] + [
                 {"type": "image_url", "image_url": {"url": image}} for image in m["images"]]
-        if m["role"] == "assistant":
-            content = (content or "") + agent.image_note(m)
-        history.append({"role": m["role"], "content": content})
+        history += agent.replay({**m, "content": content})
 
     queue: asyncio.Queue = asyncio.Queue()
     partial = {"content": "", "reasoning": "", "steps": []}

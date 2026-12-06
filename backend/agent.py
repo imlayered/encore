@@ -382,10 +382,20 @@ def _images_finish_reply(call_list, msg, connection) -> bool:
     return len(made) == len(call_list) and all(s.get("url") for s in made)
 
 
-def image_note(m: dict) -> str:
-    """What a saved reply's images were, for the model on later turns (the images themselves aren't sent)."""
-    return "".join(f"\n\n[You created an image for this reply from the prompt: {s.get('prompt', '')}]"
-                   for s in m.get("steps") or [] if s.get("type") == "image" and s.get("url"))
+def replay(m: dict) -> list[dict]:
+    """A saved message as model history. A reply that made images is sent as the generate_image calls it really
+    was: shown as plain text ("Here's your dragon…"), the model learns to answer that way without the tool."""
+    made = [s for s in m.get("steps") or [] if s.get("type") == "image" and s.get("url")] if m.get("role") == "assistant" else []
+    if not made:
+        return [{"role": m["role"], "content": m["content"]}]
+    calls = [{"id": f"img{i}", "type": "function", "function": {"name": "generate_image", "arguments": json.dumps({"prompt": s.get("prompt", "")})}}
+             for i, s in enumerate(made)]
+    out = [{"role": "assistant", "content": "", "tool_calls": calls}]
+    out += [{"role": "tool", "tool_call_id": c["id"], "content": f"Image created ({s.get('width')}x{s.get('height')}) and shown to the user."}
+            for c, s in zip(calls, made)]
+    if m.get("content"):
+        out.append({"role": "assistant", "content": m["content"]})
+    return out
 
 
 def image_tools(settings: dict, user_id) -> bool:
