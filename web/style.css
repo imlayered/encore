@@ -782,7 +782,7 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .device .row > .btn, .device .row > .icon-btn { margin-top: 4px; }
 .dev-where { display: flex; align-items: center; gap: 6px; margin-top: 2px; min-width: 0; }
 .dev-where span:not(.tag) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dev-where svg.i, .card .meta svg.i { width: 13px; height: 13px; vertical-align: -2px; flex-shrink: 0; }
+.dev-where svg.i, .card .meta svg.i { display: inline-block; width: 13px; height: 13px; vertical-align: -2px; flex-shrink: 0; }
 .empty-card { display: flex; gap: 14px; align-items: center; color: var(--muted); }
 .empty-card svg.i { width: 28px; height: 28px; flex-shrink: 0; }
 .empty-card p { margin: 2px 0 0; font-size: 14px; }
@@ -814,6 +814,7 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .browser-list button svg.i { width: 15px; height: 15px; color: var(--muted); flex-shrink: 0; }
 .browser-list > .meta { padding: 8px; }
 .browser-roots { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 10px; border-top: 1px solid var(--border); }
+.nowrap { white-space: nowrap; }
 .cs-title { font-size: 22px; margin: 14px 0 2px; overflow-wrap: anywhere; }
 .cs-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .cs-meta .mono { overflow-wrap: anywhere; }
@@ -864,10 +865,36 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .cs-composer .grow { flex: 1; }
 .cs-composer .btn svg.i { width: 15px; height: 15px; }
 @media(max-width:600px) {
-  .device .row { flex-wrap: wrap; }
-  .device .row > .btn { margin-left: 48px; }
+  /* Device card: details take the whole first line next to the icon; the buttons wrap underneath.
+     (Without a basis the details column shrinks to nothing instead of wrapping.) */
+  .device .row { flex-wrap: wrap; row-gap: 10px; }
+  .device .row > .grow { flex: 1 1 calc(100% - 60px); }
+  .device .row > .btn { margin-left: 50px; margin-right: auto; margin-top: 0; }
+  .device .row > .icon-btn { margin-top: 0; }
+  .dev-where span:not(.tag) { white-space: normal; overflow-wrap: anywhere; }
   .cmd-row { flex-wrap: wrap; }
   .cstep-meta { display: none; }
+  /* Session list: long folder paths wrap instead of pushing the status pill off. */
+  #codeSessions .meta .mono { overflow-wrap: anywhere; }
+  /* Session header: one compact row; Rename/Delete become icons. */
+  #csBar { flex-wrap: nowrap; }
+  #csBar .btn .lbl { display: none; }
+  .cs-title { font-size: 19px; margin-top: 10px; }
+  /* Composer: controls share rows instead of one per line. */
+  .cs-composer { padding-bottom: 10px; }
+  .cs-composer .comp-row { gap: 6px; padding: 6px 8px 8px; }
+  .cs-composer .comp-row > .toggle[data-o="web"] { padding: 6px 9px; }
+  .cs-composer .comp-row > .toggle[data-o="web"] .lbl { display: none; }
+  .cs-composer .comp-row > .form-model-select { flex: 1 1 70px; min-width: 0; font-size: 16px; padding: 6px 8px; }
+  .cs-composer .comp-row > .mode-pick { flex: 1 1 90px; min-width: 0; gap: 4px; }
+  .cs-composer .comp-row > .mode-pick select { width: 100%; min-width: 0; padding: 6px 8px; }
+  .cs-composer .comp-row > .grow, .cs-composer .comp-row > #csHint:empty { display: none; }
+  .cs-composer .comp-row > #csHint { order: 8; flex: 1 1 auto; min-width: 0; font-size: 12.5px; }
+  .cs-composer .comp-row > #csSend { order: 9; margin-left: auto; }
+  /* iOS zooms the whole page into any text field or dropdown under 16px, and stays zoomed. */
+  .cs-composer textarea, .mode-pick .field, .approve-bar .field, .new-session .field { font-size: 16px; }
+  .approve-bar .field { flex: 1 1 100%; order: 1; }
+  .approve-bar .btn { flex: 1 1 auto; justify-content: center; order: 2; }
 }
 
 /* Copy button on pairing commands: icon morphs to a check, the box gets a green sweep, "Copied" floats up. */
