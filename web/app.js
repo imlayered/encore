@@ -431,6 +431,7 @@ window.addEventListener("hashchange", route);
 async function route() {
   if (!S.user) return;
   if (S.controller) S.controller.abort();
+  closeCodeStream();
   const h = location.hash.slice(1);
   let m;
   S.editingIndex = -1;
@@ -438,6 +439,8 @@ async function route() {
   if (h === "tasks") return showTasks();
   if ((m = h.match(/^task\/(\d+)$/))) return showTask(+m[1]);
   if (h === "scheduled") return showSchedules();
+  if (h === "agents") return showAgents();
+  if ((m = h.match(/^code\/(.+)$/))) return showCodeSession(m[1]);
   if ((m = h.match(/^c\/(.+)$/))) return openChat(m[1]);
   return openChat(null);
 }
@@ -449,6 +452,7 @@ function setView(v) {
   $("navTasks").classList.toggle("active", v === "tasks" || v === "task");
   $("navUsage").classList.toggle("active", v === "usage");
   $("navSched").classList.toggle("active", v === "scheduled");
+  $("navAgents").classList.toggle("active", v === "agents" || v === "code");
   if (v !== "chat") S.chatId = null;
   renderSidebar();
   if (innerWidth < 800) setSidebar(false);
@@ -623,6 +627,7 @@ $("newChat").onclick = $("newChat2").onclick = () => { go("#"); setTimeout(() =>
 $("navTasks").onclick = () => go("#tasks");
 $("navUsage").onclick = () => go("#usage");
 $("navSched").onclick = () => go("#scheduled");
+$("navAgents").onclick = () => go("#agents");
 function setSidebar(open, restoreFocus = false) {
   const mobile = innerWidth < 800;
   $("sidebar").classList.toggle("collapsed", !open);
@@ -732,7 +737,8 @@ function fillAssistant(wrap, m, live, opts = {}) {
       slot.innerHTML = `<details class="activity"><summary></summary><div class="body"></div></details>`;
       det = slot.querySelector("details"); det.open = !!live && !m.content;
     }
-    if (live && m.content && !wrap._autoClosed) { det.open = false; wrap._autoClosed = true; }
+    // Fold the thinking away once the answer starts, unless the user scrolled up to read it.
+    if (live && m.content && !wrap._autoClosed) { if (stick) det.open = false; wrap._autoClosed = true; }
     setHTML(det.querySelector("summary"), summary + icon("chev", "chev"));
     // Only rebuild the activity body while open.
     if (det.open || !live) setHTML(det.querySelector(".body"), (m.reasoning ? `<div class="think-text">${esc(m.reasoning)}</div>` : "") + steps.map(stepHtml).join(""));
@@ -773,12 +779,9 @@ function fillAssistant(wrap, m, live, opts = {}) {
   const cp = actions.querySelector("[data-copy]");
   if (cp) cp.onclick = () => { navigator.clipboard.writeText(answer); flash(cp); };
 }
-// Errors live in m.error; older replies appended them to the text.
+// Errors live in m.error, never in the text: a paragraph starting with ⚠️ is the model's own words.
 function splitReplyError(m) {
-  const text = m.content || "";
-  if (m.error) return { text, error: m.error };
-  const legacy = text.match(/(?:^|\n\n)⚠️ ([^]*)$/);
-  return legacy ? { text: text.slice(0, legacy.index), error: legacy[1].trim() } : { text, error: "" };
+  return { text: m.content || "", error: m.error || "" };
 }
 
 function userEl(content, opts = {}) {
@@ -806,20 +809,42 @@ function userEl(content, opts = {}) {
 }
 
 // scroll handling
-let stick = true;
+// `stick` = keep following new output. Any upward scroll by the user turns it off at once (a wheel notch
+// is ~100px, so "still near the bottom" can't be the test: streaming would pull them straight back);
+// scrolling back down to the bottom turns it on again.
+let stick = true, lastScrollTop = 0;
+const scrollGap = el => el.scrollHeight - el.scrollTop - el.clientHeight;
 $("scroll").addEventListener("scroll", () => {
-  const el = $("scroll"), gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-  stick = gap < 80; $("toBottom").classList.toggle("show", gap > 300 && S.view === "chat");
+  const el = $("scroll"), gap = scrollGap(el);
+  // Going up while not at the bottom. (Content shrinking can also lower scrollTop, but then gap is ~0.)
+  if (el.scrollTop < lastScrollTop - 1 && gap > 2) stick = false;
+  // Heading back down: rejoin a little early, or fast output keeps the bottom out of reach.
+  else if (gap < (el.scrollTop > lastScrollTop ? 200 : 40)) stick = true;
+  lastScrollTop = el.scrollTop;
+  $("toBottom").classList.toggle("show", gap > 300 && S.view === "chat");
+}, { passive: true });
+// Catch the intent before the scroll lands, so a frame of streamed text can't snap the view back first.
+$("scroll").addEventListener("wheel", e => {
+  if (e.deltaY < 0) stick = false;
+  else if (e.deltaY > 0 && scrollGap($("scroll")) < 200) stick = true;
+}, { passive: true });
+let touchY = null;
+$("scroll").addEventListener("touchstart", e => { touchY = e.touches[0].clientY; }, { passive: true });
+$("scroll").addEventListener("touchmove", e => { if (touchY != null && e.touches[0].clientY > touchY + 4) stick = false; }, { passive: true });
+document.addEventListener("keydown", e => {
+  if (e.target.closest?.("input, textarea, select, [contenteditable]")) return;
+  if (["ArrowUp", "PageUp", "Home"].includes(e.key) || (e.key === " " && e.shiftKey)) stick = false;
 });
 function scrollDown(force) {
   const el = $("scroll");
   if (S.settings.auto_scroll === false) {
-    $("toBottom").classList.toggle("show", el.scrollHeight - el.scrollTop - el.clientHeight > 300 && S.view === "chat");
+    $("toBottom").classList.toggle("show", scrollGap(el) > 300 && S.view === "chat");
     return;
   }
-  if (force || stick) el.scrollTop = el.scrollHeight;
+  if (force) stick = true;
+  if (stick) { el.scrollTop = el.scrollHeight; lastScrollTop = el.scrollTop; }
 }
-$("toBottom").onclick = () => $("scroll").scrollTo({ top: $("scroll").scrollHeight, behavior: "smooth" });
+$("toBottom").onclick = () => { stick = true; $("scroll").scrollTo({ top: $("scroll").scrollHeight, behavior: "smooth" }); };
 
 // =====================================================================
 //  Chat view
@@ -1369,7 +1394,7 @@ async function showUsage() {
       const activeDays = days.filter(d => d.input + d.output > 0).length;
       const peak = hours.indexOf(Math.max(...hours));
       const activity = Object.entries(kinds).sort((a,b) => b[1].input+b[1].output-a[1].input-a[1].output);
-      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", incognito:"Incognito" };
+      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", incognito:"Incognito", code:"Code" };
       const perModel = Object.entries(models).sort((a,b) => (!a[0]) - (!b[0]) || b[1].input+b[1].output-a[1].input-a[1].output);
       const modelLabel = id => id ? id.split("/").pop() : "Not recorded";
       const modelRows = perModel.map(([id,n]) => {
@@ -1445,14 +1470,23 @@ function wireToggles(root, o) {
     });
   }
   root.querySelectorAll("[data-o]").forEach(b => b.onclick = () => { o[b.dataset.o] = !o[b.dataset.o]; b.classList.toggle("on", o[b.dataset.o]); });
-  const slider = root.querySelector("[data-reasoning]");
+  const slider = root.querySelector("[data-reasoning]"), levelSelect = root.querySelector("[data-reasoning-select]");
   function syncReasoning() {
     const connection = S.connections.find(c => c.id === o.connection_id);
+    if (levelSelect) {
+      // "Provider default": encore sends no thinking switch, so the server decides (llama.cpp: its --reasoning flag).
+      const fixed = !!connection && connection.reasoning_mode === "none";
+      levelSelect.disabled = fixed;
+      levelSelect.closest("label").title = fixed ? `Thinking is set by the server for ${connection.name}. To control it here, set Reasoning controls on this connection in Settings → Models.` : "Thinking";
+      levelSelect.options[0].textContent = fixed ? "Default" : "Off";
+      if (fixed) levelSelect.value = "off"; else levelSelect.value = o.reasoning_level || "off";
+    }
     if (!slider) return;
     slider.disabled = !!connection && connection.reasoning_mode === "none";
     root.querySelector("[data-reasoning-name]").textContent = slider.disabled ? "Provider default" : REASONING_NAMES[Number(slider.value)];
   }
   syncReasoning();
+  if (levelSelect) levelSelect.onchange = () => { o.reasoning_level = levelSelect.value; o.think = o.reasoning_level !== "off"; };
   if (slider) slider.oninput = () => {
     const index = Number(slider.value);
     o.reasoning_level = REASONING_LEVELS[index]; o.think = index > 0;
@@ -2258,9 +2292,540 @@ async function health() {
   }
   if (S.view === "scheduled") refreshReminders();
   S.unseen = h.unseen_tasks;
+  codeHealth(h.code || {});
   if (!S.controller) loadSuggestions();
   if (!S.renamingId && document.activeElement?.id !== "filter") await loadChats().catch(() => {});
   updateComposer();
+}
+
+// =====================================================================
+//  Coding agents: paired devices and coding sessions
+// =====================================================================
+const CODE_MODES = [
+  ["read_only", "Read only", "Explores and answers. Never edits files or runs commands."],
+  ["ask", "Ask first", "You approve every file change and command."],
+  ["edits", "Auto-edit", "File edits apply right away. You approve each command."],
+  ["auto", "Autonomous", "Edits and commands run without asking."],
+];
+const CODE_STATUS = { running: "Working", waiting: "Needs approval", idle: "Ready", error: "Failed" };
+const codePill = st => `<span class="st ${st === "idle" ? "done" : st}">${st === "running" ? '<span class="spin"></span>' : ""}${CODE_STATUS[st] || esc(st)}</span>`;
+const modeOptions = mode => CODE_MODES.map(([v, label]) => `<option value="${v}" ${v === mode ? "selected" : ""}>${label}</option>`).join("");
+const modeHint = mode => (CODE_MODES.find(m => m[0] === mode) || CODE_MODES[2])[2];
+let agentsPoll = null;
+S.devices = []; S.code = null; S.codeES = null; S.pairing = null; S.codeWaiting = 0;
+
+function closeCodeStream() {
+  if (S.codeES) { S.codeES.close(); S.codeES = null; }
+  clearTimeout(agentsPoll);
+  if (S.pairing) { clearInterval(S.pairing.timer); S.pairing = null; }
+}
+
+function codeHealth(c) {
+  $("agentBadge").innerHTML = c.waiting ? `<span class="badge" title="Waiting for your approval">${c.waiting}</span>` : c.running ? `<span class="spin"></span>` : "";
+  if (c.waiting > S.codeWaiting) {
+    api("/api/code/sessions").then(list => {
+      const s = list.find(x => x.status === "waiting");
+      if (s && !(S.view === "code" && S.code?.id === s.id)) {
+        toast(`Coding agent needs your approval: ${s.title} — click to review`, () => go("#code/" + s.id));
+        if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
+          const n = new Notification("encore", { body: `Approval needed: ${s.title}` }); n.onclick = () => { focus(); go("#code/" + s.id); };
+        }
+      }
+    }).catch(() => {});
+  }
+  S.codeWaiting = c.waiting || 0;
+  // Keep the open session's device status (online/offline) current.
+  const code = S.code;
+  if (S.view === "code" && code?.session?.device_id) {
+    api("/api/devices").then(list => {
+      const d = list.find(x => x.id === code.session.device_id);
+      if (S.code !== code || !d || JSON.stringify(d) === JSON.stringify(code.session.device)) return;
+      code.session.device = d; renderCodeHeader(); renderCodeComposer();
+    }).catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------- devices page
+async function showAgents() {
+  setView("agents");
+  const view = $("view"); view.style.height = "";
+  view.innerHTML = `<div class="page-head"><h1>Coding agents</h1><button class="btn sm" id="addDevice">Add device</button></div>
+    <p class="page-sub">Give coding tasks to the encore agent on any computer, server or Raspberry Pi. It only works inside the folders you allow.</p>
+    <div id="pairBox"></div><div id="deviceList"></div>
+    <div class="page-head section"><h2>Sessions</h2></div><div id="codeSessions"></div>`;
+  $("addDevice").onclick = () => S.pairing ? closePairing() : startPairing();
+  S.newSession = null;
+  await refreshAgents();
+}
+
+async function refreshAgents() {
+  clearTimeout(agentsPoll);
+  if (S.view !== "agents") return;
+  let list, sessions;
+  try { [list, sessions] = await Promise.all([api("/api/devices"), api("/api/code/sessions")]); }
+  catch (e) { $("deviceList").innerHTML = `<div class="empty-note">${esc(e.message)}</div>`; return; }
+  if (S.view !== "agents") return;
+  S.devices = list;
+  if (S.pairing) {
+    const added = list.find(d => !S.pairing.before.has(d.id));
+    if (added) { clearInterval(S.pairing.timer); S.pairing = null; $("pairBox").innerHTML = ""; toast(`Paired ${added.name}. Start a session on it below.`); }
+  }
+  renderDevices(); renderCodeSessions(sessions);
+  agentsPoll = setTimeout(refreshAgents, S.pairing ? 2000 : 5000);
+}
+
+// The same circled check / dash / cross the header uses for model availability.
+const STATUS_MARKS = { ok: "M8 12l3 3 5-6", wait: "M9 12h6", bad: "M9 9l6 6M15 9l-6 6" };
+function statusMark(kind) {
+  return `<svg class="status-mark ${kind}" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="${STATUS_MARKS[kind]}"/></svg>`;
+}
+
+function deviceCard(d) {
+  const i = d.info || {};
+  const where = i.allow_anywhere ? "Anywhere on the device" : (i.roots || []).join(", ") || "—";
+  const status = d.online ? (d.busy ? "Online · working" : "Online") : d.last_seen ? `Offline · last seen ${ago(d.last_seen)}` : "Waiting for first connection";
+  const mark = d.online ? (d.busy ? "wait" : "ok") : d.last_seen ? "bad" : "wait";
+  const sys = [i.os, i.arch].filter(Boolean).join(" ");
+  const open = S.newSession?.id === d.id;
+  return `<div class="card device ${open ? "open" : ""}" data-id="${d.id}"><div class="row">
+    <span class="dev-icon ${d.online ? "on" : ""}">${icon("device")}</span>
+    <div class="grow"><div class="ttl">${esc(d.name)}</div>
+      <div class="meta dev-status">${statusMark(mark)}${esc(status)}${sys ? ` · ${esc(sys)}` : ""}${i.version ? ` · agent ${esc(i.version)}` : ""}</div>
+      <div class="meta dev-where">${icon("folder")}<span>${esc(where)}</span>${i.read_only ? '<span class="tag">read-only</span>' : ""}${i.allow_anywhere ? '<span class="tag warn">unrestricted</span>' : ""}</div></div>
+    <button class="btn sm ${open ? "ghost" : ""}" data-a="new" aria-expanded="${open}">${open ? `${icon("x")} Close` : `${icon("plus")} New session`}</button>
+    <button class="icon-btn" data-a="rename" title="Rename" aria-label="Rename ${esc(d.name)}">${icon("edit")}</button>
+    <button class="icon-btn" data-a="delete" title="Remove device" aria-label="Remove ${esc(d.name)}">${icon("trash")}</button></div>
+    <div class="ns-slot"></div></div>`;
+}
+
+function renderDevices() {
+  const el = $("deviceList");
+  if (S.newSession && !S.devices.some(d => d.id === S.newSession.id)) S.newSession = null;
+  const html = S.devices.length ? S.devices.map(deviceCard).join("") : S.pairing ? "" :
+    `<div class="empty-note">No devices yet.</div>`;
+  const ns = S.newSession, focused = ns && ns.el.contains(document.activeElement) ? document.activeElement : null;
+  if (!setHTML(el, html)) return;
+  // The open new-session form lives in its device's card; keep the same node (and what's typed) across refreshes.
+  if (ns) {
+    el.querySelector(`.device[data-id="${ns.id}"] .ns-slot`).appendChild(ns.el);
+    focused?.focus({ preventScroll: true });
+  }
+  el.querySelectorAll(".device").forEach(card => {
+    const d = S.devices.find(x => x.id === +card.dataset.id);
+    card.querySelectorAll("[data-a]").forEach(b => b.onclick = async () => {
+      try {
+        if (b.dataset.a === "new") openNewSession(d);
+        if (b.dataset.a === "rename") {
+          const name = prompt("Device name", d.name);
+          if (name && name.trim()) { await api(`/api/devices/${d.id}`, { method: "PATCH", body: { name: name.trim() } }); refreshAgents(); }
+        }
+        if (b.dataset.a === "delete" && await confirmAction(`Remove ${d.name}? Its agent stops working until it's paired again. Sessions stay in your history.`)) {
+          await api(`/api/devices/${d.id}`, { method: "DELETE" }); refreshAgents();
+        }
+      } catch (e) { toast(e.message); }
+    });
+  });
+}
+
+function renderCodeSessions(list) {
+  const el = $("codeSessions");
+  setHTML(el, list.length ? list.map(s => `<div class="card click" data-id="${esc(s.id)}"><div class="row">
+      <div class="grow"><div class="ttl">${esc(s.title)}</div>
+      <div class="meta"><span class="nowrap">${icon("device")} ${esc(s.device_name || "Removed device")}</span> · <span class="mono">${esc(s.cwd)}</span> · ${ago(s.updated)}</div></div>
+      ${codePill(s.status)}</div></div>`).join("") : `<div class="empty-note">No coding sessions yet.</div>`);
+  el.querySelectorAll(".card.click").forEach(c => c.onclick = () => go("#code/" + c.dataset.id));
+}
+
+// ---------------------------------------------------------------- pairing
+async function startPairing() {
+  let p;
+  try { p = await api("/api/devices/pair", { body: {} }); } catch (e) { return toast(e.message); }
+  if (S.pairing) clearInterval(S.pairing.timer);
+  const o = location.origin;
+  const q = v => /^[\w:/.@-]+$/.test(v) ? v : `'${v}'`;
+  const rows = [
+    ["Linux, macOS or Raspberry Pi", `curl -fsSL ${q(o + "/agent/install.sh")} | sh -s -- --server ${q(o)} --code ${p.code}`],
+    ["Windows (PowerShell)", `$env:ENCORE_SERVER='${o}'; $env:ENCORE_CODE='${p.code}'; irm ${o}/agent/install.ps1 | iex`],
+    ["Any OS with Python 3.8+, without installing", `curl -fsSLO ${q(o + "/agent/encore_agent.py")} && python3 encore_agent.py --server ${q(o)} --code ${p.code}`],
+  ];
+  $("pairBox").innerHTML = `<div class="card form-grid pair-box">
+    <div class="meta">Run one of these commands on the device to install the agent and connect it to your account.</div>
+    <div><label>Pairing code</label><div class="pair-code"><strong>${esc(p.code)}</strong><span class="meta" id="pairExpiry"></span></div></div>
+    ${rows.map(([label, cmd], i) => `<div><label>${esc(label)}</label><div class="cmd-row"><code>${esc(cmd)}</code><button class="icon-btn" data-copy="${i}" title="Copy" aria-label="Copy command">${icon("copy")}</button></div></div>`).join("")}
+    <div class="meta">The agent can work anywhere in your home folder. To limit it, add <code>--root ~/code</code> (repeatable) or <code>--read-only</code> to the command.</div>
+    <div class="row" style="gap:8px"><div class="pair-wait grow"><span class="spin"></span><span>Waiting for the device to connect…</span></div><button class="btn ghost sm" id="pairCancel">Cancel</button></div></div>`;
+  $("pairBox").querySelectorAll("[data-copy]").forEach(b => b.onclick = () => copyCommand(b, rows[+b.dataset.copy][1]));
+  $("pairCancel").onclick = closePairing;
+  const tick = () => {
+    const left = Math.round(p.expires - Date.now() / 1000);
+    if (left <= 0) {
+      clearInterval(S.pairing?.timer);
+      $("pairBox").querySelector(".pair-wait").innerHTML = `This code expired. <button class="btn ghost sm" id="pairAgain">New code</button>`;
+      $("pairAgain").onclick = startPairing;
+      $("pairExpiry").textContent = "expired";
+      return;
+    }
+    $("pairExpiry").textContent = `expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+  };
+  S.pairing = { before: new Set(S.devices.map(d => d.id)), timer: setInterval(tick, 1000) };
+  tick(); renderDevices(); refreshAgents();
+}
+
+function closePairing() {
+  clearInterval(S.pairing?.timer); S.pairing = null; $("pairBox").innerHTML = ""; renderDevices();
+}
+
+async function copyCommand(btn, text) {
+  try { await copyText(text); }
+  catch { toast("Couldn't copy. Select the command and copy it yourself."); return; }
+  flash(btn);
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { return await navigator.clipboard.writeText(text); } catch { /* fall through */ }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  document.body.appendChild(ta); ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) throw new Error("copy failed");
+}
+
+// ---------------------------------------------------------------- new session
+function codeOptionsHtml(o) {
+  return `<button type="button" class="toggle ${o.web ? "on" : ""}" data-o="web" title="Let the agent search the web and read docs" aria-label="Web">${icon("globe")}<span class="lbl">Web</span></button>
+    <select class="field form-model-select" data-model-connection aria-label="Model">${modelSelectOptions(o)}</select>
+    <label class="mode-pick" title="Thinking">${icon("bulb")}<select class="field" data-reasoning-select aria-label="Thinking">${REASONING_LEVELS.map((level, i) =>
+      `<option value="${level}" ${level === (o.reasoning_level || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></label>`;
+}
+// The thinking level a new coding session starts with: the last one picked here, else the chat default.
+function codeReasoningDefault() {
+  if (REASONING_LEVELS.includes(prefs.codeReasoning)) return prefs.codeReasoning;
+  return REASONING_LEVELS.includes(S.settings.default_reasoning) ? S.settings.default_reasoning : "off";
+}
+
+function closeNewSession() {
+  S.newSession = null; renderDevices();
+}
+
+function openNewSession(d) {
+  if (S.newSession?.id === d.id) return closeNewSession();
+  const el = document.createElement("div");
+  el.className = "new-session";
+  prefs.codeCwd ||= {};
+  const o = { connection_id: S.connectionId, model: currentModel(), reasoning_level: codeReasoningDefault(), web: false };
+  let mode = prefs.codeMode || "edits";
+  const cwd = prefs.codeCwd[d.id] || (d.info?.roots || [""])[0] || "";
+  el.innerHTML = `<div class="form-grid">
+    <div><label for="nsCwd">Working folder</label><div class="cmd-row"><input class="field mono" id="nsCwd" value="${esc(cwd)}" spellcheck="false" autocomplete="off"><button class="btn ghost sm" id="nsBrowse" type="button">${icon("folder")} Browse</button></div><div id="nsBrowser"></div></div>
+    <div><label for="nsPrompt">Task</label><textarea class="field" id="nsPrompt" rows="4" placeholder="e.g. Add a --json flag to the CLI, update the README, and make sure the tests pass."></textarea></div>
+    <div class="comp-row wrap"><label class="mode-pick">${icon("term")}<select class="field" id="nsMode" aria-label="Permissions">${modeOptions(mode)}</select></label>${codeOptionsHtml(o)}
+      <button class="btn sm" id="nsStart" style="margin-left:auto">${icon("play")} Start</button></div>
+    <div class="meta" id="nsModeHint">${esc(modeHint(mode))}</div>
+    <div class="err" id="nsErr"></div></div>`;
+  S.newSession = { id: d.id, el };
+  renderDevices();
+  wireToggles(el, o);
+  $("nsMode").onchange = () => { mode = $("nsMode").value; $("nsModeHint").textContent = modeHint(mode); };
+  $("nsBrowse").onclick = () => browseFolder(d, $("nsCwd").value);
+  $("nsPrompt").focus();
+  $("nsPrompt").onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("nsStart").click(); };
+  el.scrollIntoView({ block: "nearest" });
+  $("nsStart").onclick = async () => {
+    const prompt = $("nsPrompt").value.trim();
+    if (!prompt) { $("nsPrompt").focus(); return; }
+    const btn = $("nsStart"); btn.disabled = true; $("nsErr").textContent = "";
+    try {
+      const { id } = await api("/api/code/sessions", { body: { device_id: d.id, cwd: $("nsCwd").value.trim(), prompt, mode, ...o } });
+      prefs.codeMode = mode; prefs.codeCwd[d.id] = $("nsCwd").value.trim(); prefs.codeReasoning = o.reasoning_level; savePrefs();
+      askNotify(); go("#code/" + id);
+    } catch (e) { $("nsErr").textContent = e.message; btn.disabled = false; }
+  };
+}
+
+async function browseFolder(d, path) {
+  const box = $("nsBrowser");
+  box.innerHTML = `<div class="browser"><div class="meta"><span class="spin"></span> Opening…</div></div>`;
+  let b;
+  try { b = await api(`/api/devices/${d.id}/browse?path=${encodeURIComponent(path || "")}`); }
+  catch (e) { box.innerHTML = `<div class="browser"><div class="err">${esc(e.message)}</div></div>`; return; }
+  const join = name => b.path.endsWith(b.sep) ? b.path + name : b.path + b.sep + name;
+  box.innerHTML = `<div class="browser">
+    <div class="browser-head"><button class="btn ghost sm" data-go="${esc(b.parent || "")}" ${b.parent ? "" : "disabled"}>↑ Up</button>
+      <span class="mono grow">${esc(b.path)}</span>${b.project.map(m => `<span class="tag">${esc(m)}</span>`).join("")}
+      <button class="btn sm" id="useFolder">Use this folder</button></div>
+    <div class="browser-list">${b.dirs.length ? b.dirs.map(n => `<button data-go="${esc(join(n))}">${icon("folder")}<span>${esc(n)}</span></button>`).join("") : '<div class="meta">No subfolders</div>'}</div>
+    ${b.roots.length > 1 ? `<div class="browser-roots">${b.roots.map(r => `<button class="pill" data-go="${esc(r)}">${esc(r)}</button>`).join("")}</div>` : ""}</div>`;
+  box.querySelectorAll("[data-go]").forEach(btn => btn.onclick = () => { $("nsCwd").value = btn.dataset.go; browseFolder(d, btn.dataset.go); });
+  $("useFolder").onclick = () => { $("nsCwd").value = b.path; box.innerHTML = ""; };
+}
+
+// ---------------------------------------------------------------- session view
+async function showCodeSession(id) {
+  setView("code");
+  const view = $("view"); view.style.height = "";
+  S.code = { id, session: null, els: [], o: null, pending: new Set(), frame: 0 };
+  view.innerHTML = `<div class="page-head"><a href="#agents" class="btn ghost sm">← Coding agents</a><span id="csStatus"></span></div>
+    <h1 id="csTitle" class="cs-title"></h1><div class="meta cs-meta" id="csMeta"></div>
+    <div class="task-bar" id="csBar"></div>
+    <div id="csBody" class="cs-body"><div class="empty-note"><span class="spin"></span></div></div>
+    <div class="cs-composer" id="csComposer" hidden>
+      <textarea id="csInput" rows="1" placeholder="Reply, or give the agent a follow-up task"></textarea>
+      <div class="comp-row wrap" id="csOptions"></div>
+    </div>`;
+  const es = S.codeES = new EventSource(`/api/code/sessions/${encodeURIComponent(id)}/events`);
+  es.onmessage = e => { if (S.codeES === es) codeEvent(JSON.parse(e.data)); };
+  es.onerror = async () => {
+    if (S.codeES !== es || es.readyState !== EventSource.CLOSED) return;
+    try { await api(`/api/code/sessions/${encodeURIComponent(id)}`); setTimeout(() => S.codeES === es && showCodeSession(id), 2000); }
+    catch (err) { $("csBody").innerHTML = `<div class="empty-note">${esc(err.message)}</div>`; }
+  };
+}
+
+function codeEvent(ev) {
+  const c = S.code;
+  if (!c) return;
+  if (ev.t === "snapshot") { c.session = ev.session; renderCodeSession(); return; }
+  const s = c.session;
+  if (!s) return;
+  if (ev.t === "session") {
+    const { t, ...rest } = ev; Object.assign(s, rest);
+    renderCodeHeader(); renderCodeComposer();
+    if (s.messages.length) queueCodeMsg(s.messages.length - 1);
+  } else if (ev.t === "msg") { s.messages[ev.i] = ev.m; queueCodeMsg(ev.i); }
+  else if (ev.t === "part") { s.messages[ev.i].parts[ev.p] = ev.part; queueCodeMsg(ev.i); }
+  else if (ev.t === "delta") { const part = s.messages[ev.i]?.parts[ev.p]; if (part) { part.text += ev.d; queueCodeMsg(ev.i); } }
+  else if (ev.t === "out") { const part = s.messages[ev.i]?.parts[ev.p]; if (part) { part.live = ((part.live || "") + ev.d).slice(-12000); queueCodeMsg(ev.i); } }
+}
+
+function queueCodeMsg(i) {
+  const c = S.code;
+  c.pending.add(i);
+  if (c.frame) return;
+  c.frame = requestAnimationFrame(() => {
+    c.frame = 0;
+    if (S.code !== c) return;
+    for (const j of [...c.pending].sort((a, b) => a - b)) renderCodeMsg(j);
+    c.pending.clear();
+    scrollDown();
+  });
+}
+
+function renderCodeSession() {
+  const c = S.code, s = c.session;
+  renderCodeHeader();
+  const body = $("csBody"); body.innerHTML = ""; c.els = [];
+  s.messages.forEach((_, i) => renderCodeMsg(i));
+  if (!s.messages.length) body.innerHTML = `<div class="empty-note">No messages yet.</div>`;
+  renderCodeComposer(true);
+  scrollDown(true);
+}
+
+function renderCodeHeader() {
+  const s = S.code.session, d = s.device;
+  document.title = `${s.title} · encore`;
+  $("csStatus").innerHTML = codePill(s.status);
+  $("csTitle").textContent = s.title;
+  setHTML($("csMeta"), `${d ? `${statusMark(d.online ? (d.busy ? "wait" : "ok") : "bad")}${esc(d.name)}${d.online ? "" : " (offline)"}` : "Device removed"} · <span class="mono">${esc(s.cwd)}</span>`);
+  const bar = $("csBar");
+  if (bar.dataset.ready) { const sel = $("csMode"); if (sel && sel.value !== s.mode) sel.value = s.mode; return; }
+  bar.dataset.ready = "1";
+  bar.innerHTML = `<label class="mode-pick" title="What the agent may do without asking">${icon("term")}<select class="field" id="csMode" aria-label="Permissions">${modeOptions(s.mode)}</select></label>
+    <button class="btn ghost sm" data-a="rename" aria-label="Rename" title="Rename">${icon("edit")}<span class="lbl"> Rename</span></button>
+    <button class="btn ghost sm" data-a="delete" aria-label="Delete" title="Delete">${icon("trash")}<span class="lbl"> Delete</span></button>`;
+  $("csMode").onchange = async () => {
+    try { await api(`/api/code/sessions/${S.code.id}`, { method: "PATCH", body: { mode: $("csMode").value } }); toast(`Permissions: ${modeHint($("csMode").value)}`); }
+    catch (e) { toast(e.message); $("csMode").value = S.code.session.mode; }
+  };
+  bar.querySelectorAll("[data-a]").forEach(b => b.onclick = async () => {
+    const id = S.code.id;
+    try {
+      if (b.dataset.a === "rename") {
+        const title = prompt("Session name", S.code.session.title);
+        if (title && title.trim()) { await api(`/api/code/sessions/${id}`, { method: "PATCH", body: { title: title.trim() } }); S.code.session.title = title.trim(); renderCodeHeader(); }
+      }
+      if (b.dataset.a === "delete" && await confirmAction("Delete this coding session? Changes already made on the device stay.")) {
+        await api(`/api/code/sessions/${id}`, { method: "DELETE" }); go("#agents");
+      }
+    } catch (e) { toast(e.message); }
+  });
+}
+
+function renderCodeComposer(rebuild = false) {
+  const c = S.code, s = c.session;
+  const wrap = $("csComposer"); wrap.hidden = false;
+  const busy = s.status === "running" || s.status === "waiting";
+  if (rebuild || !c.o) {
+    c.o = { connection_id: s.options.connection_id ?? null, model: s.options.model ?? null, reasoning_level: s.options.reasoning_level || "off", web: !!s.options.web };
+    $("csOptions").innerHTML = `${codeOptionsHtml(c.o)}<span class="grow"></span><span class="meta" id="csHint"></span><button class="btn sm" id="csSend"></button>`;
+    wireToggles($("csOptions"), c.o);
+    const input = $("csInput");
+    input.oninput = () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 260) + "px"; renderCodeComposer(); };
+    input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("csSend").disabled && !busyNow()) $("csSend").click(); } };
+    $("csSend").onclick = async () => {
+      const id = c.id, btn = $("csSend");
+      if (busyNow()) { btn.disabled = true; try { await api(`/api/code/sessions/${id}/stop`, { body: {} }); } catch (e) { toast(e.message); } btn.disabled = false; return; }
+      const prompt = input.value.trim(); if (!prompt) return;
+      btn.disabled = true;
+      try { await api(`/api/code/sessions/${id}/messages`, { body: { prompt, ...c.o } }); Object.assign(c.session.options, c.o); input.value = ""; input.style.height = "auto"; stick = true; }
+      catch (e) { toast(e.message); }
+      btn.disabled = false; renderCodeComposer();
+    };
+  }
+  const btn = $("csSend");
+  btn.innerHTML = busy ? `${icon("stop")} Stop` : `${icon("up")} Send`;
+  btn.className = busy ? "btn danger sm" : "btn sm";
+  btn.disabled = !busy && !$("csInput").value.trim();
+  const d = s.device;
+  $("csHint").textContent = !d ? "This session's device was removed" : !d.online ? `${d.name} is offline` : busy ? (s.status === "waiting" ? "Waiting for your approval" : "Working…") : "";
+}
+const busyNow = () => ["running", "waiting"].includes(S.code?.session?.status);
+
+function renderCodeMsg(i) {
+  const c = S.code, s = c.session, m = s.messages[i], body = $("csBody");
+  if (!m) return;
+  if (body.querySelector(":scope > .empty-note")) body.innerHTML = "";
+  let el = c.els[i];
+  if (m.role === "user") {
+    if (!el) { el = userEl(m.content); body.appendChild(el); c.els[i] = el; }
+    return;
+  }
+  const live = i === s.messages.length - 1 && busyNow();
+  if (!el) {
+    el = document.createElement("div"); el.className = "msg assistant code-msg";
+    el.innerHTML = `<div class="parts"></div><div class="cs-working"></div><div class="cs-error"></div><div class="msg-actions"></div>`;
+    body.appendChild(el); c.els[i] = el;
+  }
+  const parts = el.querySelector(".parts");
+  (m.parts || []).forEach((part, p) => {
+    let pe = parts.children[p];
+    if (!pe) { pe = document.createElement("div"); parts.appendChild(pe); }
+    renderCodePart(pe, part, live && p === m.parts.length - 1);
+  });
+  while (parts.children.length > (m.parts || []).length) parts.lastElementChild.remove();
+  const pendingApproval = (m.parts || []).some(p => p.status === "approval");
+  const runningTool = (m.parts || []).some(p => p.type === "tool" && p.status === "running");
+  setHTML(el.querySelector(".cs-working"), live ? `<div class="meta working"><span class="spin"></span><span class="shimmer">${
+    pendingApproval ? "Waiting for your approval" : runningTool ? "Running on " + esc(s.device?.name || "the device") + "…" : "Thinking…"}</span></div>` : "");
+  setHTML(el.querySelector(".cs-error"), m.error ? `<div class="reply-error" role="alert">${icon("alert")}<span>${esc(m.error)}</span></div>` :
+    m.stopped ? `<div class="meta stopped-note">${icon("stop")} Stopped</div>` : "");
+  const actions = el.querySelector(".msg-actions");
+  if (live) { setHTML(actions, ""); return; }
+  const text = (m.parts || []).filter(p => p.type === "text").map(p => p.text).join("\n\n").trim();
+  if (setHTML(actions, (text ? `<button title="Copy" data-copy>${icon("copy")}</button>` : "") +
+    (m.model ? `<span class="reply-model" title="${esc(m.model)}">${esc(m.model.split("/").pop())}</span>` : "") +
+    (m.stats ? `<span class="stats">${esc(m.stats)}</span>` : ""))) {
+    const cp = actions.querySelector("[data-copy]");
+    if (cp) cp.onclick = () => { navigator.clipboard.writeText(text); flash(cp); };
+  }
+}
+
+function renderCodePart(pe, part, live) {
+  if (pe.dataset.kind !== part.type) { pe.dataset.kind = part.type; pe.className = ""; pe.innerHTML = ""; pe._html = null; }
+  if (part.type === "text") {
+    pe.className = "content";
+    let md = pe.firstElementChild;
+    if (!md) { md = document.createElement("div"); md.className = "md"; pe.appendChild(md); }
+    renderMarkdownInto(md, part.text || "", live);
+    return;
+  }
+  if (part.type === "reasoning") {
+    pe.className = "activity-wrap";
+    if (!pe.firstElementChild) pe.innerHTML = `<details class="activity"><summary></summary><div class="body"><div class="think-text"></div></div></details>`;
+    setHTML(pe.querySelector("summary"), (live ? `<span class="shimmer">Thinking</span>` : "Thought") + icon("chev", "chev"));
+    const t = pe.querySelector(".think-text"); if (t.textContent !== part.text) t.textContent = part.text;
+    return;
+  }
+  if (part.type === "notice") { setHTML(pe, `<div class="mem-note context-note">${icon("info")}<span>${esc(part.text)}</span></div>`); return; }
+  if (part.type === "tool") return renderCodeStep(pe, part);
+}
+
+function codeStepLabel(st) {
+  const a = st.args || {}, run = st.status === "running" || st.status === "approval";
+  const path = `<code>${esc(st.path || a.path || ".")}</code>`;
+  const n = (count, word) => `${count} ${word}${count === 1 ? "" : "es".slice(word.endsWith("h") ? 0 : 1)}`;
+  switch (st.tool) {
+    case "list_dir": return [icon("folder"), `${run ? "Listing" : "Listed"} ${path}`];
+    case "read_file": return [icon("page"), `${run ? "Reading" : "Read"} ${path}${st.lines && st.total && st.lines !== `1-${st.total}` ? ` <span class="faint">lines ${esc(st.lines)} of ${st.total}</span>` : ""}`];
+    case "search": return [icon("search"), `${run ? "Searching for" : "Searched for"} <code>${esc(a.pattern || "")}</code>${a.path ? ` in <code>${esc(a.path)}</code>` : ""}${st.count != null ? ` <span class="faint">${n(st.count, "match")}</span>` : ""}`];
+    case "find_files": return [icon("search"), `${run ? "Finding" : "Found"} files <code>${esc(a.pattern || "")}</code>${st.count != null ? ` <span class="faint">${st.count} result${st.count === 1 ? "" : "s"}</span>` : ""}`];
+    case "write_file": return [icon("new"), `${st.status === "approval" ? "Write" : run ? "Writing" : st.created ? "Created" : "Wrote"} ${path}`];
+    case "edit_file": return [icon("edit"), `${st.status === "approval" ? "Edit" : run ? "Editing" : "Edited"} ${path}`];
+    case "run_command": return [icon("term"), `<code class="cmd">${esc(a.command || "")}</code>${a.background ? ' <span class="faint">background</span>' : ""}`];
+    case "process": return [icon("term"), `${a.action === "stop" ? "Stopped" : a.action === "status" ? "Checked" : "Listed"} background process${a.handle ? ` <code>${esc(a.handle)}</code>` : "es"}`];
+    case "web_search": return [icon("globe"), `${run ? "Searching" : "Searched"} the web for “${esc(a.query || "")}”`];
+    case "open_url": return [icon("page"), `${run ? "Reading" : "Read"} <a href="${esc(st.url || a.url || "")}" target="_blank" rel="noopener">${esc(st.title || host(st.url || a.url || ""))}</a>`];
+    default: return [icon("plug"), esc(st.tool)];
+  }
+}
+
+function diffHtml(diff) {
+  return `<pre class="diff">${String(diff).split("\n").map(l => {
+    const cls = l.startsWith("@@") ? "hunk" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "";
+    return `<span class="${cls}">${esc(l) || " "}</span>`;
+  }).join("")}</pre>`;
+}
+
+function renderCodeStep(pe, st) {
+  if (!pe.firstElementChild) {
+    pe.className = "cstep";
+    pe.innerHTML = `<details><summary></summary><div class="cstep-body"></div></details><div class="cstep-approve"></div>`;
+    pe.querySelector("summary").addEventListener("click", () => { pe._userToggled = true; });
+  }
+  pe.className = `cstep ${st.status}`;
+  const [ic, label] = codeStepLabel(st);
+  const meta = [];
+  if (st.added || st.removed) meta.push(`<span class="add">+${st.added || 0}</span> <span class="del">−${st.removed || 0}</span>`);
+  if (st.tool === "run_command" && st.exit_code != null && st.status !== "running") meta.push(`<span class="${st.exit_code === 0 ? "" : "del"}">exit ${st.exit_code}</span>`);
+  if (st.timed_out) meta.push(`<span class="del">timed out</span>`);
+  if (st.status === "denied") meta.push(`<span class="del">denied</span>`);
+  if (st.status === "stopped") meta.push(`stopped`);
+  if (st.secs != null && st.status !== "running" && st.secs >= 0.5) meta.push(`${st.secs}s`);
+  if (st.status === "running") meta.push(`<span class="spin"></span>`);
+
+  let bodyHtml = "";
+  if (st.status === "approval") {
+    if (st.tool === "write_file" && st.preview != null) bodyHtml = `<pre class="diff">${st.preview.split("\n").map(l => `<span class="add">+${esc(l)}</span>`).join("")}</pre>`;
+    else if (st.tool === "edit_file") bodyHtml = `<pre class="diff">${(st.preview_old || "").split("\n").map(l => `<span class="del">-${esc(l)}</span>`).join("")}${(st.preview_new || "").split("\n").map(l => `<span class="add">+${esc(l)}</span>`).join("")}</pre>`;
+    else if (st.tool === "run_command") bodyHtml = `<pre class="term">$ ${esc(st.args?.command || "")}${st.args?.cwd ? `\n# in ${esc(st.args.cwd)}` : ""}${st.args?.timeout ? `\n# timeout ${st.args.timeout}s` : ""}</pre>`;
+  } else if (st.diff) bodyHtml = diffHtml(st.diff);
+  else if (st.tool === "run_command" || st.tool === "process") {
+    const out = st.status === "running" ? st.live : st.output;
+    if (out) bodyHtml = `<pre class="term">${esc(out)}</pre>`;
+    else if (st.status === "running") bodyHtml = `<pre class="term faint">Waiting for output…</pre>`;
+  } else if (st.results?.length) bodyHtml = `<div class="res">${st.results.map(r => chip(r.url, r.title)).join("")}</div>`;
+  else if (st.preview && st.tool !== "read_file") bodyHtml = `<pre class="term">${esc(st.preview)}</pre>`;
+  if (st.error && st.tool !== "run_command") bodyHtml += `<div class="cstep-error">${esc(st.error)}</div>`;
+  if (st.note) bodyHtml += `<div class="meta">Your note: ${esc(st.note)}</div>`;
+
+  const det = pe.querySelector("details");
+  setHTML(pe.querySelector("summary"), `${ic}<span class="cstep-label">${label}</span><span class="cstep-meta">${meta.join(" · ")}</span>${bodyHtml ? icon("chev", "chev") : ""}`);
+  pe.classList.toggle("nobody", !bodyHtml);
+  const bodyEl = pe.querySelector(".cstep-body");
+  if (setHTML(bodyEl, bodyHtml)) { const pre = bodyEl.querySelector("pre.term"); if (pre && st.status === "running") pre.scrollTop = pre.scrollHeight; }
+  if (!pe._userToggled) {
+    const smallDiff = st.diff && st.diff.split("\n").length <= 80;
+    det.open = !!bodyHtml && (st.status === "approval" || (st.status === "running" && st.tool === "run_command") || !!smallDiff || (st.status === "error" && st.tool === "run_command"));
+  }
+  if (!bodyHtml) det.open = false;
+
+  const ap = pe.querySelector(".cstep-approve");
+  if (st.status !== "approval") { setHTML(ap, ""); return; }
+  const what = st.tool === "run_command" ? "Run this command?" : st.tool === "write_file" ? "Write this file?" : "Apply this edit?";
+  if (setHTML(ap, `<div class="approve-bar"><strong>${what}</strong>
+      <input class="field" data-note placeholder="Optional note for the agent">
+      <button class="btn sm" data-d="yes">Approve</button>
+      <button class="btn ghost sm" data-d="always" title="Switch this session to Autonomous and approve">Approve all</button>
+      <button class="btn danger sm" data-d="no">Deny</button></div>`)) {
+    ap.querySelectorAll("[data-d]").forEach(b => b.onclick = async () => {
+      ap.querySelectorAll("button").forEach(x => x.disabled = true);
+      try {
+        await api(`/api/code/sessions/${S.code.id}/decide`, { body: { step: st.id, approve: b.dataset.d !== "no", always: b.dataset.d === "always", note: ap.querySelector("[data-note]").value } });
+      } catch (e) { toast(e.message); ap.querySelectorAll("button").forEach(x => x.disabled = false); }
+    });
+  }
 }
 
 // Offline shell; API responses are never cached.

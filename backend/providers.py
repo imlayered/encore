@@ -31,6 +31,22 @@ def get(connection_id, user_id, model=None, *, need_model=True):
     return row | {"api_key": provider_keys.decrypt(row["key_cipher"]), "model": model}
 
 
+def describe_error(exc, connection):
+    """A message for a failed request to the model server that says which server it was and what to check."""
+    if connection:
+        who = f"the model server for {connection['name']} ({urlsplit(connection['base_url']).netloc})"
+        fix = "Check that it's running and reachable from the encore server, or pick another model."
+    else:
+        who, fix = "encore's built-in model server", "An admin may need to load the model in Settings."
+    if isinstance(exc, httpx.ConnectError):
+        return f"Couldn't connect to {who}. {fix}"
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{who[0].upper() + who[1:]} took too long to respond. {fix}"
+    if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
+        return f"The connection to {who} was cut off mid-reply. {fix}"
+    return f"The request to {who} failed: {exc or type(exc).__name__}"
+
+
 def normalize_url(url):
     url = url.strip().rstrip("/")
     parts = urlsplit(url)
