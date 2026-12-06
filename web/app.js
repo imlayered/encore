@@ -737,7 +737,8 @@ function fillAssistant(wrap, m, live, opts = {}) {
       slot.innerHTML = `<details class="activity"><summary></summary><div class="body"></div></details>`;
       det = slot.querySelector("details"); det.open = !!live && !m.content;
     }
-    if (live && m.content && !wrap._autoClosed) { det.open = false; wrap._autoClosed = true; }
+    // Fold the thinking away once the answer starts, unless the user scrolled up to read it.
+    if (live && m.content && !wrap._autoClosed) { if (stick) det.open = false; wrap._autoClosed = true; }
     setHTML(det.querySelector("summary"), summary + icon("chev", "chev"));
     // Only rebuild the activity body while open.
     if (det.open || !live) setHTML(det.querySelector(".body"), (m.reasoning ? `<div class="think-text">${esc(m.reasoning)}</div>` : "") + steps.map(stepHtml).join(""));
@@ -778,12 +779,9 @@ function fillAssistant(wrap, m, live, opts = {}) {
   const cp = actions.querySelector("[data-copy]");
   if (cp) cp.onclick = () => { navigator.clipboard.writeText(answer); flash(cp); };
 }
-// Errors live in m.error; older replies appended them to the text.
+// Errors live in m.error, never in the text: a paragraph starting with ⚠️ is the model's own words.
 function splitReplyError(m) {
-  const text = m.content || "";
-  if (m.error) return { text, error: m.error };
-  const legacy = text.match(/(?:^|\n\n)⚠️ ([^]*)$/);
-  return legacy ? { text: text.slice(0, legacy.index), error: legacy[1].trim() } : { text, error: "" };
+  return { text: m.content || "", error: m.error || "" };
 }
 
 function userEl(content, opts = {}) {
@@ -811,20 +809,42 @@ function userEl(content, opts = {}) {
 }
 
 // scroll handling
-let stick = true;
+// `stick` = keep following new output. Any upward scroll by the user turns it off at once (a wheel notch
+// is ~100px, so "still near the bottom" can't be the test: streaming would pull them straight back);
+// scrolling back down to the bottom turns it on again.
+let stick = true, lastScrollTop = 0;
+const scrollGap = el => el.scrollHeight - el.scrollTop - el.clientHeight;
 $("scroll").addEventListener("scroll", () => {
-  const el = $("scroll"), gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-  stick = gap < 80; $("toBottom").classList.toggle("show", gap > 300 && S.view === "chat");
+  const el = $("scroll"), gap = scrollGap(el);
+  // Going up while not at the bottom. (Content shrinking can also lower scrollTop, but then gap is ~0.)
+  if (el.scrollTop < lastScrollTop - 1 && gap > 2) stick = false;
+  // Heading back down: rejoin a little early, or fast output keeps the bottom out of reach.
+  else if (gap < (el.scrollTop > lastScrollTop ? 200 : 40)) stick = true;
+  lastScrollTop = el.scrollTop;
+  $("toBottom").classList.toggle("show", gap > 300 && S.view === "chat");
+}, { passive: true });
+// Catch the intent before the scroll lands, so a frame of streamed text can't snap the view back first.
+$("scroll").addEventListener("wheel", e => {
+  if (e.deltaY < 0) stick = false;
+  else if (e.deltaY > 0 && scrollGap($("scroll")) < 200) stick = true;
+}, { passive: true });
+let touchY = null;
+$("scroll").addEventListener("touchstart", e => { touchY = e.touches[0].clientY; }, { passive: true });
+$("scroll").addEventListener("touchmove", e => { if (touchY != null && e.touches[0].clientY > touchY + 4) stick = false; }, { passive: true });
+document.addEventListener("keydown", e => {
+  if (e.target.closest?.("input, textarea, select, [contenteditable]")) return;
+  if (["ArrowUp", "PageUp", "Home"].includes(e.key) || (e.key === " " && e.shiftKey)) stick = false;
 });
 function scrollDown(force) {
   const el = $("scroll");
   if (S.settings.auto_scroll === false) {
-    $("toBottom").classList.toggle("show", el.scrollHeight - el.scrollTop - el.clientHeight > 300 && S.view === "chat");
+    $("toBottom").classList.toggle("show", scrollGap(el) > 300 && S.view === "chat");
     return;
   }
-  if (force || stick) el.scrollTop = el.scrollHeight;
+  if (force) stick = true;
+  if (stick) { el.scrollTop = el.scrollHeight; lastScrollTop = el.scrollTop; }
 }
-$("toBottom").onclick = () => $("scroll").scrollTo({ top: $("scroll").scrollHeight, behavior: "smooth" });
+$("toBottom").onclick = () => { stick = true; $("scroll").scrollTo({ top: $("scroll").scrollHeight, behavior: "smooth" }); };
 
 // =====================================================================
 //  Chat view
