@@ -14,12 +14,11 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, auth, coder, db, devices, memory, pool, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, auth, coder, db, devices, limits, memory, pool, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
 
-CHAT_TOOL_BUDGET = 6
 WEB_DIR = db.ROOT / "web"
 STARTED_AT = time.monotonic()
 
@@ -261,6 +260,22 @@ class ConnectionPolicy(BaseModel):
 @app.get("/api/connection-policy")
 def connection_policy(u=Depends(current_user)):
     return providers.policy() | {"can_add": not providers.policy()["admins_only"] or providers._is_admin(u["id"])}
+
+
+class ToolLimits(BaseModel):
+    chat: int | None = Field(None, ge=1, le=limits.MAX_LIMIT)
+    task: int | None = Field(None, ge=1, le=limits.MAX_LIMIT)
+    coding: int | None = Field(None, ge=1, le=limits.MAX_LIMIT)
+
+
+@app.get("/api/tool-limits")
+def get_tool_limits(_=Depends(current_user)):
+    return limits.get() | {"defaults": limits.DEFAULTS, "max": limits.MAX_LIMIT}
+
+
+@app.put("/api/tool-limits")
+def set_tool_limits(data: ToolLimits, _=Depends(admin_user)):
+    return limits.save(data.model_dump()) | {"defaults": limits.DEFAULTS, "max": limits.MAX_LIMIT}
 
 
 @app.put("/api/connection-policy")
@@ -649,8 +664,9 @@ async def chat(s: Send, u=Depends(current_user)):
     if s.incognito and not s.incognito_personalization:
         settings = {"temp": settings.get("temp", 0.7), "memory": False}
     use_mcp = s.mcp and bool(mcp.conns) and not s.incognito
+    tool_budget = limits.get()["chat"]
     history = [{"role": "system", "content": agent.system_prompt(settings, web=s.web, mcp_on=use_mcp,
-                                                                  task_mode=False, budget=CHAT_TOOL_BUDGET,
+                                                                  task_mode=False, budget=tool_budget,
                                                                   memories=None if s.incognito and not s.incognito_personalization else tasks.memories_for(u["id"], settings), incognito=s.incognito, model_name=connection["model"] if connection else None)}]
     for m in messages:
         content = m["content"]
@@ -684,7 +700,7 @@ async def chat(s: Send, u=Depends(current_user)):
         try:
             async with providers.model_lease(connection):
                 final = await agent.run_agent(history, settings=settings, web=s.web, think=s.think, use_mcp=use_mcp,
-                                              budget=CHAT_TOOL_BUDGET, on_event=on_event,
+                                              budget=tool_budget, on_event=on_event,
                                               user_id=None if s.incognito else u["id"], use_memory=not s.incognito and settings.get("memory", True),
                                               usage_kind="incognito" if s.incognito else "chat", reasoning_level=s.reasoning_level, connection=connection,
                                               shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"},

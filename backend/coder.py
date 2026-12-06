@@ -12,9 +12,8 @@ from datetime import datetime
 
 import httpx
 
-from . import agent, db, devices, notifications, providers, tasks, usage
+from . import agent, db, devices, limits, notifications, providers, tasks, usage
 
-TOOL_BUDGET = 80                 # tool calls per turn
 MODES = ("read_only", "ask", "edits", "auto")
 WRITE_TOOLS = {"write_file", "edit_file"}
 EXEC_TOOLS = {"run_command", "process"}
@@ -448,6 +447,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     msg = s["messages"][idx]
     opts = s["options"]
     calls_used, tokens, gen_s, overflow_retry, shrink = 0, 0, 0.0, False, 1
+    tool_budget = limits.get()["coding"]
     started = time.perf_counter()
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
         while True:
@@ -459,7 +459,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"]), "stream": True, "temperature": 0.3,
                     "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
-            if calls_used < TOOL_BUDGET:
+            if calls_used < tool_budget:
                 body["tools"] = tools
             calls, finish, native, round_text = {}, None, None, ""
             text_p = think_p = None
@@ -547,7 +547,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                     t.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
-            if calls_used >= TOOL_BUDGET:
+            if calls_used >= tool_budget:
                 s["history"][-1]["content"] += ("\n\n[Tool budget for this turn is used up. Don't call more tools: summarize what "
                                                 "you did, what's verified, and what's left so the user can continue.]")
     if tokens and gen_s:

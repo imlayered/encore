@@ -2313,7 +2313,14 @@ async function accountTab(p) {
       <form class="add-user-form" id="addUserForm">
         <label class="add-user-field" for="nuName">Username<input class="field" id="nuName" placeholder="Username" autocomplete="off" required></label>
         <label class="add-user-field" for="nuPass">Password<input class="field" type="password" id="nuPass" placeholder="Password" autocomplete="new-password" required></label>
-        <div class="add-user-actions"><label class="user-admin-option" for="nuAdmin"><input type="checkbox" id="nuAdmin"><span>Admin</span></label><button class="btn sm" id="nuAdd" type="submit">Add user</button></div></form><div class="err" id="nuErr"></div></div>` : ""}`;
+        <div class="add-user-actions"><label class="user-admin-option" for="nuAdmin"><input type="checkbox" id="nuAdmin"><span>Admin</span></label><button class="btn sm" id="nuAdd" type="submit">Add user</button></div></form><div class="err" id="nuErr"></div></div>
+    <div class="sec"><span class="lbl">Tool limits</span><div class="sub">The most tool calls (searches, page reads, connector and file actions) one reply can make. Applies to everyone.</div>
+      <form class="form-grid" id="toolLimitsForm" style="max-width:480px;margin-top:8px"><div class="inline">
+        <div><label for="tlChat">Chat messages</label><input class="field" type="number" id="tlChat" min="1" required></div>
+        <div><label for="tlTask">Background tasks</label><input class="field" type="number" id="tlTask" min="1" required></div>
+        <div><label for="tlCoding">Coding agents</label><input class="field" type="number" id="tlCoding" min="1" required></div></div>
+        <div class="row" style="gap:8px"><button class="btn sm" id="tlSave" type="submit">Save limits</button><button class="btn ghost sm" id="tlReset" type="button">Reset to defaults</button></div>
+        <div class="err" id="tlErr" role="status"></div></form></div>` : ""}`;
   paintAvatar($("acctAvatar"));
   $("avUrl").value = S.settings.avatar || "";
   $("avSave").onclick = async () => {
@@ -2330,6 +2337,24 @@ async function accountTab(p) {
     } catch (e) { $("pwErr").textContent = e.message; }
   };
   if (!admin) return;
+  const limitFields = { chat: "tlChat", task: "tlTask", coding: "tlCoding" };
+  let limitDefaults = {};
+  const showLimits = limits => {
+    limitDefaults = limits.defaults || limitDefaults;
+    for (const [key, id] of Object.entries(limitFields)) { $(id).value = limits[key]; $(id).max = limits.max; $(id).placeholder = limitDefaults[key] ?? ""; }
+  };
+  api("/api/tool-limits").then(showLimits).catch(e => { $("tlErr").textContent = e.message; });
+  const saveLimits = async body => {
+    $("tlSave").disabled = true;
+    try { showLimits(await api("/api/tool-limits", { method: "PUT", body })); $("tlErr").textContent = ""; toast("Tool limits saved"); }
+    catch (e) { $("tlErr").textContent = e.message; }
+    finally { const button = $("tlSave"); if (button) button.disabled = false; }
+  };
+  $("toolLimitsForm").onsubmit = event => {
+    event.preventDefault();
+    saveLimits(Object.fromEntries(Object.entries(limitFields).map(([key, id]) => [key, Number($(id).value)])));
+  };
+  $("tlReset").onclick = () => saveLimits({ ...limitDefaults });
   const loadUsers = async () => {
     const users = await api("/api/users");
     $("userList").innerHTML = users.map(u => `<div class="conn row" style="padding:8px 12px"><span class="avatar">${esc(u.username[0])}</span>

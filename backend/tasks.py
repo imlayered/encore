@@ -4,10 +4,9 @@ import json
 import time
 from datetime import datetime, timedelta
 
-from . import agent, db, memory, notifications, providers
+from . import agent, db, limits, memory, notifications, providers
 from .model_manager import manager as model_manager
 
-TASK_TOOL_BUDGET = 20
 live: dict[int, dict] = {}          # task id -> in-progress message
 _running: dict[int, asyncio.Task] = {}
 _queue: asyncio.Queue = asyncio.Queue()
@@ -56,9 +55,10 @@ async def _run(tid: int):
     opts = {"web": True, "think": False, "mcp": True, **t["options"]}
     settings = user_settings(t["user_id"])
     db.update("tasks", tid, status="running", started=time.time())
+    tool_budget = limits.get()["task"]
     history = [
         {"role": "system", "content": agent.system_prompt(settings, web=opts["web"], mcp_on=opts["mcp"],
-                                                           task_mode=True, budget=TASK_TOOL_BUDGET,
+                                                           task_mode=True, budget=tool_budget,
                                                            memories=memories_for(t["user_id"], settings))},
         {"role": "user", "content": t["prompt"]},
     ]
@@ -82,10 +82,10 @@ async def _run(tid: int):
     try:
         connection = providers.get(opts.get("connection_id"),t["user_id"],opts.get("model"))
         if connection:
-            history[0]["content"] = agent.system_prompt(settings,web=opts["web"],mcp_on=opts["mcp"],task_mode=True,budget=TASK_TOOL_BUDGET,memories=memories_for(t["user_id"],settings),model_name=connection["model"])
+            history[0]["content"] = agent.system_prompt(settings,web=opts["web"],mcp_on=opts["mcp"],task_mode=True,budget=tool_budget,memories=memories_for(t["user_id"],settings),model_name=connection["model"])
         async with providers.model_lease(connection,scheduled=t.get("schedule_id") is not None):
             final = await agent.run_agent(history, settings=settings, web=opts["web"], think=opts["think"],
-                                          use_mcp=opts["mcp"], budget=TASK_TOOL_BUDGET, on_event=on_event,
+                                          use_mcp=opts["mcp"], budget=tool_budget, on_event=on_event,
                                           user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True)
         db.update("tasks", tid, status="done", finished=time.time(), result=final["content"],
                   reasoning=final.get("reasoning") or None, steps=final["steps"], stats=final.get("stats"), seen=0)
