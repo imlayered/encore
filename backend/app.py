@@ -170,6 +170,8 @@ def put_settings(data: dict, u=Depends(current_user)):
     clean["avatar"] = avatar
     try:
         clean["comfyui_url"] = imagegen.normalize_url(str(data.get("comfyui_url") or ""))[:300]
+        clean["image_workflow"] = imagegen.parse_workflow(data["image_workflow"]) if data.get("image_workflow") else None
+        clean["image_workflow_name"] = str(data.get("image_workflow_name") or "")[:120] if clean["image_workflow"] else ""
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     clean.update(_default_model_fields(data, u["id"]), onboarded=bool(data.get("onboarded")))
@@ -378,14 +380,22 @@ async def test_device_notifications(u=Depends(current_user)):
 
 
 # ======================================================================= images
-class ComfyTest(BaseModel):
+class ComfyInspect(BaseModel):
     url: str = Field(min_length=1, max_length=300)
+    workflow: dict | str
 
 
-@app.post("/api/images/test")
-async def test_image_server(data: ComfyTest, u=Depends(current_user)):
+@app.get("/api/images/templates")
+def image_templates(u=Depends(current_user)):
+    return imagegen.templates()
+
+
+@app.post("/api/images/inspect")
+async def inspect_image_workflow(data: ComfyInspect, u=Depends(current_user)):
+    """Check a workflow against a ComfyUI server: its model-file choices and what Encore will fill in."""
     try:
-        return await imagegen.check(imagegen.normalize_url(data.url))
+        workflow = imagegen.parse_workflow(data.workflow)
+        return {"workflow": workflow, **await imagegen.inspect(imagegen.normalize_url(data.url), workflow)}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -695,7 +705,8 @@ async def chat(s: Send, u=Depends(current_user)):
 
     settings = tasks.user_settings(u["id"])
     # Incognito images aren't saved: they come back inline and live only in the open page.
-    images = {"url": settings["comfyui_url"], "owner": None if s.incognito else u["id"]} if settings.get("comfyui_url") else None
+    images = ({"url": settings["comfyui_url"], "workflow": settings["image_workflow"], "owner": None if s.incognito else u["id"]}
+              if settings.get("comfyui_url") and settings.get("image_workflow") else None)
     if s.incognito and not s.incognito_personalization:
         settings = {"temp": settings.get("temp", 0.7), "memory": False}
     use_mcp = s.mcp and bool(mcp.conns) and not s.incognito

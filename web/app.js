@@ -1886,24 +1886,87 @@ function showTab(tab) {
   if (tab === "models") return modelsTab(p);
 }
 
+// Settings → Models → Image generation: a ComfyUI address and the workflow to run there.
+async function imageSettings() {
+  const st = { workflow: S.settings.image_workflow || null, name: S.settings.image_workflow_name || "", templates: [], uploaded: null };
+  const status = (text, bad) => { const el = $("comfyStatus"); if (el) { el.textContent = text; el.classList.toggle("bad", !!bad); } };
+  const select = $("comfyWorkflow");
+  const options = () => {
+    const opts = [];
+    if (S.settings.image_workflow) opts.push(`<option value="saved">${esc(S.settings.image_workflow_name || "Saved workflow")} (saved)</option>`);
+    if (st.uploaded) opts.push(`<option value="uploaded">${esc(st.uploaded.name)} (uploaded)</option>`);
+    st.templates.forEach(tp => opts.push(`<option value="t:${esc(tp.id)}">${esc(tp.name)}</option>`));
+    select.innerHTML = opts.join("") || '<option value="">No workflows</option>';
+  };
+  const choose = value => {
+    if (value === "saved") { st.workflow = structuredClone(S.settings.image_workflow); st.name = S.settings.image_workflow_name; }
+    else if (value === "uploaded") { st.workflow = structuredClone(st.uploaded.workflow); st.name = st.uploaded.name; }
+    else { const tp = st.templates.find(x => "t:" + x.id === value); if (tp) { st.workflow = structuredClone(tp.workflow); st.name = tp.name; status(tp.description); } }
+    $("comfyFiles").innerHTML = "";
+  };
+  const check = async () => {
+    const url = $("comfyUrl").value.trim();
+    if (!url) return status("Enter the ComfyUI address first.", true);
+    if (!st.workflow) return status("Pick or upload a workflow first.", true);
+    status("Checking…");
+    try {
+      const r = await api("/api/images/inspect", { body: { url, workflow: st.workflow } });
+      $("comfyFiles").innerHTML = r.files.map((f, i) => `<label class="img-file"><span>${esc(f.title)}<small>${esc(f.input)}</small></span>
+        <select class="field" data-i="${i}">${f.missing ? `<option value="" selected disabled>${esc(f.value)} (not installed)</option>` : ""}${f.options.map(o => `<option${o === f.value ? " selected" : ""}>${esc(o)}</option>`).join("")}</select></label>`).join("");
+      $("comfyFiles").querySelectorAll("select").forEach(sel => sel.onchange = () => { const f = r.files[sel.dataset.i]; st.workflow[f.node].inputs[f.input] = sel.value; f.missing = false; });
+      const missing = r.files.filter(f => f.missing).length;
+      const found = [r.prompt ? "prompt" : "", r.size ? "size" : "", r.seed ? "seed" : ""].filter(Boolean).join(", ");
+      if (!r.prompt) status("Couldn't tell where the prompt goes. In ComfyUI, type {{prompt}} into the prompt box, export the workflow again and upload it.", true);
+      else if (missing) status(`Connected${r.device ? ` · ${r.device}` : ""}. Choose ${missing > 1 ? `the ${missing} files` : "the file"} marked not installed: ComfyUI doesn't have ${missing > 1 ? "them" : "it"}.`, true);
+      else status(`Connected${r.device ? ` · ${r.device}` : ""} · Encore fills in: ${found}.`);
+      return r;
+    } catch (err) { status(err.message, true); }
+  };
+  try { st.templates = await api("/api/images/templates"); } catch { st.templates = []; }
+  if (curTab !== "models" || !select) return;
+  options();
+  choose(select.value);
+  select.onchange = () => { choose(select.value); if ($("comfyUrl").value.trim()) check(); };
+  $("comfyUpload").onclick = () => $("comfyFile").click();
+  $("comfyFile").onchange = async () => {
+    const file = $("comfyFile").files[0]; if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      st.uploaded = { name: file.name.replace(/\.json$/i, ""), workflow: data.workflow && !data.workflow.class_type ? data.workflow : data };
+      options(); select.value = "uploaded"; choose("uploaded"); check();
+    } catch { status("That file isn't valid JSON.", true); }
+    $("comfyFile").value = "";
+  };
+  $("comfyTest").onclick = check;
+  $("comfySave").onclick = async () => {
+    const url = $("comfyUrl").value.trim();
+    if (url) {
+      if ($("comfyFiles").querySelector("option[disabled]:checked")) return status("Choose a file for each setting marked not installed first.", true);
+      if (!$("comfyFiles").children.length && !(await check())) return;
+    }
+    try {
+      S.settings = await api("/api/settings", { method: "PUT", body: { comfyui_url: url, image_workflow: url ? st.workflow : S.settings.image_workflow, image_workflow_name: st.name } });
+      status(S.settings.comfyui_url ? "Saved. Chats can create images now." : "Saved. Image generation is off.");
+    } catch (err) { status(err.message, true); }
+  };
+  if ($("comfyOff")) $("comfyOff").onclick = async () => {
+    try { S.settings = await api("/api/settings", { method: "PUT", body: { comfyui_url: "" } }); $("comfyUrl").value = ""; status("Image generation is off."); }
+    catch (err) { status(err.message, true); }
+  };
+  if ($("comfyUrl").value.trim()) check();
+}
+
 async function modelsTab(panel) {
   panel.innerHTML = `<div class="sec"><div class="line"><span class="lbl">API models</span><button class="btn sm" id="addApiModel" hidden>Add connection</button></div><div class="sub" id="apiModelPolicyNote"></div></div><div id="apiModelPolicy"></div><div id="apiModelForm"></div><div id="apiModelList"></div>
     <div class="sec image-gen"><label class="lbl" for="comfyUrl">Image generation</label>
-      <div class="meta">Address of a ComfyUI server with Z-Image Turbo, such as http://192.168.1.20:8188. Chats can then create images. On a llama.cpp connection the chat model is unloaded while an image is made, so both fit on one GPU.</div>
-      <div class="row"><input class="field grow" id="comfyUrl" type="url" placeholder="http://host:8188" value="${esc(S.settings.comfyui_url || "")}"><button class="pill" id="comfyTest">Test</button><button class="pill primary" id="comfySave">Save</button></div>
+      <div class="meta">Chats can create images through a ComfyUI server. Pick a starter workflow or upload your own (in ComfyUI: Workflow → Export (API)). Encore fills in the prompt, seed and size; type {{prompt}} in the prompt box if it can't find it. On a llama.cpp connection the chat model is unloaded while an image is made, so both fit on one GPU.</div>
+      <div class="row"><input class="field grow" id="comfyUrl" type="url" placeholder="ComfyUI address, e.g. http://192.168.1.20:8188" value="${esc(S.settings.comfyui_url || "")}"></div>
+      <div class="row"><select class="field grow" id="comfyWorkflow" aria-label="Workflow"></select><button class="pill" id="comfyUpload">Upload workflow</button><input type="file" id="comfyFile" accept=".json,application/json" hidden></div>
+      <div id="comfyFiles"></div>
+      <div class="row"><button class="pill" id="comfyTest">Check</button><button class="pill primary" id="comfySave">Save</button>${S.settings.comfyui_url ? '<button class="pill" id="comfyOff">Turn off</button>' : ""}</div>
       <div class="meta" id="comfyStatus" role="status"></div></div>`;
   $("addApiModel").onclick = () => apiModelForm();
-  const comfyStatus = t => $("comfyStatus").textContent = t;
-  $("comfyTest").onclick = async () => {
-    const url = $("comfyUrl").value.trim(); if (!url) return comfyStatus("Enter the ComfyUI address first.");
-    comfyStatus("Testing…");
-    try { const r = await api("/api/images/test", { body: { url } }); comfyStatus(`Connected${r.device ? ` · ${r.device}` : ""} · using ${r.files.model}`); }
-    catch (err) { comfyStatus(err.message); }
-  };
-  $("comfySave").onclick = async () => {
-    try { S.settings = await api("/api/settings", { method: "PUT", body: { comfyui_url: $("comfyUrl").value.trim() } }); comfyStatus(S.settings.comfyui_url ? "Saved. Chats can create images now." : "Saved. Image generation is off."); }
-    catch (err) { comfyStatus(err.message); }
-  };
+  imageSettings();
   await loadModelConnections();
   if (curTab !== "models") return;
   renderModelPolicy();

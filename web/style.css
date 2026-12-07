@@ -943,3 +943,11 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .image-gen .row .field { flex: 1 1 220px; min-width: 0; }
 #comfyStatus:empty { display: none; }
 #comfyStatus { margin-top: 8px; }
+#comfyFiles:empty { display: none; }
+#comfyFiles { display: grid; gap: 8px; margin-top: 10px; }
+.img-file { display: grid; grid-template-columns: minmax(110px, 30%) 1fr; gap: 10px; align-items: center; font-size: 13px; }
+.img-file span { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.img-file small { color: var(--muted); font-size: 11.5px; }
+.img-file .field { min-width: 0; width: 100%; }
+#comfyStatus.bad { color: var(--red, #e5484d); }
+@media(max-width:600px) { .img-file { grid-template-columns: 1fr; gap: 4px; } }

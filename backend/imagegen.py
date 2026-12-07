@@ -1,10 +1,21 @@
-"""Image generation through a ComfyUI server running Z-Image Turbo."""
+"""Image generation through a ComfyUI server, using any workflow the user picks.
+
+A workflow is ComfyUI's API format (Workflow → Export (API)): {node_id: {"class_type", "inputs"}}. Encore fills in the
+prompt, the seed and the image size, then returns the first image the workflow outputs. It finds those inputs itself:
+
+- prompt: a text input containing {{prompt}}, else the text of the node feeding a sampler's "positive" input
+- seed: every integer input named seed or noise_seed, randomized per image
+- size: integer width/height inputs on latent-image nodes (or {{width}}/{{height}}), scaled to the requested shape
+"""
 import asyncio
 import base64
+import copy
+import json
 import random
 import re
 import secrets
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -12,23 +23,12 @@ import httpx
 from . import db, providers
 
 IMAGE_DIR = db.ROOT / "data" / "images"
+TEMPLATE_DIR = Path(__file__).resolve().parent / "workflows"
 NAME = re.compile(r"[A-Za-z0-9_-]{8,40}\.png")
-
-# Comfy-Org/Z-Image-Turbo files; the first file of each kind that the server has is used.
-MODELS = ("z_image_turbo_nvfp4.safetensors", "z_image_turbo_int8_convrot.safetensors", "z_image_turbo_bf16.safetensors")
-TEXT_ENCODERS = ("qwen_3_4b_fp8_mixed.safetensors", "qwen_3_4b_fp4_mixed.safetensors", "qwen_3_4b.safetensors")
-VAES = ("ae.safetensors",)
-SIZES = {"square": (1024, 1024), "portrait": (832, 1216), "landscape": (1216, 832), "wide": (1344, 768), "tall": (768, 1344)}
-STEPS = 8
-
-TOOL = {"type": "function", "function": {
-    "name": "generate_image",
-    "description": "Create an image from a text description. The image is shown to the user under your reply.",
-    "parameters": {"type": "object", "properties": {
-        "prompt": {"type": "string", "description": "Detailed English description: subject, setting, style, lighting, composition. "
-                                                    "Put any text that should appear in the image in quotes."},
-        "shape": {"type": "string", "enum": list(SIZES), "description": "Image shape. Default square."}},
-        "required": ["prompt"]}}}
+MAX_WORKFLOW_BYTES = 300_000
+MODEL_FILE = re.compile(r"\.(safetensors|sft|ckpt|pt|pth|bin|gguf)$", re.I)
+TEXT_INPUTS = ("text", "prompt", "text_g", "text_l", "positive")
+SHAPES = {"square": (1, 1), "portrait": (2, 3), "landscape": (3, 2), "wide": (16, 9), "tall": (9, 16)}
 
 
 def normalize_url(url: str) -> str:
@@ -41,56 +41,179 @@ def normalize_url(url: str) -> str:
     return url
 
 
-def _workflow(prompt: str, width: int, height: int, seed: int, files: dict) -> dict:
-    """ComfyUI's Z-Image Turbo graph in API format."""
-    return {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": files["model"], "weight_dtype": "default"}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": files["text_encoder"], "type": "lumina2", "device": "default"}},
-        "3": {"class_type": "VAELoader", "inputs": {"vae_name": files["vae"]}},
-        "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3}},
-        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
-        "6": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["5", 0]}},
-        "7": {"class_type": "EmptySD3LatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
-        "8": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "positive": ["5", 0], "negative": ["6", 0], "latent_image": ["7", 0],
-                                                    "seed": seed, "steps": STEPS, "cfg": 1.0, "sampler_name": "res_multistep",
-                                                    "scheduler": "simple", "denoise": 1.0}},
-        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
-        "10": {"class_type": "PreviewImage", "inputs": {"images": ["9", 0]}},
-    }
+# ---------------------------------------------------------------- workflows
+def parse_workflow(value) -> dict:
+    """A workflow in API format, from JSON text or an object; raises ValueError with a fix when it isn't one."""
+    if isinstance(value, str):
+        if len(value.encode()) > MAX_WORKFLOW_BYTES:
+            raise ValueError("That workflow is too large.")
+        try:
+            value = json.loads(value)
+        except ValueError as exc:
+            raise ValueError("That file isn't valid JSON.") from exc
+    if isinstance(value, dict) and isinstance(value.get("workflow"), dict) and "class_type" not in value["workflow"]:
+        value = value["workflow"]          # one of Encore's template files
+    if isinstance(value, dict) and "nodes" in value and "links" in value:
+        raise ValueError("This is ComfyUI's editor format. In ComfyUI use Workflow → Export (API) and upload that file.")
+    if not isinstance(value, dict) or not value or not all(
+            isinstance(n, dict) and isinstance(n.get("class_type"), str) and isinstance(n.get("inputs"), dict) for n in value.values()):
+        raise ValueError("That isn't a ComfyUI workflow in API format (Workflow → Export (API)).")
+    if len(json.dumps(value)) > MAX_WORKFLOW_BYTES:
+        raise ValueError("That workflow is too large.")
+    return value
 
 
-async def _options(client, base, node, field):
-    r = await client.get(f"{base}/object_info/{node}")
-    r.raise_for_status()
-    spec = r.json()[node]["input"]["required"][field][0]
-    return spec if isinstance(spec, list) else []
+def templates() -> list[dict]:
+    """Starter workflows shipped as JSON files in backend/workflows."""
+    out = []
+    for path in sorted(TEMPLATE_DIR.glob("*.json")):
+        try:
+            data = json.loads(path.read_text())
+            out.append({"id": path.stem, "name": data.get("name") or path.stem, "description": data.get("description", ""),
+                        "workflow": parse_workflow(data["workflow"])})
+        except (OSError, ValueError, KeyError):
+            continue
+    return out
 
 
-async def find_files(client, base) -> dict:
-    """Pick the Z-Image files present on the ComfyUI server, or raise a ValueError naming what's missing."""
-    found = {}
-    for key, node, field, wanted in (("model", "UNETLoader", "unet_name", MODELS), ("text_encoder", "CLIPLoader", "clip_name", TEXT_ENCODERS),
-                                     ("vae", "VAELoader", "vae_name", VAES)):
-        have = await _options(client, base, node, field)
-        pick = next((w for w in wanted if w in have), None)
-        if not pick:
-            raise ValueError(f"ComfyUI has none of {', '.join(wanted)} (needed for Z-Image Turbo).")
-        found[key] = pick
-    return found
+def _linked(value):
+    return isinstance(value, list) and len(value) == 2 and isinstance(value[0], (str, int))
 
 
-async def check(base: str) -> dict:
-    """What the Test button reports."""
-    async with httpx.AsyncClient(timeout=10) as client:
+def _placeholders(wf, name):
+    return [(nid, key) for nid, node in wf.items() for key, v in node["inputs"].items()
+            if isinstance(v, str) and "{{" + name + "}}" in v]
+
+
+def prompt_targets(wf: dict) -> list[tuple[str, str]]:
+    """Where the prompt goes: {{prompt}} placeholders, else the text behind each sampler's positive input."""
+    found = _placeholders(wf, "prompt")
+    if found:
+        return found
+    for node in wf.values():
+        start = node["inputs"].get("positive")
+        seen, todo = set(), [start] if _linked(start) else []
+        while todo:
+            nid = str(todo.pop(0)[0])
+            if nid in seen or nid not in wf:
+                continue
+            seen.add(nid)
+            inputs = wf[nid]["inputs"]
+            key = next((k for k in TEXT_INPUTS if isinstance(inputs.get(k), str)), None)
+            if key:
+                found.append((nid, key))
+                break
+            todo += [v for v in inputs.values() if _linked(v)]
+    if not found:
+        # A workflow with exactly one text box: that's the prompt.
+        texts = [(nid, k) for nid, n in wf.items() for k in TEXT_INPUTS if isinstance(n["inputs"].get(k), str)]
+        if len(texts) == 1:
+            found = texts
+    return list(dict.fromkeys(found))
+
+
+def size_targets(wf: dict) -> list[str]:
+    """Nodes whose width/height set the image size."""
+    marked = {nid for nid, _ in _placeholders(wf, "width") + _placeholders(wf, "height")}
+    if marked:
+        return sorted(marked)
+    return [nid for nid, n in wf.items() if "latent" in n["class_type"].lower()
+            and isinstance(n["inputs"].get("width"), int) and isinstance(n["inputs"].get("height"), int)]
+
+
+def seed_targets(wf: dict) -> list[tuple[str, str]]:
+    return [(nid, k) for nid, n in wf.items() for k in ("seed", "noise_seed") if isinstance(n["inputs"].get(k), int)]
+
+
+def tool_for(wf: dict) -> dict:
+    props = {"prompt": {"type": "string", "description": "Detailed English description: subject, setting, style, lighting, composition. "
+                                                         "Put any text that should appear in the image in quotes."}}
+    if size_targets(wf):
+        props["shape"] = {"type": "string", "enum": list(SHAPES), "description": "Image shape. Default square."}
+    return {"type": "function", "function": {
+        "name": "generate_image", "description": "Create an image from a text description. The image is shown to the user under your reply.",
+        "parameters": {"type": "object", "properties": props, "required": ["prompt"]}}}
+
+
+def _base_size(wf, targets):
+    for nid in targets:
+        w, h = wf[nid]["inputs"].get("width"), wf[nid]["inputs"].get("height")
+        if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+            return w, h
+    return 1024, 1024
+
+
+def _shape_size(base, shape):
+    """The workflow's own pixel count in the requested aspect, in steps of 64."""
+    rw, rh = SHAPES.get(shape, SHAPES["square"])
+    w = (base[0] * base[1] * rw / rh) ** 0.5
+    return max(256, round(w / 64) * 64), max(256, round(w * rh / rw / 64) * 64)
+
+
+def fill(wf: dict, prompt: str, shape: str | None, seed: int) -> tuple[dict, int, int]:
+    """A copy of the workflow ready to queue, and the image size it will make."""
+    wf = copy.deepcopy(wf)
+    targets = prompt_targets(wf)
+    if not targets:
+        raise ValueError("Couldn't tell where the prompt goes in this workflow. Type {{prompt}} into its prompt box in ComfyUI and export it again.")
+    for nid, key in targets:
+        v = wf[nid]["inputs"][key]
+        wf[nid]["inputs"][key] = v.replace("{{prompt}}", prompt) if "{{prompt}}" in v else prompt
+    for nid, key in seed_targets(wf):
+        wf[nid]["inputs"][key] = seed
+    sized = size_targets(wf)
+    width, height = _base_size(wf, sized)
+    if sized and shape:
+        width, height = _shape_size((width, height), shape)
+    for nid in sized:
+        inputs = wf[nid]["inputs"]
+        for key, val in (("width", width), ("height", height)):
+            if isinstance(inputs.get(key), int) or inputs.get(key) == "{{" + key + "}}":
+                inputs[key] = val
+    return wf, width, height
+
+
+# ---------------------------------------------------------------- talking to ComfyUI
+async def _object_info(client, base, classes):
+    info = {}
+    for cls in sorted(set(classes)):
+        r = await client.get(f"{base}/object_info/{cls}")
+        r.raise_for_status()
+        data = r.json()
+        if cls not in data:
+            raise ValueError(f"This ComfyUI doesn't have the node \"{cls}\". Install the custom node it comes from.")
+        info[cls] = data[cls]
+    return info
+
+
+def _file_inputs(wf, info):
+    """Every input that picks a model file, with the files ComfyUI has for it."""
+    out = []
+    for nid, node in sorted(wf.items(), key=lambda kv: (len(kv[0]), kv[0])):
+        spec = info.get(node["class_type"], {}).get("input", {})
+        for key, value in node["inputs"].items():
+            options = (spec.get("required", {}).get(key) or spec.get("optional", {}).get(key) or [None])[0]
+            if isinstance(value, str) and isinstance(options, list) and (MODEL_FILE.search(value) or any(
+                    isinstance(o, str) and MODEL_FILE.search(o) for o in options)):
+                title = (node.get("_meta") or {}).get("title") or node["class_type"]
+                out.append({"node": nid, "input": key, "title": title, "value": value, "options": options,
+                            "missing": value not in options})
+    return out
+
+
+async def inspect(base: str, wf: dict) -> dict:
+    """What the settings page shows: the model-file choices and what Encore found to fill in."""
+    async with httpx.AsyncClient(timeout=15) as client:
         try:
             stats = (await client.get(f"{base}/system_stats")).json()
-            files = await find_files(client, base)
+            info = await _object_info(client, base, [n["class_type"] for n in wf.values()])
         except httpx.HTTPError as exc:
             raise ValueError(f"Couldn't reach ComfyUI at {base}") from exc
     gpu = (stats.get("devices") or [{}])[0].get("name", "")
     # "cuda:0 NVIDIA GeForce RTX 5070 : cudaMallocAsync" → "NVIDIA GeForce RTX 5070"
     device = re.sub(r"^\S+:\d+\s+", "", gpu.split(" : ")[0]).strip()
-    return {"files": files, "device": device}
+    return {"device": device, "files": _file_inputs(wf, info), "prompt": bool(prompt_targets(wf)),
+            "size": bool(size_targets(wf)), "seed": bool(seed_targets(wf))}
 
 
 async def _free_llm(client, connection):
@@ -116,57 +239,58 @@ async def _free_llm(client, connection):
         return False
 
 
-async def generate(user_id: int | None, base: str, prompt: str, shape: str = "square", connection: dict | None = None) -> dict:
-    width, height = SIZES.get(shape, SIZES["square"])
+async def generate(user_id: int | None, base: str, wf: dict, prompt: str, shape: str | None = None,
+                   connection: dict | None = None) -> dict:
+    """Run the workflow. user_id=None (incognito) returns the image inline instead of saving it."""
     seed = random.randrange(2**31)
+    graph, width, height = fill(wf, prompt, shape, seed)
     started = time.monotonic()
     async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10)) as client:
         try:
-            files = await find_files(client, base)
             async with providers.lend_gpu(connection if connection and connection.get("kind") == "llama" else None):
                 await _free_llm(client, connection)
-                data = await _run(client, base, prompt, width, height, seed, files, started)
+                data = await _run(client, base, graph, started)
         except httpx.HTTPError as exc:
             raise ValueError(f"Couldn't reach ComfyUI at {base}: {type(exc).__name__}") from exc
+    out = {"width": width, "height": height, "seed": seed, "secs": round(time.monotonic() - started, 1)}
     if user_id is None:   # incognito: nothing is written to disk
-        return {"url": "data:image/png;base64," + base64.b64encode(data).decode(), "width": width, "height": height, "seed": seed,
-                "secs": round(time.monotonic() - started, 1)}
+        return {**out, "url": "data:image/png;base64," + base64.b64encode(data).decode()}
     folder = IMAGE_DIR / str(user_id)
     folder.mkdir(parents=True, exist_ok=True)
     name = secrets.token_urlsafe(12) + ".png"
     (folder / name).write_bytes(data)
-    return {"url": f"/api/images/{name}", "width": width, "height": height, "seed": seed,
-            "secs": round(time.monotonic() - started, 1)}
+    return {**out, "url": f"/api/images/{name}"}
 
 
-async def _run(client, base, prompt, width, height, seed, files, started) -> bytes:
-    """Queue the workflow, wait for it and return the PNG; always frees ComfyUI's GPU memory after."""
+async def _run(client, base, graph, started) -> bytes:
+    """Queue the workflow, wait for it and return the first image; always frees ComfyUI's GPU memory after."""
     try:
-        r = await client.post(f"{base}/prompt", json={"prompt": _workflow(prompt, width, height, seed, files),
-                                                      "client_id": secrets.token_hex(8)})
+        r = await client.post(f"{base}/prompt", json={"prompt": graph, "client_id": secrets.token_hex(8)})
         if r.status_code != 200:
             err = r.json()
             detail = (err.get("error") or {}).get("message") or str(err)[:300]
             for node in (err.get("node_errors") or {}).values():
                 detail += " " + "; ".join(e.get("details") or e.get("message", "") for e in node.get("errors", []))
-            raise ValueError(f"ComfyUI rejected the request: {detail.strip()}")
+            raise ValueError(f"ComfyUI rejected the workflow: {detail.strip()[:500]}")
         pid = r.json()["prompt_id"]
         entry = None
         while time.monotonic() - started < 600:
             await asyncio.sleep(0.5)
-            h = (await client.get(f"{base}/history/{pid}")).json()
-            entry = h.get(pid)
-            if entry and (entry.get("status") or {}).get("completed") or (entry and (entry.get("status") or {}).get("status_str") == "error"):
+            entry = (await client.get(f"{base}/history/{pid}")).json().get(pid)
+            status = (entry or {}).get("status") or {}
+            if status.get("completed") or status.get("status_str") == "error":
                 break
         else:
             raise ValueError("ComfyUI took longer than 10 minutes.")
         status = entry.get("status") or {}
         if status.get("status_str") == "error":
             msg = next((m[1].get("exception_message") for m in status.get("messages", []) if m[0] == "execution_error"), "unknown error")
-            raise ValueError(f"ComfyUI failed: {msg.strip()}")
-        image = entry["outputs"]["10"]["images"][0]
+            raise ValueError(f"ComfyUI failed: {msg.strip()[:500]}")
+        image = next((o["images"][0] for o in (entry.get("outputs") or {}).values() if o.get("images")), None)
+        if not image:
+            raise ValueError("The workflow finished without an image. Make sure it ends in a Save Image or Preview Image node.")
         r = await client.get(f"{base}/view", params={"filename": image["filename"], "subfolder": image.get("subfolder", ""),
-                                                     "type": image.get("type", "temp")})
+                                                     "type": image.get("type", "output")})
         r.raise_for_status()
         return r.content
     finally:

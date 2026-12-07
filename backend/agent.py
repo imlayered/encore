@@ -354,7 +354,7 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
             step["error"] = "Image generation is unavailable here" if prompt else "No prompt"
             return "Error: " + step["error"]
         try:
-            out = await imagegen.generate(images["owner"], images["url"], prompt, str(args.get("shape") or "square"), connection)
+            out = await imagegen.generate(images["owner"], images["url"], images["workflow"], prompt, args.get("shape") and str(args["shape"]), connection)
             step.update(url=out["url"], width=out["width"], height=out["height"], secs=out["secs"])
             return f"Image created ({out['width']}x{out['height']}) and shown to the user."
         except ValueError as e:
@@ -399,7 +399,7 @@ def replay(m: dict) -> list[dict]:
 
 
 def image_tools(settings: dict, user_id) -> bool:
-    return user_id is not None and bool(settings.get("comfyui_url"))
+    return user_id is not None and bool(settings.get("comfyui_url")) and bool(settings.get("image_workflow"))
 
 
 def thinking_options(think=False, reasoning_level=None):
@@ -434,9 +434,9 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         tools += [DELEGATE_TOOL]
     asked = helpers_requested(history) if helpers and not is_helper else None
     if images is None and image_tools(settings, user_id):
-        images = {"url": settings["comfyui_url"], "owner": user_id}
+        images = {"url": settings["comfyui_url"], "workflow": settings["image_workflow"], "owner": user_id}
     if images:
-        tools.append(imagegen.TOOL)
+        tools.append(imagegen.tool_for(images["workflow"]))
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
     started = time.perf_counter()
