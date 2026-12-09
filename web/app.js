@@ -1959,7 +1959,7 @@ async function imageSettings() {
 async function modelsTab(panel) {
   panel.innerHTML = `<div class="sec"><div class="line"><span class="lbl">API models</span><button class="btn sm" id="addApiModel" hidden>Add connection</button></div><div class="sub" id="apiModelPolicyNote"></div></div><div id="apiModelPolicy"></div><div id="apiModelForm"></div><div id="apiModelList"></div>
     <div class="sec image-gen"><label class="lbl" for="comfyUrl">Image generation</label>
-      <div class="meta">Chats can create images through a ComfyUI server. Pick a starter workflow or upload your own (in ComfyUI: Workflow → Export (API)). Encore fills in the prompt, seed and size; type {{prompt}} in the prompt box if it can't find it. On a llama.cpp connection the chat model is unloaded while an image is made, so both fit on one GPU.</div>
+      <div class="meta">Create images in chats with ComfyUI. Use a starter workflow or upload one from Workflow → Export (API).</div>
       <div class="row"><input class="field grow" id="comfyUrl" type="url" placeholder="ComfyUI address, e.g. http://192.168.1.20:8188" value="${esc(S.settings.comfyui_url || "")}"></div>
       <div class="row"><select class="field grow" id="comfyWorkflow" aria-label="Workflow"></select><button class="pill" id="comfyUpload">Upload workflow</button><input type="file" id="comfyFile" accept=".json,application/json" hidden></div>
       <div id="comfyFiles"></div>
