@@ -12,6 +12,7 @@ import time
 import httpx
 
 from . import agent, clock, db, devices, limits, notifications, providers, tasks, usage
+from .mcp_manager import manager as mcp
 
 MODES = ("read_only", "ask", "edits", "auto")
 WRITE_TOOLS = {"write_file", "edit_file"}
@@ -93,16 +94,36 @@ class Run:
 
 
 # ------------------------------------------------------------------ helpers
-def tool_specs(mode: str, web: bool) -> list:
+def tool_specs(mode: str, web: bool, apps: tuple[list, dict] = ([], {})) -> list:
     tools = [t for t in CODE_TOOLS if mode != "read_only" or t["function"]["name"] not in WRITE_TOOLS | EXEC_TOOLS]
-    return tools + (agent.WEB_TOOLS if web else []) + [DELEGATE_TOOL]
+    specs, mapping = apps
+    if mode == "read_only":
+        specs = [t for t in specs if _app_read_only(mapping.get(t["function"]["name"]))]
+    return tools + (agent.WEB_TOOLS if web else []) + specs + [DELEGATE_TOOL]
+
+
+def app_tools(opts: dict) -> tuple[list, dict]:
+    """The connected apps' (MCP servers') tools, when the session has apps on: specs plus a name → (conn, tool) map."""
+    return mcp.tool_specs() if opts.get("mcp") else ([], {})
+
+
+def _app_read_only(entry) -> bool:
+    """Whether an app's tool says it only reads (MCP readOnlyHint); unmarked tools count as able to change things."""
+    if not entry:
+        return False
+    conn, name = entry
+    tool = next((t for t in conn.tools if t.name == name), None)
+    hints = getattr(tool, "annotations", None)
+    return bool(getattr(hints, "read_only_hint", None) or getattr(hints, "readOnlyHint", None))
 
 
 def helper_tool_specs(web: bool) -> list:
     return [t for t in CODE_TOOLS if t["function"]["name"] in HELPER_TOOLS] + (agent.WEB_TOOLS if web else [])
 
 
-def needs_approval(mode: str, tool: str) -> bool:
+def needs_approval(mode: str, tool: str, app=None) -> bool:
+    if app is not None and mode in ("ask", "edits"):
+        return not _app_read_only(app)
     if mode == "ask":
         return tool in WRITE_TOOLS or tool == "run_command"
     if mode == "edits":
@@ -328,6 +349,9 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
             "- Finish with a concise summary in Markdown: what you changed (files), how you verified it, and anything left to do.")
     if not (info.get("git")):
         text += "\nGit is not installed on this device."
+    if (s.get("options") or {}).get("mcp") and mcp.conns:
+        text += ("\nYou also have tools from the user's connected apps (MCP servers), named server__tool. They run on the "
+                 "encore server, not on the device; use them when the task needs them.")
     if settings.get("custom", "").strip():
         text += "\n\n## The user's custom instructions\n" + settings["custom"].strip()
     return text + _context_text(ctx)
@@ -450,8 +474,9 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     started = time.perf_counter()
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
         while True:
-            tools = tool_specs(s["mode"], bool(opts.get("web")))
-            names = {t["function"]["name"] for t in tools}
+            apps = app_tools(opts)
+            tools = tool_specs(s["mode"], bool(opts.get("web")), apps)
+            names = {t["function"]["name"]: apps[1].get(t["function"]["name"]) for t in tools}
             # Asked every round (it's cached): some servers only report it once the first request has loaded the model.
             limit = await providers.loaded_context(client, connection) if connection else None
             _trim(s["history"], _budget(limit, shrink, system, tools, connection and connection["model"]))
@@ -562,7 +587,7 @@ def _display_args(name: str, args: dict) -> dict:
     return shown
 
 
-async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
+async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
     s = run.session
     name = call["function"]["name"]
     try:
@@ -583,13 +608,17 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
     if args is None:
         return finish("error", "Error: the tool arguments were not valid JSON. Try again.", error="Invalid arguments")
     if name not in allowed:
-        why = "not available in read-only mode" if name in WRITE_TOOLS | EXEC_TOOLS else "unknown"
+        why = ("not available in read-only mode" if name in WRITE_TOOLS | EXEC_TOOLS or (s["mode"] == "read_only" and name in app_tools(s["options"])[1])
+               else "unknown")
         return finish("error", f"Error: tool {name} is {why}.", error=f"Tool {why}")
 
     if name == "delegate":
         return await _delegate(run, idx, p, step, args, finish)
 
-    if needs_approval(s["mode"], name):
+    app = allowed.get(name)
+    if app:
+        step.update(server=app[0].cfg["name"], app_tool=app[1])
+    if needs_approval(s["mode"], name, app):
         step["status"] = "approval"
         if name == "write_file":
             step["preview"] = str(args.get("content", ""))[:20000]
@@ -601,7 +630,8 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
         fut = asyncio.get_running_loop().create_future()
         run.approvals[call["id"]] = fut
         if not subscribers.get(s["id"]):
-            what = args.get("command") if name == "run_command" else f"{name.replace('_', ' ')} {args.get('path', '')}"
+            what = (args.get("command") if name == "run_command" else f"{app[0].cfg['name']}: {app[1]}" if app
+                    else f"{name.replace('_', ' ')} {args.get('path', '')}")
             asyncio.create_task(_notify(s, "Approval needed", f"{s['title']}\n\n{what}"[:800]))
         try:
             decision = await fut
@@ -626,6 +656,10 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
         step["live"] = live["buf"]
         _emit(s["id"], {"t": "out", "i": idx, "p": p, "d": chunk})
 
+    if app:
+        output = await mcp.call(app[0], app[1], args)
+        failed = output.startswith("Error:")
+        return finish("error" if failed else "done", output, output=output[:12000], **({"error": output[7:].strip()[:500]} if failed else {}))
     status, output, shown = await _exec(s, name, args, on_progress if name == "run_command" else None)
     step.pop("live", None)
     return finish(status, output, **shown)

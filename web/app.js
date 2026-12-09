@@ -2778,6 +2778,7 @@ async function copyText(text) {
 // ---------------------------------------------------------------- new session
 function codeOptionsHtml(o) {
   return `<button type="button" class="toggle ${o.web ? "on" : ""}" data-o="web" title="Let the agent search the web and read docs" aria-label="Web">${icon("globe")}<span class="lbl">Web</span></button>
+    <button type="button" class="toggle ${o.mcp ? "on" : ""}" data-o="mcp" title="Let the agent use your connected apps (MCP servers)" aria-label="Apps">${icon("plug")}<span class="lbl">Apps</span></button>
     <select class="field form-model-select" data-model-connection aria-label="Model">${modelSelectOptions(o)}</select>
     <label class="mode-pick" title="Thinking">${icon("bulb")}<select class="field" data-reasoning-select aria-label="Thinking">${REASONING_LEVELS.map((level, i) =>
       `<option value="${level}" ${level === (o.reasoning_level || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></label>`;
@@ -2797,7 +2798,7 @@ function openNewSession(d) {
   const el = document.createElement("div");
   el.className = "new-session";
   prefs.codeCwd ||= {};
-  const o = { connection_id: S.connectionId, model: currentModel(), reasoning_level: codeReasoningDefault(), web: false };
+  const o = { connection_id: S.connectionId, model: currentModel(), reasoning_level: codeReasoningDefault(), web: false, mcp: S.settings.default_apps !== false };
   let mode = prefs.codeMode || "edits";
   const cwd = prefs.codeCwd[d.id] || (d.info?.roots || [""])[0] || "";
   el.innerHTML = `<div class="form-grid">
@@ -2941,7 +2942,7 @@ function renderCodeComposer(rebuild = false) {
   const wrap = $("csComposer"); wrap.hidden = false;
   const busy = s.status === "running" || s.status === "waiting";
   if (rebuild || !c.o) {
-    c.o = { connection_id: s.options.connection_id ?? null, model: s.options.model ?? null, reasoning_level: s.options.reasoning_level || "off", web: !!s.options.web };
+    c.o = { connection_id: s.options.connection_id ?? null, model: s.options.model ?? null, reasoning_level: s.options.reasoning_level || "off", web: !!s.options.web, mcp: !!s.options.mcp };
     $("csOptions").innerHTML = `${codeOptionsHtml(c.o)}<span class="grow"></span><span class="meta" id="csHint"></span><button class="btn sm" id="csSend"></button>`;
     wireToggles($("csOptions"), c.o);
     const input = $("csInput");
@@ -3030,6 +3031,7 @@ function codeStepLabel(st) {
   const a = st.args || {}, run = st.status === "running" || st.status === "approval";
   const path = `<code>${esc(st.path || a.path || ".")}</code>`;
   const n = (count, word) => `${count} ${word}${count === 1 ? "" : "es".slice(word.endsWith("h") ? 0 : 1)}`;
+  if (st.server) return [icon("plug"), `${esc(st.server)} <span class="faint">›</span> <code>${esc(st.app_tool || st.tool)}</code>`];
   switch (st.tool) {
     case "list_dir": return [icon("folder"), `${run ? "Listing" : "Listed"} ${path}`];
     case "read_file": return [icon("page"), `${run ? "Reading" : "Read"} ${path}${st.lines && st.total && st.lines !== `1-${st.total}` ? ` <span class="faint">lines ${esc(st.lines)} of ${st.total}</span>` : ""}`];
@@ -3078,10 +3080,13 @@ function renderCodeStep(pe, st) {
   if (st.status === "approval") {
     if (st.tool === "write_file" && st.preview != null) bodyHtml = `<pre class="diff">${st.preview.split("\n").map(l => `<span class="add">+${esc(l)}</span>`).join("")}</pre>`;
     else if (st.tool === "edit_file") bodyHtml = `<pre class="diff">${(st.preview_old || "").split("\n").map(l => `<span class="del">-${esc(l)}</span>`).join("")}${(st.preview_new || "").split("\n").map(l => `<span class="add">+${esc(l)}</span>`).join("")}</pre>`;
+    else if (st.server) bodyHtml = `<pre class="term">${esc(JSON.stringify(st.args || {}, null, 2))}</pre>`;
     else if (st.tool === "run_command") bodyHtml = `<pre class="term">$ ${esc(st.args?.command || "")}${st.args?.cwd ? `\n# in ${esc(st.args.cwd)}` : ""}${st.args?.timeout ? `\n# timeout ${st.args.timeout}s` : ""}</pre>`;
   } else if (st.tool === "delegate") {
     const lines = (st.steps || []).map(sub => { const [ic, label] = codeStepLabel(sub); return `<li class="${esc(sub.status)}">${ic}<span>${label}</span>${sub.status === "running" ? '<span class="spin"></span>' : ""}</li>`; }).join("");
     bodyHtml = `<div class="helper-task">${esc(st.args?.task || "")}</div>${lines ? `<ul class="helper-steps">${lines}</ul>` : ""}${st.report ? `<div class="helper-report">${esc(st.report)}</div>` : ""}`;
+  } else if (st.server) {
+    if (st.output && !st.error) bodyHtml = `<pre class="term">${esc(st.output)}</pre>`;
   } else if (st.diff) bodyHtml = diffHtml(st.diff);
   else if (st.tool === "run_command" || st.tool === "process") {
     const out = st.status === "running" ? st.live : st.output;
@@ -3105,7 +3110,7 @@ function renderCodeStep(pe, st) {
 
   const ap = pe.querySelector(".cstep-approve");
   if (st.status !== "approval") { setHTML(ap, ""); return; }
-  const what = st.tool === "run_command" ? "Run this command?" : st.tool === "write_file" ? "Write this file?" : "Apply this edit?";
+  const what = st.server ? `Let ${esc(st.server)} run ${esc(st.app_tool || st.tool)}?` : st.tool === "run_command" ? "Run this command?" : st.tool === "write_file" ? "Write this file?" : "Apply this edit?";
   if (setHTML(ap, `<div class="approve-bar"><strong>${what}</strong>
       <input class="field" data-note placeholder="Optional note for the agent">
       <button class="btn sm" data-d="yes">Approve</button>

@@ -182,6 +182,58 @@ class BusAndSessionTest(unittest.IsolatedAsyncioTestCase):
                 text[(ev["i"], ev["p"])] += ev["d"]
         self.assertEqual(sorted(text.values()), ["All tests pass.", "Running it."])
 
+    async def test_session_uses_connected_apps(self):
+        """With Apps on, MCP tools are offered to the agent and run through the MCP connection."""
+        from types import SimpleNamespace
+        from mcp import types as mt
+        from backend.mcp_manager import manager as mcp
+        did = devices.pair(devices.create_pairing(1)["code"], "d", {"shell": "bash"})["device_id"]
+        cid = db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model) VALUES(1,'fake','openai','http://x/v1','m')")
+        called = []
+
+        async def call_tool(name, args, **kw):
+            called.append((name, args))
+            return mt.CallToolResult(content=[mt.TextContent(type="text", text=f"{name} done")])
+        conn = SimpleNamespace(cfg={"name": "Tracker"}, status="connected", session=SimpleNamespace(call_tool=call_tool), tools=[
+            mt.Tool(name="list_issues", inputSchema={"type": "object"}, annotations=mt.ToolAnnotations(readOnlyHint=True)),
+            mt.Tool(name="close_issue", inputSchema={"type": "object"})])
+        rounds = []
+
+        async def fake_stream(client, connection, body, local, **kwargs):
+            rounds.append(body)
+            if len(rounds) == 1:
+                yield {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "c1", "function": {"name": "tracker__list_issues", "arguments": "{}"}},
+                    {"index": 1, "id": "c2", "function": {"name": "tracker__close_issue", "arguments": '{"id": 7}'}}]}, "finish_reason": "tool_calls"}]}
+            else:
+                yield {"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}
+
+        with patch.dict(mcp.conns, {99: conn}), patch.object(providers, "stream", fake_stream), \
+                patch.object(providers, "loaded_context", return_value=None):
+            opts = {"connection_id": cid, "model": "m", "mcp": True, "snapshot": {"cwd": "/w", "listing": "x"}}
+            s = coder.create(1, did, "/w", "edits", opts)
+            run = coder.start_turn(s, "close issue 7")
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if s["status"] == "waiting":
+                    break
+            self.assertEqual(s["status"], "waiting")    # the read-only tool ran; the other one waits for approval
+            self.assertEqual(called, [("list_issues", {})])
+            step = [p for p in s["messages"][-1]["parts"] if p["type"] == "tool"][1]
+            self.assertEqual((step["server"], step["app_tool"], step["status"]), ("Tracker", "close_issue", "approval"))
+            self.assertTrue(coder.decide(s["id"], step["id"], True))
+            await asyncio.wait_for(run.task, 5)
+            self.assertEqual(called[-1], ("close_issue", {"id": 7}))
+            names = [t["function"]["name"] for t in rounds[0]["tools"]]
+            self.assertIn("tracker__list_issues", names)
+            self.assertIn("connected apps", rounds[0]["messages"][0]["content"])
+            self.assertIn("close_issue done", json.dumps(rounds[1]["messages"]))
+            # Read-only sessions only get the tools that say they only read; sessions with Apps off get none.
+            ro = [t["function"]["name"] for t in coder.tool_specs("read_only", False, coder.app_tools({"mcp": True}))]
+            self.assertIn("tracker__list_issues", ro)
+            self.assertNotIn("tracker__close_issue", ro)
+            self.assertFalse([n for n in (t["function"]["name"] for t in coder.tool_specs("auto", False, coder.app_tools({}))) if "__" in n])
+
     async def test_repair_history_after_stop(self):
         h = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}, {"id": "b"}]},
              {"role": "tool", "tool_call_id": "a", "content": "ok"}]
