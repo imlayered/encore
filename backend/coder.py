@@ -23,6 +23,7 @@ CHARS_PER_TOKEN = 3
 MIN_HISTORY_CHARS = 8_000        # room a session needs besides its system prompt and tools
 KEEP_RECENT_TOOL_RESULTS = 6     # never trim these when the context gets tight
 DEFAULT_CONTEXT_CHARS = 200_000
+REPLY_RESERVE_TOKENS = 4096
 HELPER_TOOLS = {"list_dir", "read_file", "search", "find_files"}
 HELPER_TOOL_BUDGET = 30          # tool calls per helper
 MAX_HELPERS = 8                  # helpers one reply can start at once
@@ -298,9 +299,36 @@ def _repair_history(history: list):
     history[:] = out
 
 
+def _size(m: dict) -> int:
+    content = m.get("content")
+    size = len(content) if isinstance(content, str) else 2000
+    return size + sum(len(c["function"].get("arguments") or "") + 40 for c in m.get("tool_calls") or [])
+
+
+def _shorten_arguments(call: dict) -> bool:
+    """Replace the long strings in an old tool call's arguments (file contents, edits) with a stub; True if it shrank."""
+    try:
+        args = json.loads(call["function"].get("arguments") or "{}")
+    except ValueError:
+        return False
+    if not isinstance(args, dict):
+        return False
+    changed = False
+    for k, v in args.items():
+        if isinstance(v, str) and len(v) > 300:
+            args[k] = "[removed to save context]"
+            changed = True
+    if changed:
+        call["function"]["arguments"] = json.dumps(args)
+    return changed
+
+
 def _trim(history: list, budget: int):
-    """Stub out the oldest tool results until the history fits the character budget."""
-    total = sum(len(m.get("content") or "") if isinstance(m.get("content"), str) else 2000 for m in history)
+    """Make the history fit the character budget, cheapest losses first: old tool results, then the
+    long arguments of old tool calls, then whole early turns. The latest request is always kept."""
+    total = sum(_size(m) for m in history)
+    if total <= budget:
+        return
     tool_idx = [i for i, m in enumerate(history) if m.get("role") == "tool"]
     for i in tool_idx[:-KEEP_RECENT_TOOL_RESULTS] if len(tool_idx) > KEEP_RECENT_TOOL_RESULTS else []:
         if total <= budget:
@@ -309,6 +337,29 @@ def _trim(history: list, budget: int):
         if len(m["content"]) > 300:
             total -= len(m["content"]) - 70
             m["content"] = "[older tool output removed to save context; run the tool again if you need it]"
+    call_idx = [i for i, m in enumerate(history) if m.get("role") == "assistant" and m.get("tool_calls")]
+    for i in call_idx[:-KEEP_RECENT_TOOL_RESULTS] if len(call_idx) > KEEP_RECENT_TOOL_RESULTS else []:
+        if total <= budget:
+            return
+        m = history[i]
+        before = _size(m)
+        if any([_shorten_arguments(c) for c in m["tool_calls"]]):
+            m.pop("_anthropic_content", None)    # it holds the full arguments too
+            total -= before - _size(m)
+    # Still too long: drop the oldest turns whole (a turn starts at a user message), keeping the last one.
+    starts = [i for i, m in enumerate(history) if m.get("role") == "user"]
+    cut = 0
+    for start in starts[1:]:
+        if total <= budget:
+            break
+        total -= sum(_size(m) for m in history[cut:start])
+        cut = start
+    if cut:
+        note = "[Earlier parts of this session were removed to fit the model's context.]"
+        del history[:cut]
+        first = history[0]
+        if isinstance(first.get("content"), str) and not first["content"].startswith(note):
+            first["content"] = note + "\n\n" + first["content"]
 
 
 def _context_text(ctx: dict | None) -> str:
@@ -383,7 +434,8 @@ def _budget(limit: int | None, shrink: int, system: str, tools: list, model: str
                            f"{need:,}, and more as they grow; 32,768 is a good size). Raise the context length on the model server: in "
                            "Ollama, set OLLAMA_CONTEXT_LENGTH=32768 and restart it; in LM Studio, raise Context Length in the model's "
                            "settings and reload it.")
-    return max(MIN_HISTORY_CHARS, limit * CHARS_PER_TOKEN // shrink - fixed)
+    reply = min(REPLY_RESERVE_TOKENS, limit // 8)    # room for the reply, which shares the context
+    return max(MIN_HISTORY_CHARS, (limit - reply) * CHARS_PER_TOKEN // shrink - fixed)
 
 
 async def _turn(run: Run, prompt: str):
@@ -469,7 +521,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     s = run.session
     msg = s["messages"][idx]
     opts = s["options"]
-    calls_used, tokens, gen_s, overflow_retry, shrink = 0, 0, 0.0, False, 1
+    calls_used, tokens, gen_s, overflow_retries, shrink = 0, 0, 0.0, 0, 1
     tool_budget = limits.get()["coding"]
     started = time.perf_counter()
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
@@ -525,17 +577,22 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                         tokens += 1
                     _maybe_save(run)
             except RuntimeError as exc:
-                if not streamed and not overflow_retry and agent.CONTEXT_OVERFLOW.search(str(exc)):
-                    overflow_retry = True
-                    shrink *= 2
+                overflow = agent.CONTEXT_OVERFLOW.search(str(exc))
+                if overflow and not streamed and overflow_retries < 3:
+                    # Retry trimmed to the size the server named (if it named one, and it's news), else to half as much.
+                    new_limit = providers.learn_context(connection, exc)
+                    if not new_limit or new_limit == limit:
+                        shrink *= 2
+                    overflow_retries += 1
                     continue
-                if agent.CONTEXT_OVERFLOW.search(str(exc)):
+                if overflow:
                     raise RuntimeError("This session no longer fits the model's context. Start a new session (the files on the "
                                        "device keep your changes), or raise the model's context length on the model server "
-                                       "(in Ollama: OLLAMA_CONTEXT_LENGTH=32768; in LM Studio: Context Length in the model's settings).") from exc
+                                       "(llama.cpp: --ctx-size, which --parallel splits between conversations unless --kv-unified is on; "
+                                       "Ollama: OLLAMA_CONTEXT_LENGTH=32768; LM Studio: Context Length in the model's settings).") from exc
                 raise
             gen_s += time.perf_counter() - t0
-            overflow_retry = False
+            overflow_retries = 0
             if text_p is not None:
                 part = msg["parts"][text_p]
                 part["text"] = agent.TOOL_CALL_TEXT.sub("", part["text"])
@@ -716,7 +773,7 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
         affinity = f"code:{s['id']}:{step['id']}"
         report = ""
         async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
-            shrink = 1
+            shrink, retries = 1, 0
             while True:
                 limit = await providers.loaded_context(client, connection) if connection else None
                 _trim(history, _budget(limit, shrink, system, tools, model_name))
@@ -749,8 +806,12 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
                             c["function"]["name"] += fn.get("name") or ""
                             c["function"]["arguments"] += fn.get("arguments") or ""
                 except RuntimeError as exc:
-                    if shrink == 1 and not text and not calls and agent.CONTEXT_OVERFLOW.search(str(exc)):
-                        shrink = 2      # the size estimate was off: retry once with half the history
+                    if retries < 3 and not text and not calls and agent.CONTEXT_OVERFLOW.search(str(exc)):
+                        # The size estimate was off: retry at the size the server named, else with half the history.
+                        new_limit = providers.learn_context(connection, exc)
+                        if not new_limit or new_limit == limit:
+                            shrink *= 2
+                        retries += 1
                         continue
                     raise
                 text = agent.TOOL_CALL_TEXT.sub("", agent.BOX_MARKERS.sub("", text))
