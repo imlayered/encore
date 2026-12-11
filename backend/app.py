@@ -1179,6 +1179,7 @@ class CodeOptions(BaseModel):
     model: str | None = Field(default=None, max_length=200)
     reasoning_level: Literal["off", "low", "high", "xhigh"] | None = None
     web: bool = False
+    mcp: bool = False
 
 
 class NewCodeSession(CodeOptions):
@@ -1212,7 +1213,7 @@ def _code_options(o: CodeOptions, user_id: int) -> dict:
     if connection is None and not model_manager.desired_loaded:
         raise HTTPException(400, "Choose a model for the coding agent.")
     return {"connection_id": o.connection_id, "model": connection["model"] if connection else None,
-            "reasoning_level": o.reasoning_level, "web": o.web}
+            "reasoning_level": o.reasoning_level, "web": o.web, "mcp": o.mcp}
 
 
 def _code_session(sid: str, u):

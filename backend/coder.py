@@ -12,6 +12,7 @@ import time
 import httpx
 
 from . import agent, clock, db, devices, limits, notifications, providers, tasks, usage
+from .mcp_manager import manager as mcp
 
 MODES = ("read_only", "ask", "edits", "auto")
 WRITE_TOOLS = {"write_file", "edit_file"}
@@ -22,6 +23,7 @@ CHARS_PER_TOKEN = 3
 MIN_HISTORY_CHARS = 8_000        # room a session needs besides its system prompt and tools
 KEEP_RECENT_TOOL_RESULTS = 6     # never trim these when the context gets tight
 DEFAULT_CONTEXT_CHARS = 200_000
+REPLY_RESERVE_TOKENS = 4096
 HELPER_TOOLS = {"list_dir", "read_file", "search", "find_files"}
 HELPER_TOOL_BUDGET = 30          # tool calls per helper
 MAX_HELPERS = 8                  # helpers one reply can start at once
@@ -93,16 +95,36 @@ class Run:
 
 
 # ------------------------------------------------------------------ helpers
-def tool_specs(mode: str, web: bool) -> list:
+def tool_specs(mode: str, web: bool, apps: tuple[list, dict] = ([], {})) -> list:
     tools = [t for t in CODE_TOOLS if mode != "read_only" or t["function"]["name"] not in WRITE_TOOLS | EXEC_TOOLS]
-    return tools + (agent.WEB_TOOLS if web else []) + [DELEGATE_TOOL]
+    specs, mapping = apps
+    if mode == "read_only":
+        specs = [t for t in specs if _app_read_only(mapping.get(t["function"]["name"]))]
+    return tools + (agent.WEB_TOOLS if web else []) + specs + [DELEGATE_TOOL]
+
+
+def app_tools(opts: dict) -> tuple[list, dict]:
+    """The connected apps' (MCP servers') tools, when the session has apps on: specs plus a name → (conn, tool) map."""
+    return mcp.tool_specs() if opts.get("mcp") else ([], {})
+
+
+def _app_read_only(entry) -> bool:
+    """Whether an app's tool says it only reads (MCP readOnlyHint); unmarked tools count as able to change things."""
+    if not entry:
+        return False
+    conn, name = entry
+    tool = next((t for t in conn.tools if t.name == name), None)
+    hints = getattr(tool, "annotations", None)
+    return bool(getattr(hints, "read_only_hint", None) or getattr(hints, "readOnlyHint", None))
 
 
 def helper_tool_specs(web: bool) -> list:
     return [t for t in CODE_TOOLS if t["function"]["name"] in HELPER_TOOLS] + (agent.WEB_TOOLS if web else [])
 
 
-def needs_approval(mode: str, tool: str) -> bool:
+def needs_approval(mode: str, tool: str, app=None) -> bool:
+    if app is not None and mode in ("ask", "edits"):
+        return not _app_read_only(app)
     if mode == "ask":
         return tool in WRITE_TOOLS or tool == "run_command"
     if mode == "edits":
@@ -277,9 +299,36 @@ def _repair_history(history: list):
     history[:] = out
 
 
+def _size(m: dict) -> int:
+    content = m.get("content")
+    size = len(content) if isinstance(content, str) else 2000
+    return size + sum(len(c["function"].get("arguments") or "") + 40 for c in m.get("tool_calls") or [])
+
+
+def _shorten_arguments(call: dict) -> bool:
+    """Replace the long strings in an old tool call's arguments (file contents, edits) with a stub; True if it shrank."""
+    try:
+        args = json.loads(call["function"].get("arguments") or "{}")
+    except ValueError:
+        return False
+    if not isinstance(args, dict):
+        return False
+    changed = False
+    for k, v in args.items():
+        if isinstance(v, str) and len(v) > 300:
+            args[k] = "[removed to save context]"
+            changed = True
+    if changed:
+        call["function"]["arguments"] = json.dumps(args)
+    return changed
+
+
 def _trim(history: list, budget: int):
-    """Stub out the oldest tool results until the history fits the character budget."""
-    total = sum(len(m.get("content") or "") if isinstance(m.get("content"), str) else 2000 for m in history)
+    """Make the history fit the character budget, cheapest losses first: old tool results, then the
+    long arguments of old tool calls, then whole early turns. The latest request is always kept."""
+    total = sum(_size(m) for m in history)
+    if total <= budget:
+        return
     tool_idx = [i for i, m in enumerate(history) if m.get("role") == "tool"]
     for i in tool_idx[:-KEEP_RECENT_TOOL_RESULTS] if len(tool_idx) > KEEP_RECENT_TOOL_RESULTS else []:
         if total <= budget:
@@ -288,6 +337,29 @@ def _trim(history: list, budget: int):
         if len(m["content"]) > 300:
             total -= len(m["content"]) - 70
             m["content"] = "[older tool output removed to save context; run the tool again if you need it]"
+    call_idx = [i for i, m in enumerate(history) if m.get("role") == "assistant" and m.get("tool_calls")]
+    for i in call_idx[:-KEEP_RECENT_TOOL_RESULTS] if len(call_idx) > KEEP_RECENT_TOOL_RESULTS else []:
+        if total <= budget:
+            return
+        m = history[i]
+        before = _size(m)
+        if any([_shorten_arguments(c) for c in m["tool_calls"]]):
+            m.pop("_anthropic_content", None)    # it holds the full arguments too
+            total -= before - _size(m)
+    # Still too long: drop the oldest turns whole (a turn starts at a user message), keeping the last one.
+    starts = [i for i, m in enumerate(history) if m.get("role") == "user"]
+    cut = 0
+    for start in starts[1:]:
+        if total <= budget:
+            break
+        total -= sum(_size(m) for m in history[cut:start])
+        cut = start
+    if cut:
+        note = "[Earlier parts of this session were removed to fit the model's context.]"
+        del history[:cut]
+        first = history[0]
+        if isinstance(first.get("content"), str) and not first["content"].startswith(note):
+            first["content"] = note + "\n\n" + first["content"]
 
 
 def _context_text(ctx: dict | None) -> str:
@@ -328,6 +400,9 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
             "- Finish with a concise summary in Markdown: what you changed (files), how you verified it, and anything left to do.")
     if not (info.get("git")):
         text += "\nGit is not installed on this device."
+    if (s.get("options") or {}).get("mcp") and mcp.conns:
+        text += ("\nYou also have tools from the user's connected apps (MCP servers), named server__tool. They run on the "
+                 "encore server, not on the device; use them when the task needs them.")
     if settings.get("custom", "").strip():
         text += "\n\n## The user's custom instructions\n" + settings["custom"].strip()
     return text + _context_text(ctx)
@@ -359,7 +434,8 @@ def _budget(limit: int | None, shrink: int, system: str, tools: list, model: str
                            f"{need:,}, and more as they grow; 32,768 is a good size). Raise the context length on the model server: in "
                            "Ollama, set OLLAMA_CONTEXT_LENGTH=32768 and restart it; in LM Studio, raise Context Length in the model's "
                            "settings and reload it.")
-    return max(MIN_HISTORY_CHARS, limit * CHARS_PER_TOKEN // shrink - fixed)
+    reply = min(REPLY_RESERVE_TOKENS, limit // 8)    # room for the reply, which shares the context
+    return max(MIN_HISTORY_CHARS, (limit - reply) * CHARS_PER_TOKEN // shrink - fixed)
 
 
 async def _turn(run: Run, prompt: str):
@@ -445,13 +521,14 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     s = run.session
     msg = s["messages"][idx]
     opts = s["options"]
-    calls_used, tokens, gen_s, overflow_retry, shrink = 0, 0, 0.0, False, 1
+    calls_used, tokens, gen_s, overflow_retries, shrink = 0, 0, 0.0, 0, 1
     tool_budget = limits.get()["coding"]
     started = time.perf_counter()
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
         while True:
-            tools = tool_specs(s["mode"], bool(opts.get("web")))
-            names = {t["function"]["name"] for t in tools}
+            apps = app_tools(opts)
+            tools = tool_specs(s["mode"], bool(opts.get("web")), apps)
+            names = {t["function"]["name"]: apps[1].get(t["function"]["name"]) for t in tools}
             # Asked every round (it's cached): some servers only report it once the first request has loaded the model.
             limit = await providers.loaded_context(client, connection) if connection else None
             _trim(s["history"], _budget(limit, shrink, system, tools, connection and connection["model"]))
@@ -500,17 +577,22 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                         tokens += 1
                     _maybe_save(run)
             except RuntimeError as exc:
-                if not streamed and not overflow_retry and agent.CONTEXT_OVERFLOW.search(str(exc)):
-                    overflow_retry = True
-                    shrink *= 2
+                overflow = agent.CONTEXT_OVERFLOW.search(str(exc))
+                if overflow and not streamed and overflow_retries < 3:
+                    # Retry trimmed to the size the server named (if it named one, and it's news), else to half as much.
+                    new_limit = providers.learn_context(connection, exc)
+                    if not new_limit or new_limit == limit:
+                        shrink *= 2
+                    overflow_retries += 1
                     continue
-                if agent.CONTEXT_OVERFLOW.search(str(exc)):
+                if overflow:
                     raise RuntimeError("This session no longer fits the model's context. Start a new session (the files on the "
                                        "device keep your changes), or raise the model's context length on the model server "
-                                       "(in Ollama: OLLAMA_CONTEXT_LENGTH=32768; in LM Studio: Context Length in the model's settings).") from exc
+                                       "(llama.cpp: --ctx-size, which --parallel splits between conversations unless --kv-unified is on; "
+                                       "Ollama: OLLAMA_CONTEXT_LENGTH=32768; LM Studio: Context Length in the model's settings).") from exc
                 raise
             gen_s += time.perf_counter() - t0
-            overflow_retry = False
+            overflow_retries = 0
             if text_p is not None:
                 part = msg["parts"][text_p]
                 part["text"] = agent.TOOL_CALL_TEXT.sub("", part["text"])
@@ -562,7 +644,7 @@ def _display_args(name: str, args: dict) -> dict:
     return shown
 
 
-async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
+async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
     s = run.session
     name = call["function"]["name"]
     try:
@@ -583,13 +665,17 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
     if args is None:
         return finish("error", "Error: the tool arguments were not valid JSON. Try again.", error="Invalid arguments")
     if name not in allowed:
-        why = "not available in read-only mode" if name in WRITE_TOOLS | EXEC_TOOLS else "unknown"
+        why = ("not available in read-only mode" if name in WRITE_TOOLS | EXEC_TOOLS or (s["mode"] == "read_only" and name in app_tools(s["options"])[1])
+               else "unknown")
         return finish("error", f"Error: tool {name} is {why}.", error=f"Tool {why}")
 
     if name == "delegate":
         return await _delegate(run, idx, p, step, args, finish)
 
-    if needs_approval(s["mode"], name):
+    app = allowed.get(name)
+    if app:
+        step.update(server=app[0].cfg["name"], app_tool=app[1])
+    if needs_approval(s["mode"], name, app):
         step["status"] = "approval"
         if name == "write_file":
             step["preview"] = str(args.get("content", ""))[:20000]
@@ -601,7 +687,8 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
         fut = asyncio.get_running_loop().create_future()
         run.approvals[call["id"]] = fut
         if not subscribers.get(s["id"]):
-            what = args.get("command") if name == "run_command" else f"{name.replace('_', ' ')} {args.get('path', '')}"
+            what = (args.get("command") if name == "run_command" else f"{app[0].cfg['name']}: {app[1]}" if app
+                    else f"{name.replace('_', ' ')} {args.get('path', '')}")
             asyncio.create_task(_notify(s, "Approval needed", f"{s['title']}\n\n{what}"[:800]))
         try:
             decision = await fut
@@ -626,6 +713,10 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: set) -> str:
         step["live"] = live["buf"]
         _emit(s["id"], {"t": "out", "i": idx, "p": p, "d": chunk})
 
+    if app:
+        output = await mcp.call(app[0], app[1], args)
+        failed = output.startswith("Error:")
+        return finish("error" if failed else "done", output, output=output[:12000], **({"error": output[7:].strip()[:500]} if failed else {}))
     status, output, shown = await _exec(s, name, args, on_progress if name == "run_command" else None)
     step.pop("live", None)
     return finish(status, output, **shown)
@@ -682,7 +773,7 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
         affinity = f"code:{s['id']}:{step['id']}"
         report = ""
         async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
-            shrink = 1
+            shrink, retries = 1, 0
             while True:
                 limit = await providers.loaded_context(client, connection) if connection else None
                 _trim(history, _budget(limit, shrink, system, tools, model_name))
@@ -715,8 +806,12 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
                             c["function"]["name"] += fn.get("name") or ""
                             c["function"]["arguments"] += fn.get("arguments") or ""
                 except RuntimeError as exc:
-                    if shrink == 1 and not text and not calls and agent.CONTEXT_OVERFLOW.search(str(exc)):
-                        shrink = 2      # the size estimate was off: retry once with half the history
+                    if retries < 3 and not text and not calls and agent.CONTEXT_OVERFLOW.search(str(exc)):
+                        # The size estimate was off: retry at the size the server named, else with half the history.
+                        new_limit = providers.learn_context(connection, exc)
+                        if not new_limit or new_limit == limit:
+                            shrink *= 2
+                        retries += 1
                         continue
                     raise
                 text = agent.TOOL_CALL_TEXT.sub("", agent.BOX_MARKERS.sub("", text))

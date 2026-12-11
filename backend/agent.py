@@ -507,6 +507,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             except RuntimeError as exc:
                 # Prompt too long for the loaded context: retry with fewer tools.
                 overflow = not streamed and CONTEXT_OVERFLOW.search(str(exc))
+                if overflow:
+                    providers.learn_context(connection, exc)    # so the next fit check knows the real size
                 smaller, label = _drop_tools(tools, mcp_map) if overflow else (None, None)
                 if smaller is None and overflow:
                     model = connection["model"] if connection else "The model"

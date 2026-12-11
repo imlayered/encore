@@ -11,6 +11,10 @@ import httpx
 from . import db, pool, provider_keys
 
 _context_cache = {}
+_learned_context = {}   # (base_url, model) -> context size a model server named in an overflow error
+# The context size inside overflow errors: llama.cpp "exceeds the available context size (65536 tokens)",
+# OpenAI-style "maximum context length is 8192 tokens", LM Studio "context length of 4096".
+CONTEXT_IN_ERROR = re.compile(r"(?:available context size|context length(?: is| of)?|context window(?: is| of)?)\s*\(?\s*(\d[\d,]*)\s*tokens", re.I)
 
 
 KEEP_LOADED_SECONDS = 30 * 86400   # idle TTL before LM Studio unloads the model
@@ -168,12 +172,32 @@ def system_connection(user_id, fallback_connection_id):
     return get(fallback_connection_id, user_id, background_model(fallback_connection_id, user_id))
 
 
+def learn_context(connection, error) -> int | None:
+    """Remember the context size a model server named in an overflow error; returns it, or None if it named none."""
+    found = CONTEXT_IN_ERROR.search(str(error))
+    if not connection or not found:
+        return None
+    value = int(found.group(1).replace(",", ""))
+    if value <= 0:
+        return None
+    _learned_context[(connection["base_url"], connection["model"])] = value
+    return value
+
+
 async def loaded_context(client, connection):
     """Loaded context length (LM Studio, llama.cpp, Ollama), or None when unknown or not loaded yet.
 
     For a pool it is the smallest among the servers that can take the request, so a conversation
-    trimmed to it fits whichever server serves it.
+    trimmed to it fits whichever server serves it. When the server can't say (e.g. the model isn't
+    loaded yet), the size it named in an earlier overflow error stands in.
     """
+    value = await _measured_context(client, connection)
+    if value or not connection:
+        return value
+    return _learned_context.get((connection["base_url"], connection["model"]))
+
+
+async def _measured_context(client, connection):
     group = pool.members(connection)
     if len(group) <= 1:
         return await _context_of(client, connection)
@@ -219,7 +243,10 @@ async def _context_of(client, connection):
         if value is None and connection["kind"] == "llama":
             response = await client.get(root + "/props", headers=headers(connection), timeout=5)
             if response.status_code == 200:
-                value = response.json().get("default_generation_settings", {}).get("n_ctx")
+                data = response.json()
+                value = data.get("default_generation_settings", {}).get("n_ctx")
+                if data.get("role") == "router":
+                    value = await _router_context(client, connection, root)
         if value is None and connection["kind"] == "llama":
             value = await _ollama_context(client, connection, root)
     except (httpx.HTTPError, ValueError, AttributeError, TypeError):
@@ -227,6 +254,24 @@ async def _context_of(client, connection):
     value = value if isinstance(value, int) and value > 0 else None
     _context_cache[key] = (time.monotonic(), value)
     return value
+
+
+async def _router_context(client, connection, root):
+    """llama.cpp router mode: /props only knows the per-conversation context of a model that is loaded.
+
+    Asking /props about any other model would load it (and unload the one in use), so unloaded models stay unknown.
+    """
+    response = await client.get(root + "/models", headers=headers(connection), timeout=5)
+    if response.status_code != 200:
+        return None
+    for item in response.json().get("data") or []:
+        if connection["model"] in [item.get("id"), *(item.get("aliases") or [])]:
+            if (item.get("status") or {}).get("value") != "loaded":
+                return None
+            response = await client.get(root + "/props", params={"model": item["id"]}, headers=headers(connection), timeout=5)
+            if response.status_code == 200:
+                return response.json().get("default_generation_settings", {}).get("n_ctx")
+    return None
 
 
 async def model_loaded(client, connection):
