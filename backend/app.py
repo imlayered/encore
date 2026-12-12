@@ -1194,7 +1194,7 @@ class ShareSettingsIn(BaseModel):
     enabled: bool | None = None
     name: str | None = Field(default=None, max_length=40)
     connections: list[int] | None = Field(default=None, max_length=200)
-    away: ShareAway | None = None
+    away: list[ShareAway] | None = Field(default=None, max_length=share.MAX_WINDOWS)
     any_time: bool | None = None
     auto_minutes: int | None = Field(default=None, ge=0, le=1440)
     url: str | None = Field(default=None, max_length=300)
@@ -1223,7 +1223,7 @@ async def share_settings(data: ShareSettingsIn, u=Depends(current_user)):
     if data.any_time:
         changes["away"] = None
     elif data.away is not None:
-        changes["away"] = data.away.model_dump()
+        changes["away"] = [w.model_dump() for w in data.away]
     _share_call(share.save, u["id"], changes)
     return await share.overview(u["id"])
 

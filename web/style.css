@@ -959,6 +959,8 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .share-hours { gap: 8px; align-items: center; margin: 8px 0; }
 .share-hours .field { width: auto; padding: 8px 10px; }
 .share-days { margin-top: 4px; flex-wrap: wrap; }
+.share-window { padding: 8px 0 12px; border-bottom: 1px dashed var(--border); margin-bottom: 8px; }
+.share-window .icon-btn { margin-left: auto; }
 .share-buddy .share-dir { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); align-items: flex-start; }
 .share-invite, .share-req { margin-top: 10px; }
 .share-invite .field { font-size: 12px; }

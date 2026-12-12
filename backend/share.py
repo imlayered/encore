@@ -44,6 +44,7 @@ STREAMS_PER_BUDDY = 2                 # a coding agent and one helper
 WAIT_PING = 10                        # seconds between keep-alive lines while a request waits for approval
 WAIT_WITHOUT_AUTO = 600               # how long a request waits when the owner never auto-approves
 MODELS_TTL = 30
+MAX_WINDOWS = 14
 FAILED_AUTH_LIMIT = 20                # per address per 10 minutes
 INVITE_PREFIX = "encore-buddy:"
 PEER = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
@@ -103,10 +104,11 @@ def save(user_id: int, changes: dict) -> dict:
         if away is None:
             data["away"] = None
         else:
-            days = sorted({d for d in away.get("days") or [] if isinstance(d, int) and 0 <= d <= 6})
-            if not days:
-                raise ShareError(400, "Pick at least one day, or share at any time")
-            data["away"] = {"start": _time(away.get("start")), "end": _time(away.get("end")), "days": days}
+            if isinstance(away, dict):
+                away = [away]
+            if not isinstance(away, list) or not away or len(away) > MAX_WINDOWS:
+                raise ShareError(400, f"Add between 1 and {MAX_WINDOWS} sets of hours, or share at any time")
+            data["away"] = [_window_setting(w) for w in away]
     if "auto_minutes" in changes:
         try:
             data["auto_minutes"] = max(0, min(24 * 60, int(changes["auto_minutes"])))
@@ -123,6 +125,21 @@ def save(user_id: int, changes: dict) -> dict:
     _store(user_id, data)
     _models_cache.pop(user_id, None)
     return data
+
+
+def _window_setting(w) -> dict:
+    if not isinstance(w, dict):
+        raise ShareError(400, "Each set of hours needs a start, an end and days")
+    days = sorted({d for d in w.get("days") or [] if isinstance(d, int) and 0 <= d <= 6})
+    if not days:
+        raise ShareError(400, "Pick at least one day for each set of hours")
+    return {"start": _time(w.get("start")), "end": _time(w.get("end")), "days": days}
+
+
+def windows(data: dict) -> list[dict]:
+    """The away hours as a list of {start, end, days}; older settings kept a single one."""
+    away = data.get("away")
+    return [away] if isinstance(away, dict) else list(away or [])
 
 
 def display_name(user_id: int, data: dict | None = None) -> str:
@@ -144,40 +161,54 @@ def shareable(user_id: int) -> list[dict]:
 
 
 # ------------------------------------------------------------------------------------ away hours
+def _spans(data: dict, now: datetime) -> list[tuple[datetime, datetime]]:
+    """Every away-hours span from yesterday to a week ahead, overlapping and touching ones merged."""
+    spans = []
+    for w in windows(data):
+        sh, sm = map(int, w["start"].split(":"))
+        eh, em = map(int, w["end"].split(":"))
+        length = timedelta(minutes=((eh * 60 + em) - (sh * 60 + sm)) % (24 * 60) or 24 * 60)
+        for offset in range(-1, 8):
+            start = (now + timedelta(days=offset)).replace(hour=sh, minute=sm, second=0, microsecond=0)
+            if start.weekday() in w["days"]:
+                spans.append((start, start + length))
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def window(data: dict, now: datetime | None = None, settings=None) -> dict:
     """Whether buddies may use the GPU now: {"open", "closes" (ts or None), "opens" (ts or None)}."""
     now = now or clock.now(settings)
-    away = data.get("away")
-    if not away:
+    if not windows(data):
         return {"open": True, "closes": None, "opens": None}
-    sh, sm = map(int, away["start"].split(":"))
-    eh, em = map(int, away["end"].split(":"))
-    length = timedelta(minutes=((eh * 60 + em) - (sh * 60 + sm)) % (24 * 60) or 24 * 60)
-    for back in (1, 0):
-        start = (now - timedelta(days=back)).replace(hour=sh, minute=sm, second=0, microsecond=0)
-        if start.weekday() in away["days"] and start <= now < start + length:
-            return {"open": True, "closes": (start + length).timestamp(), "opens": None}
-    for ahead in range(0, 8):
-        start = (now + timedelta(days=ahead)).replace(hour=sh, minute=sm, second=0, microsecond=0)
-        if start > now and start.weekday() in away["days"]:
-            return {"open": False, "closes": None, "opens": start.timestamp()}
-    return {"open": False, "closes": None, "opens": None}
+    spans = _spans(data, now)
+    for start, end in spans:
+        if start <= now < end:
+            return {"open": True, "closes": end.timestamp(), "opens": None}
+    upcoming = [start for start, _ in spans if start > now]
+    return {"open": False, "closes": None, "opens": min(upcoming).timestamp() if upcoming else None}
+
+
+def _describe_days(days: list[int]) -> str:
+    if days == list(range(7)):
+        return "every day"
+    if days == list(range(5)):
+        return "Mon–Fri"
+    if days == [5, 6]:
+        return "weekends"
+    return ", ".join(DAYS[d] for d in days)
 
 
 def describe_hours(data: dict) -> str:
-    away = data.get("away")
-    if not away:
+    found = windows(data)
+    if not found:
         return "any time"
-    days = away["days"]
-    if days == list(range(7)):
-        when = "every day"
-    elif days == list(range(5)):
-        when = "Mon–Fri"
-    elif days == [5, 6]:
-        when = "weekends"
-    else:
-        when = ", ".join(DAYS[d] for d in days)
-    return f"{away['start']}–{away['end']}, {when}"
+    return "; ".join(f"{w['start']}–{w['end']}, {_describe_days(w['days'])}" for w in found)
 
 
 def _settings_tz(user_id):
@@ -514,7 +545,7 @@ async def overview(user_id: int) -> dict:
     for row in db.all("SELECT * FROM model_connections WHERE user_id=? AND buddy_peer<>''", user_id):
         entry = buddies.setdefault(row["buddy_peer"], {"peer": row["buddy_peer"], "name": row["name"].removesuffix("'s GPU")})
         entry["mine_on_theirs"] = {"connection_id": row["id"], "name": row["name"]}
-    return {"settings": {k: data[k] for k in DEFAULTS} | {"name_shown": display_name(user_id, data)},
+    return {"settings": {k: data[k] for k in DEFAULTS} | {"away": windows(data) or None, "name_shown": display_name(user_id, data)},
             "hours": describe_hours(data), "window": window(data, settings=_settings_tz(user_id)),
             "network": net, "address": await address(user_id, net), "gateway": gateway_running(),
             "proxy": bool(providers.share_proxy()),

@@ -216,11 +216,36 @@ class ShareTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(share.describe_hours(data), "22:00–08:00, Mon–Fri")
         self.assertTrue(share.window({"away": None})["open"])
 
+    def test_several_sets_of_hours_weekdays_and_weekends(self):
+        data = {"away": [{"start": "08:00", "end": "16:00", "days": [0, 1, 2, 3, 4]}, {"start": "12:00", "end": "20:00", "days": [5, 6]}]}
+        tz = ZoneInfo("America/Los_Angeles")
+        at = lambda d, h, m=0: datetime(2026, 12, d, h, m, tzinfo=tz)          # Dec 7 2026 is a Monday
+        self.assertTrue(share.window(data, at(7, 9))["open"])
+        self.assertEqual(share.window(data, at(7, 9))["closes"], at(7, 16).timestamp())
+        self.assertFalse(share.window(data, at(12, 9))["open"])                 # Saturday morning
+        self.assertEqual(share.window(data, at(12, 9))["opens"], at(12, 12).timestamp())
+        self.assertTrue(share.window(data, at(13, 19, 59))["open"])             # Sunday evening
+        self.assertEqual(share.window(data, at(13, 21))["opens"], at(14, 8).timestamp())   # then Monday 08:00
+        self.assertEqual(share.describe_hours(data), "08:00–16:00, Mon–Fri; 12:00–20:00, weekends")
+        # Back-to-back hours count as one stretch, so an approval runs through both.
+        chained = {"away": [{"start": "18:00", "end": "22:00", "days": [0]}, {"start": "22:00", "end": "02:00", "days": [0]}]}
+        self.assertEqual(share.window(chained, at(7, 19))["closes"], at(8, 2).timestamp())
+
+    def test_hours_are_saved_as_a_list_and_checked(self):
+        two = [{"start": "08:00", "end": "16:00", "days": [0, 1, 2, 3, 4]}, {"start": "12:00", "end": "20:00", "days": [5, 6]}]
+        self.assertEqual(self.put(A, away=two)["settings"]["away"], two)
+        self.as_user = A
+        bad = self.client.put("/api/share/settings", json={"away": [{"start": "08:00", "end": "16:00", "days": []}]})
+        self.assertEqual(bad.status_code, 400)
+        self.assertIsNone(self.put(A, any_time=True)["settings"]["away"])
+        db.run("UPDATE share_settings SET data=? WHERE user_id=?", {**share.load(A), "away": two[0]}, A)   # saved before lists
+        self.assertEqual(share.windows(share.load(A)), [two[0]])
+
     async def test_outside_away_hours_requests_are_refused(self):
         connection = await self.paired(both=False)
         now = datetime.now().astimezone()
         start = (now.hour + 2) % 24
-        self.put(A, away={"start": f"{start:02d}:00", "end": f"{(start + 1) % 24:02d}:00", "days": list(range(7))})
+        self.put(A, away=[{"start": f"{start:02d}:00", "end": f"{(start + 1) % 24:02d}:00", "days": list(range(7))}])
         r = await self.gateway("POST", "/share/v1/requests", connection["api_key"], {})
         self.assertEqual(r.status_code, 403)
         self.assertIn("herb's GPU is shared", r.json()["detail"])

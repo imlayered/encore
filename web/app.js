@@ -1906,7 +1906,7 @@ async function shareTab(p) {
   renderShare(p, o);
 }
 function renderShare(p, o) {
-  const st = o.settings, away = st.away || { start: "22:00", end: "08:00", days: [0, 1, 2, 3, 4, 5, 6] };
+  const st = o.settings, away = st.away || [{ start: "22:00", end: "08:00", days: [0, 1, 2, 3, 4, 5, 6] }];
   const net = o.network || {};
   const netText = o.address ? `Buddies reach you at <span class="mono">${esc(o.address)}</span>` :
     net.state === "NeedsLogin" ? `The sharing network needs a sign-in${net.auth_url ? `: <a href="${esc(net.auth_url)}" target="_blank" rel="noopener">open the Tailscale login</a>` : ""}.` :
@@ -1926,8 +1926,9 @@ function renderShare(p, o) {
       ${o.connections.length ? o.connections.map(c => `<label class="share-conn"><input type="checkbox" data-conn="${c.id}" ${st.connections.includes(c.id) ? "checked" : ""}> ${esc(c.name)} <span class="meta mono">${esc(c.base_url || "")}</span></label>`).join("") : `<div class="sub">Add a model connection in Settings → Models first. Claude API connections and buddies' GPUs can't be shared.</div>`}</div>
     <div class="sec"><span class="lbl">Away hours</span><div class="sub">When buddies may ask for your GPU (${esc(o.hours)}, your time zone). ${o.window.open ? (o.window.closes ? `Open now until ${shareWhen(o.window.closes)}.` : "Open now.") : o.window.opens ? `Next from ${shareWhen(o.window.opens)}.` : ""}</div>
       <div class="line preference-line"><span id="shareAnyLabel">Any time</span><button class="switch ${st.away ? "" : "on"}" id="shareAny" role="switch" aria-checked="${!st.away}" aria-labelledby="shareAnyLabel"></button></div>
-      <div id="shareHours" ${st.away ? "" : "hidden"}><div class="row share-hours"><input class="field" type="time" id="shareStart" value="${esc(away.start)}" aria-label="From"><span>to</span><input class="field" type="time" id="shareEnd" value="${esc(away.end)}" aria-label="Until"></div>
-      <div class="seg share-days" id="shareDays">${DAY_NAMES.map((d, i) => `<button type="button" data-day="${i}" class="${away.days.includes(i) ? "on" : ""}">${d}</button>`).join("")}</div></div></div>
+      <div id="shareHours" ${st.away ? "" : "hidden"}>${away.map((w, i) => `<div class="share-window" data-window="${i}"><div class="row share-hours"><input class="field" type="time" data-start value="${esc(w.start)}" aria-label="From"><span>to</span><input class="field" type="time" data-end value="${esc(w.end)}" aria-label="Until">${away.length > 1 ? `<button type="button" class="icon-btn" data-drop title="Remove these hours" aria-label="Remove these hours">${icon("trash")}</button>` : ""}</div>
+      <div class="seg share-days">${DAY_NAMES.map((d, j) => `<button type="button" data-day="${j}" class="${w.days.includes(j) ? "on" : ""}">${d}</button>`).join("")}</div></div>`).join("")}
+      <button type="button" class="btn ghost sm" id="shareAddHours">${icon("plus")} Add hours</button></div></div>
     <div class="sec"><div class="line"><div><label for="shareAuto">Approve unanswered requests after</label><div class="sub" style="margin:0">You get a notification for each request. If you don't answer in time, it's approved.</div></div><select class="field preference-select" id="shareAuto">${autoOptions.map(([v, l]) => `<option value="${v}" ${v === st.auto_minutes ? "selected" : ""}>${l}</option>`).join("")}</select></div></div>
     <div class="sec"><span class="lbl">Buddies</span>
       <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sm" id="shareInvite" ${st.enabled ? "" : "disabled title=\"Turn on sharing first\""}>${icon("plus")} Invite a buddy</button><button class="btn ghost sm" id="shareAdd">Add a buddy's invite</button></div>
@@ -1943,10 +1944,13 @@ function renderShare(p, o) {
   $("shareName").onchange = () => save({ name: $("shareName").value.trim() });
   p.querySelectorAll("[data-conn]").forEach(box => box.onchange = () =>
     save({ connections: [...p.querySelectorAll("[data-conn]:checked")].map(b => Number(b.dataset.conn)) }));
-  const awayNow = () => ({ start: $("shareStart").value, end: $("shareEnd").value, days: [...p.querySelectorAll("#shareDays .on")].map(b => Number(b.dataset.day)) });
+  const awayNow = () => [...p.querySelectorAll(".share-window")].map(w => ({ start: w.querySelector("[data-start]").value, end: w.querySelector("[data-end]").value,
+    days: [...w.querySelectorAll(".share-days .on")].map(b => Number(b.dataset.day)) }));
   $("shareAny").onclick = () => st.away ? save({ any_time: true }) : save({ away: awayNow() });
-  $("shareStart").onchange = $("shareEnd").onchange = () => save({ away: awayNow() });
-  p.querySelectorAll("#shareDays button").forEach(b => b.onclick = () => { b.classList.toggle("on"); save({ away: awayNow() }); });
+  p.querySelectorAll(".share-window [data-start], .share-window [data-end]").forEach(input => input.onchange = () => save({ away: awayNow() }));
+  p.querySelectorAll(".share-window .share-days button").forEach(b => b.onclick = () => { b.classList.toggle("on"); save({ away: awayNow() }); });
+  p.querySelectorAll(".share-window [data-drop]").forEach(b => b.onclick = () => { b.closest(".share-window").remove(); save({ away: awayNow() }); });
+  $("shareAddHours").onclick = () => save({ away: [...awayNow(), { start: "12:00", end: "20:00", days: [5, 6] }] });
   $("shareAuto").onchange = () => save({ auto_minutes: Number($("shareAuto").value) });
   p.querySelectorAll("[data-decide]").forEach(b => b.onclick = async () => {
     b.disabled = true;
