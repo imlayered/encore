@@ -2181,6 +2181,7 @@ function generalTab(p) {
     <div class="sec"><div class="line"><label for="defaultModelPref">Default model</label><select class="field preference-select form-model-select" id="defaultModelPref">${modelSelectOptions({ connection_id: S.settings.default_connection_id, model: S.settings.default_model })}</select></div></div>
     <div class="sec"><div class="line"><div><span class="lbl" id="systemTasksPrefLabel">System tasks</span><div class="sub" style="margin:0">Let a model write chat titles and suggestions in the background. When off, chats are named after your first message.</div></div><button class="switch ${S.settings.system_tasks !== false ? "on" : ""}" id="systemTasksPref" role="switch" aria-checked="${S.settings.system_tasks !== false}" aria-labelledby="systemTasksPrefLabel"></button></div></div>
     <div class="sec" id="systemModelSec" ${S.settings.system_tasks === false ? "hidden" : ""}><div class="line"><div><label for="systemModelPref">System model</label><div class="sub" style="margin:0">Writes chat titles and suggestions</div></div><select class="field preference-select form-model-select" id="systemModelPref"></select></div></div>
+    <div class="sec"><div class="line"><div><label for="helperModelPref">Helper model</label><div class="sub" style="margin:0">Runs the helpers coding agents start to read and search. Falls back to the session's model when it can't be reached.</div></div><select class="field preference-select form-model-select" id="helperModelPref"></select></div></div>
     <div class="sec"><div class="line"><label for="defaultReasoningPref">Default reasoning</label><select class="field preference-select" id="defaultReasoningPref">${REASONING_LEVELS.map((level,i) => `<option value="${level}" ${level === (S.settings.default_reasoning || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></div></div>
     <div class="sec"><span class="lbl">Default tools</span>${[["defaultWebPref","default_web","Search"],["defaultAppsPref","default_apps","Apps"]].map(([id,key,label]) => `<div class="line preference-line"><span id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div>`).join("")}</div>
     ${[["autoScrollPref","auto_scroll","Auto-scroll to new messages"],["suggestionsPref","suggestions_enabled","Personalized suggestions"],["metricsPref","show_metrics","Show system metrics (CPU, RAM, GPU)"]].map(([id,key,label]) => `<div class="sec"><div class="line"><span class="lbl" id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div></div>`).join("")}
@@ -2216,6 +2217,19 @@ function generalTab(p) {
     try { S.settings = await api("/api/settings", { method: "PUT", body: { system_connection_id: connection_id, system_model: model } }); }
     catch (err) { toast(err.message); }
     finally { systemModel.innerHTML = systemOptions(); systemModel.disabled = false; }
+  };
+  // Model for coding agents' helpers; "Same as the session" uses the session's model.
+  const helperModel = $("helperModelPref");
+  const helperOptions = () => `<option value="auto" ${S.settings.helper_connection_id == null ? "selected" : ""}>Same as the session</option>` +
+    modelSelectOptions({ connection_id: S.settings.helper_connection_id, model: S.settings.helper_model }).replace(/^<option value="local"[^]*?<\/option>/, "");
+  helperModel.innerHTML = helperOptions();
+  ensureConnectionModels().then(() => { if (helperModel.isConnected) helperModel.innerHTML = helperOptions(); });
+  helperModel.onchange = async () => {
+    const [connection_id, model] = helperModel.value === "auto" ? [null, ""] : JSON.parse(helperModel.value);
+    helperModel.disabled = true;
+    try { S.settings = await api("/api/settings", { method: "PUT", body: { helper_connection_id: connection_id, helper_model: model } }); }
+    catch (err) { toast(err.message); }
+    finally { helperModel.innerHTML = helperOptions(); helperModel.disabled = false; }
   };
   for (const [id, key] of [["displayNamePref","display_name"],["defaultReasoningPref","default_reasoning"],["timeFormatPref","time_format"],["timezonePref","timezone"]]) {
     const input = $(id);

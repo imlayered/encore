@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -117,6 +118,20 @@ class TrimTests(unittest.TestCase):
         self.assertEqual(h[-1]["tool_call_id"], "c299")      # the latest steps are kept
         calls = {c["id"] for m in h if m.get("tool_calls") for c in m["tool_calls"]}
         self.assertTrue(all(m["tool_call_id"] in calls for m in h if m["role"] == "tool"))
+
+    def test_time_stamp_stays_put_while_one_request_runs(self):
+        # The stamp sits on the request, before all its steps: if it followed the clock, every new minute
+        # would change the start of the conversation and make the server re-read every step after it.
+        from datetime import datetime, timezone
+        from backend import agent, clock
+        h = [{"role": "user", "content": "fix the build"}, {"role": "assistant", "content": "ok"}]
+        sent = datetime(2026, 12, 11, 23, 52, 30, tzinfo=timezone.utc).timestamp()
+        first = agent.with_clock(h, "UTC", sent)
+        with patch.object(clock, "now", return_value=datetime(2026, 12, 11, 23, 58, tzinfo=timezone.utc)):
+            later = agent.with_clock(h, "UTC", sent)
+        self.assertEqual(first, later)
+        self.assertIn("23:52", first[0]["content"])
+        self.assertEqual(h[0]["content"], "fix the build")     # the stored history is left alone
 
 
 if __name__ == "__main__":

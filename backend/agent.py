@@ -120,18 +120,21 @@ TOOL_CALL_TEXT = re.compile(r"<tool_call>.*?(</tool_call>|$)", re.S)
 BOX_MARKERS = re.compile(r"<\|(?:begin|end)_of_box\|>")
 
 
-def with_clock(messages: list, settings: dict | str | None = None) -> list:
-    """The messages to send, with the current time on the newest user message.
+def with_clock(messages: list, settings: dict | str | None = None, at: float | None = None) -> list:
+    """The messages to send, with the time on the newest user message.
 
     The time lives there rather than in the system prompt because the server reuses the processed
     start of a conversation only while it stays byte-identical: a clock at the top changes every
-    minute and forces it to re-read the whole conversation (minutes, on a long chat)."""
+    minute and forces it to re-read the whole conversation (minutes, on a long chat). For the same
+    reason a loop that answers one message in many tool steps passes `at`, the time that message was
+    sent: with the current time instead, every new minute would re-read all the steps after it."""
     out = list(messages)
     for i in range(len(out) - 1, -1, -1):
         m = out[i]
         if m.get("role") != "user":
             continue
-        stamp = f"[Sent {clock.now(settings).strftime('%a %Y-%m-%d %H:%M %Z')}]\n"
+        when = clock.from_ts(at, settings) if at is not None else clock.now(settings)
+        stamp = f"[Sent {when.strftime('%a %Y-%m-%d %H:%M %Z')}]\n"
         content = m.get("content")
         if isinstance(content, str):
             out[i] = {**m, "content": stamp + content}
@@ -439,7 +442,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         tools.append(imagegen.tool_for(images["workflow"]))
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
-    started = time.perf_counter()
+    started, sent = time.perf_counter(), time.time()
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10)) as client:
         # On-demand servers (LM Studio) load the model on first request; show that until output arrives.
@@ -449,7 +452,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         while True:
             offer_tools = tools and calls_used < budget
             _trim_context(history)
-            messages = with_clock(history, settings)
+            messages = with_clock(history, settings, sent)
             if asked and "delegate" in allowed_tool_names:
                 messages = _ask_for_helpers(messages, asked)
             body = {"messages": messages, "stream": True, "temperature": settings.get("temp", 0.7),

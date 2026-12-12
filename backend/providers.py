@@ -172,6 +172,19 @@ def system_connection(user_id, fallback_connection_id):
     return get(fallback_connection_id, user_id, background_model(fallback_connection_id, user_id))
 
 
+def helper_connection(user_id):
+    """Connection and model for coding agents' helpers when the user chose one, else None (use the session's)."""
+    row = db.one("SELECT data FROM user_settings WHERE user_id=?", user_id)
+    data = row["data"] if row else {}
+    cid, model = data.get("helper_connection_id"), data.get("helper_model")
+    if cid is None or not model:
+        return None
+    try:
+        return get(cid, user_id, model)
+    except ValueError:
+        return None  # chosen connection was removed
+
+
 def learn_context(connection, error) -> int | None:
     """Remember the context size a model server named in an overflow error; returns it, or None if it named none."""
     found = CONTEXT_IN_ERROR.search(str(error))

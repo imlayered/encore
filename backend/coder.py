@@ -550,7 +550,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     calls_used, tokens, gen_s, overflow_retries, shrink = 0, 0, 0.0, 0, 1
     tool_budget = limits.get()["coding"]
     started = time.perf_counter()
-    repeats, looping = {}, False
+    repeats, looping, sent = {}, False, time.time()
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
         while True:
             apps = app_tools(opts)
@@ -559,7 +559,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             # Asked every round (it's cached): some servers only report it once the first request has loaded the model.
             limit = await providers.loaded_context(client, connection) if connection else None
             _trim(s["history"], _budget(limit, shrink, system, tools, connection and connection["model"]))
-            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"], clock.for_user(s["user_id"])), "stream": True, "temperature": 0.3,
+            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"], clock.for_user(s["user_id"]), sent), "stream": True, "temperature": 0.3,
                     "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
             if calls_used < tool_budget:
@@ -819,7 +819,13 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
     step.update(steps=[], calls=0)
     connection = None
     try:
-        connection = providers.get(opts.get("connection_id"), s["user_id"], opts.get("model"))
+        session_connection = providers.get(opts.get("connection_id"), s["user_id"], opts.get("model"))
+        # The user may run helpers on another model (say, a second machine); if it can't answer, they fall
+        # back to the session's model.
+        chosen = providers.helper_connection(s["user_id"])
+        connection = chosen or session_connection
+        can_fall_back = chosen is not None and not (
+            session_connection and (chosen["id"], chosen["model"]) == (session_connection["id"], session_connection["model"]))
         device = db.one("SELECT * FROM devices WHERE id=?", s["device_id"])
         if not device:
             raise RuntimeError("This session's device was removed.")
@@ -828,6 +834,7 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
         tools = helper_tool_specs(bool(opts.get("web")))
         names = {t["function"]["name"] for t in tools}
         history = [{"role": "user", "content": task}]
+        sent = time.time()
         affinity = f"code:{s['id']}:{step['id']}"
         report = ""
         async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
@@ -835,7 +842,7 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
             while True:
                 limit = await providers.loaded_context(client, connection) if connection else None
                 _trim(history, _budget(limit, shrink, system, tools, model_name))
-                body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history, clock.for_user(s["user_id"])), "stream": True,
+                body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history, clock.for_user(s["user_id"]), sent), "stream": True,
                         "temperature": 0.3, "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                         "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
                 if step["calls"] < HELPER_TOOL_BUDGET:
@@ -863,13 +870,23 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
                             fn = tc.get("function") or {}
                             c["function"]["name"] += fn.get("name") or ""
                             c["function"]["arguments"] += fn.get("arguments") or ""
-                except RuntimeError as exc:
-                    if retries < 3 and not text and not calls and agent.CONTEXT_OVERFLOW.search(str(exc)):
+                except (RuntimeError, httpx.TransportError) as exc:
+                    overflow = isinstance(exc, RuntimeError) and agent.CONTEXT_OVERFLOW.search(str(exc))
+                    if retries < 3 and not text and not calls and overflow:
                         # The size estimate was off: retry at the size the server named, else with half the history.
                         new_limit = providers.learn_context(connection, exc)
                         if not new_limit or new_limit == limit:
                             shrink *= 2
                         retries += 1
+                        continue
+                    if can_fall_back and not text and not calls and not overflow:
+                        # The helper model is down or unreachable (a laptop asleep, a server stopped): carry on
+                        # with the session's model.
+                        logging.info("helper model %s failed (%s); using the session's model", model_name, exc)
+                        connection, can_fall_back = session_connection, False
+                        model_name = connection["model"] if connection else None
+                        system = helper_prompt(s, device, opts.get("snapshot"), model_name)
+                        shrink, retries = 1, 0
                         continue
                     raise
                 text = agent.TOOL_CALL_TEXT.sub("", agent.BOX_MARKERS.sub("", text))

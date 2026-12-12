@@ -177,6 +177,8 @@ def put_settings(data: dict, u=Depends(current_user)):
     clean.update(_default_model_fields(data, u["id"]), onboarded=bool(data.get("onboarded")))
     system = _default_model_fields({"default_connection_id": data.get("system_connection_id"), "default_model": data.get("system_model")}, u["id"])
     clean.update(system_connection_id=system["default_connection_id"], system_model=system["default_model"])
+    helper = _default_model_fields({"default_connection_id": data.get("helper_connection_id"), "default_model": data.get("helper_model")}, u["id"])
+    clean.update(helper_connection_id=helper["default_connection_id"], helper_model=helper["default_model"])
     db.run("INSERT INTO user_settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
            u["id"], clean)
     if (timezone or "") != (previous.get("timezone") or ""):
