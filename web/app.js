@@ -474,6 +474,7 @@ async function route() {
   if ((m = h.match(/^task\/(\d+)$/))) return showTask(+m[1]);
   if (h === "scheduled") return showSchedules();
   if (h === "agents") return showAgents();
+  if (h === "share") { history.replaceState(null, "", location.pathname); openSettingsTab("share"); return openChat(null); }
   if ((m = h.match(/^code\/(.+)$/))) return showCodeSession(m[1]);
   if ((m = h.match(/^c\/(.+)$/))) return openChat(m[1]);
   return openChat(null);
@@ -1884,6 +1885,124 @@ function showTab(tab) {
   if (tab === "account") return accountTab(p);
   if (tab === "about") return aboutTab(p);
   if (tab === "models") return modelsTab(p);
+  if (tab === "share") return shareTab(p);
+}
+function openSettingsTab(tab) { modal.classList.add("show"); showTab(tab); }
+
+// =====================================================================
+//  Settings → Sharing: lend your GPU to buddies and borrow theirs
+// =====================================================================
+const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const shareWhen = ts => new Date(ts * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+function shareLeaseText(lease, pending) {
+  if (lease) return `Approved until ${shareWhen(lease.expires)}`;
+  if (pending) return pending.decide_by ? `Asked · approves itself at ${shareWhen(pending.decide_by)}` : "Asked · waiting for an answer";
+  return "No access right now";
+}
+async function shareTab(p) {
+  p.innerHTML = `<div class="empty-note"><span class="spin"></span></div>`;
+  let o;
+  try { o = await api("/api/share"); } catch (e) { p.innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  renderShare(p, o);
+}
+function renderShare(p, o) {
+  const st = o.settings, away = st.away || { start: "22:00", end: "08:00", days: [0, 1, 2, 3, 4, 5, 6] };
+  const net = o.network || {};
+  const netText = o.address ? `Buddies reach you at <span class="mono">${esc(o.address)}</span>` :
+    net.state === "NeedsLogin" ? `The sharing network needs a sign-in${net.auth_url ? `: <a href="${esc(net.auth_url)}" target="_blank" rel="noopener">open the Tailscale login</a>` : ""}.` :
+    net.state === "none" ? "The sharing network isn't set up. Start encore's Tailscale sidecar (see the README), or enter an address buddies can reach below." :
+    `The sharing network is ${esc(String(net.state || "starting").toLowerCase())}.`;
+  const autoOptions = [[0, "Never"], [2, "2 minutes"], [5, "5 minutes"], [10, "10 minutes"], [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"]];
+  if (!autoOptions.some(([v]) => v === st.auto_minutes)) autoOptions.push([st.auto_minutes, `${st.auto_minutes} minutes`]);
+  p.innerHTML = `
+    <div class="sec"><div class="line"><div><span class="lbl" id="shareOnLabel">Share my GPU with buddies</span><div class="sub" style="margin:0">Buddies ask before using it and only get the chat API for the models you pick. They can't see your chats, files, devices or coding agents, and encore keeps none of their prompts.</div></div><button class="switch ${st.enabled ? "on" : ""}" id="shareOn" role="switch" aria-checked="${st.enabled}" aria-labelledby="shareOnLabel"></button></div></div>
+    ${o.pending.length ? `<div class="sec"><span class="lbl">Requests</span>${o.pending.map(r => `<div class="card share-req"><div class="line"><div><strong>${esc(r.buddy)}</strong> wants to use your GPU for ${r.hours} h<div class="meta">${r.decide_by ? `Approves itself at ${shareWhen(r.decide_by)} unless you deny it` : "Waiting for you"}</div></div><div class="row" style="gap:6px"><button class="pill primary" data-decide="${r.id}" data-approve="1">Approve</button><button class="pill" data-decide="${r.id}" data-approve="0">Deny</button></div></div></div>`).join("")}</div>` : ""}
+    <div class="sec"><span class="lbl">Network</span><div class="sub">${netText}</div>
+      ${o.gateway ? "" : `<div class="sub err">The sharing gateway isn't running on this server (set ENCORE_SHARE_PORT), so buddies can't reach your GPU yet.</div>`}
+      <label for="shareUrl" class="sub" style="display:block;margin:8px 0 4px">Address buddies reach you at <span class="faint">optional, overrides the network's</span></label>
+      <input class="field mono" id="shareUrl" placeholder="${esc(o.address && !st.url ? o.address : "http://encore-share.your-tailnet.ts.net")}" value="${esc(st.url || "")}" spellcheck="false" autocomplete="off"></div>
+    <div class="sec"><label for="shareName">Name buddies see</label><input class="field" id="shareName" maxlength="40" placeholder="${esc(st.name_shown)}" value="${esc(st.name || "")}"></div>
+    <div class="sec"><span class="lbl">Models to share</span><div class="sub">Each connection's models are listed for your buddies automatically.</div>
+      ${o.connections.length ? o.connections.map(c => `<label class="share-conn"><input type="checkbox" data-conn="${c.id}" ${st.connections.includes(c.id) ? "checked" : ""}> ${esc(c.name)} <span class="meta mono">${esc(c.base_url || "")}</span></label>`).join("") : `<div class="sub">Add a model connection in Settings → Models first. Claude API connections and buddies' GPUs can't be shared.</div>`}</div>
+    <div class="sec"><span class="lbl">Away hours</span><div class="sub">When buddies may ask for your GPU (${esc(o.hours)}, your time zone). ${o.window.open ? (o.window.closes ? `Open now until ${shareWhen(o.window.closes)}.` : "Open now.") : o.window.opens ? `Next from ${shareWhen(o.window.opens)}.` : ""}</div>
+      <div class="line preference-line"><span id="shareAnyLabel">Any time</span><button class="switch ${st.away ? "" : "on"}" id="shareAny" role="switch" aria-checked="${!st.away}" aria-labelledby="shareAnyLabel"></button></div>
+      <div id="shareHours" ${st.away ? "" : "hidden"}><div class="row share-hours"><input class="field" type="time" id="shareStart" value="${esc(away.start)}" aria-label="From"><span>to</span><input class="field" type="time" id="shareEnd" value="${esc(away.end)}" aria-label="Until"></div>
+      <div class="seg share-days" id="shareDays">${DAY_NAMES.map((d, i) => `<button type="button" data-day="${i}" class="${away.days.includes(i) ? "on" : ""}">${d}</button>`).join("")}</div></div></div>
+    <div class="sec"><div class="line"><div><label for="shareAuto">Approve unanswered requests after</label><div class="sub" style="margin:0">You get a notification for each request. If you don't answer in time, it's approved.</div></div><select class="field preference-select" id="shareAuto">${autoOptions.map(([v, l]) => `<option value="${v}" ${v === st.auto_minutes ? "selected" : ""}>${l}</option>`).join("")}</select></div></div>
+    <div class="sec"><span class="lbl">Buddies</span>
+      <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sm" id="shareInvite" ${st.enabled ? "" : "disabled title=\"Turn on sharing first\""}>${icon("plus")} Invite a buddy</button><button class="btn ghost sm" id="shareAdd">Add a buddy's invite</button></div>
+      <div id="shareInviteOut"></div>
+      <div id="sharePair" hidden><textarea class="field mono" id="sharePairText" rows="3" placeholder="Paste the encore-buddy:… invite your buddy sent you"></textarea><div class="row" style="gap:8px;margin-top:8px"><button class="btn sm" id="sharePairGo">Add buddy</button></div><div class="err" id="sharePairErr"></div></div>
+      <div id="shareBuddies">${o.buddies.length ? "" : `<div class="sub" style="margin-top:12px">No buddies yet. Send someone an invite, or paste theirs.</div>`}</div></div>`;
+  const save = async changes => {
+    try { renderShare(p, await api("/api/share/settings", { method: "PUT", body: changes })); }
+    catch (e) { toast(e.message); shareTab(p); }
+  };
+  $("shareOn").onclick = () => save({ enabled: !st.enabled });
+  $("shareUrl").onchange = () => save({ url: $("shareUrl").value.trim() });
+  $("shareName").onchange = () => save({ name: $("shareName").value.trim() });
+  p.querySelectorAll("[data-conn]").forEach(box => box.onchange = () =>
+    save({ connections: [...p.querySelectorAll("[data-conn]:checked")].map(b => Number(b.dataset.conn)) }));
+  const awayNow = () => ({ start: $("shareStart").value, end: $("shareEnd").value, days: [...p.querySelectorAll("#shareDays .on")].map(b => Number(b.dataset.day)) });
+  $("shareAny").onclick = () => st.away ? save({ any_time: true }) : save({ away: awayNow() });
+  $("shareStart").onchange = $("shareEnd").onchange = () => save({ away: awayNow() });
+  p.querySelectorAll("#shareDays button").forEach(b => b.onclick = () => { b.classList.toggle("on"); save({ away: awayNow() }); });
+  $("shareAuto").onchange = () => save({ auto_minutes: Number($("shareAuto").value) });
+  p.querySelectorAll("[data-decide]").forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try { await api(`/api/share/requests/${b.dataset.decide}/decide`, { body: { approve: b.dataset.approve === "1" } }); }
+    catch (e) { toast(e.message); }
+    shareTab(p); health();
+  });
+  $("shareInvite").onclick = async () => {
+    const out = $("shareInviteOut");
+    try {
+      const { invite, expires } = await api("/api/share/invites", { body: {} });
+      out.innerHTML = `<div class="card share-invite"><div class="sub">Send this to your buddy. It works once, until ${new Date(expires * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}. Anyone holding it can pair with you, so send it privately.</div><div class="cmd-row"><input class="field mono" readonly value="${esc(invite)}"><button class="btn ghost sm" type="button" id="shareCopy">${icon("copy")} Copy</button></div></div>`;
+      $("shareCopy").onclick = () => copyCommand($("shareCopy"), invite, "Copied");
+    } catch (e) { out.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  };
+  $("shareAdd").onclick = () => { $("sharePair").hidden = !$("sharePair").hidden; $("sharePairText").focus(); };
+  $("sharePairGo").onclick = async () => {
+    const btn = $("sharePairGo"); btn.disabled = true; $("sharePairErr").textContent = "";
+    try {
+      const { connection, overview } = await api("/api/share/pair", { body: { invite: $("sharePairText").value.trim() } });
+      toast(`Added ${connection.name}. Its models are in your model picker.`);
+      S.connections = await api("/api/model-connections").catch(() => S.connections);
+      renderShare(p, overview);
+    } catch (e) { $("sharePairErr").textContent = e.message; btn.disabled = false; }
+  };
+  const list = $("shareBuddies");
+  o.buddies.forEach(b => {
+    const el = document.createElement("div"); el.className = "card share-buddy";
+    const mine = b.theirs_on_mine, theirs = b.mine_on_theirs;
+    el.innerHTML = `<div class="line"><strong>${esc(b.name)}</strong><button class="icon-btn" data-remove title="Remove buddy" aria-label="Remove buddy">${icon("trash")}</button></div>
+      ${mine ? `<div class="line share-dir"><div><div>Uses your GPU</div><div class="meta">${esc(shareLeaseText(mine.lease, mine.pending))}${mine.tokens ? ` · ${mine.tokens.toLocaleString()} tokens so far` : ""}${mine.last_used ? ` · last ${shareWhen(mine.last_used)}` : ""}</div></div>${mine.lease ? `<button class="pill" data-end="${mine.lease.id}">End access</button>` : ""}</div>` : ""}
+      ${theirs ? `<div class="line share-dir"><div><div>You can use their GPU <span class="meta">(${esc(theirs.name)} in your model picker)</span></div><div class="meta" data-their-status><span class="spin"></span></div></div><button class="pill" data-ask hidden>Ask for 2 h</button></div>` : `<div class="meta share-dir">They haven't shared their GPU with you.</div>`}`;
+    list.appendChild(el);
+    el.querySelector("[data-remove]").onclick = async () => {
+      if (!(await confirmAction(`Remove ${b.name}? Neither of you will be able to use the other's GPU until you pair again.`))) return;
+      try { renderShare(p, await api(`/api/share/buddies/${encodeURIComponent(b.peer)}`, { method: "DELETE" })); S.connections = await api("/api/model-connections").catch(() => S.connections); }
+      catch (e) { toast(e.message); }
+    };
+    el.querySelector("[data-end]")?.addEventListener("click", async () => {
+      try { await api(`/api/share/leases/${mine.lease.id}/end`, { body: {} }); } catch (e) { toast(e.message); }
+      shareTab(p);
+    });
+    if (!theirs) return;
+    const statusEl = el.querySelector("[data-their-status]"), ask = el.querySelector("[data-ask]");
+    const show = s => {
+      statusEl.textContent = !s.enabled ? `${s.name} has paused sharing` :
+        `${s.open ? "Open now" : "Closed now"} · shared ${s.hours} (${s.timezone})${s.lease || s.pending ? " · " + shareLeaseText(s.lease, s.pending) : ""}`;
+      ask.hidden = !(s.open && !s.lease && !s.pending);
+    };
+    api(`/api/share/buddies/${encodeURIComponent(b.peer)}/status`).then(show).catch(e => { statusEl.textContent = e.message; });
+    ask.onclick = async () => {
+      ask.disabled = true;
+      try { show(await api(`/api/share/buddies/${encodeURIComponent(b.peer)}/request`, { body: { hours: 2 } })); toast(`Asked ${b.name}`); }
+      catch (e) { toast(e.message); ask.disabled = false; }
+    };
+  });
 }
 
 // Settings → Models → Image generation: a ComfyUI address and the workflow to run there.
@@ -2588,6 +2707,15 @@ async function health() {
   }
   if (S.view === "scheduled") refreshReminders();
   S.unseen = h.unseen_tasks;
+  if (h.share_pending > (S.sharePending || 0)) {
+    const msg = "A buddy wants to use your GPU";
+    toast(msg + " — click to answer", () => openSettingsTab("share"));
+    if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
+      const n = new Notification("encore", { body: msg }); n.onclick = () => { focus(); openSettingsTab("share"); };
+    }
+    if (modal.classList.contains("show") && curTab === "share") showTab("share");
+  }
+  S.sharePending = h.share_pending || 0;
   codeHealth(h.code || {});
   if (!S.controller) loadSuggestions();
   if (!S.renamingId && document.activeElement?.id !== "filter") await loadChats().catch(() => {});

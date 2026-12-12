@@ -952,3 +952,13 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .img-file .field { min-width: 0; width: 100%; }
 #comfyStatus.bad { color: var(--red, #e5484d); }
 @media(max-width:600px) { .img-file { grid-template-columns: 1fr; gap: 4px; } }
+
+/* Settings → Sharing */
+.share-conn { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-weight: 400; }
+.share-conn .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-hours { gap: 8px; align-items: center; margin: 8px 0; }
+.share-hours .field { width: auto; padding: 8px 10px; }
+.share-days { margin-top: 4px; flex-wrap: wrap; }
+.share-buddy .share-dir { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); align-items: flex-start; }
+.share-invite, .share-req { margin-top: 10px; }
+.share-invite .field { font-size: 12px; }

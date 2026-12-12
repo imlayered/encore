@@ -11,3 +11,38 @@ encore can do coding tasks on your other devices (laptop, server, raspberry pi, 
 open **Coding agents → Add a device** in the dashboard and run the one-line command it gives you on
 the device. the agent is a single python file with no dependencies; the model keeps running on the
 encore server. see [agent/README.md](agent/README.md) for details.
+
+## sharing your gpu with buddies
+
+encore can lend your model servers to friends who also run encore, and borrow theirs. open
+**Settings → Sharing**, turn it on, pick the connections to share, and set your away hours (when buddies
+may ask). each time a buddy wants your GPU you get a notification to approve or deny. if you don't answer
+in time it's approved by itself, until your away hours end at the latest.
+
+what a buddy gets: the OpenAI chat API for the models you picked, and nothing else. that's served on its
+own port, apart from encore's app, so they can't reach your chats, files, devices or coding agents. encore
+doesn't keep their prompts or replies, only who used it, when and how many tokens. each side keeps the
+other's key secret (hashed on your side, encrypted on theirs). their prompts do run on your machine, and
+yours on theirs, so share with people you trust. a model on someone else's server is also what drives
+your coding agent when you pick it, so keep an approval mode on for those sessions.
+
+**the network.** docker compose comes with an optional Tailscale sidecar, `encore-share`. it's a
+separate Tailscale node that only serves encore's sharing gateway, apart from any Tailscale already on
+your machine. encore reaches buddies through it.
+
+1. make an auth key in the Tailscale admin console (Settings → Keys). you can use your own tailnet, or
+   a separate one just for sharing.
+2. put it in a `.env` file next to `docker-compose.yml`: `TS_AUTHKEY=tskey-auth-…`
+3. start it: `docker compose --profile share up -d`
+4. share the `encore-share` machine with each buddy (Tailscale admin console → Machines → `encore-share`
+   → Share). they accept it, and share their `encore-share` with you the same way. a shared machine
+   only gives access to that one machine, not to the rest of either tailnet.
+5. in **Settings → Sharing**, **Invite a buddy** and send them the invite. they paste it under **Add a
+   buddy's invite**. if they share too, you get theirs at the same time. your buddy's models then show
+   up in your model picker, like any other connection.
+
+on a tailnet of your own, you can keep the sidecar from reaching your other machines with an ACL. tag
+it (`TS_EXTRA_ARGS=--advertise-tags=tag:encore-share`), and only allow traffic *to* it. a group can also
+run one tailnet or a Headscale server for everyone's sidecars (`TS_EXTRA_ARGS=--login-server=https://…`).
+without the sidecar, set the address buddies reach you at in Settings → Sharing, and set
+`ENCORE_SHARE_PORT` (outside docker compose) to run the gateway.
