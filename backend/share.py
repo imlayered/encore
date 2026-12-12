@@ -9,10 +9,11 @@ Pairing: you make an invite (your gateway's address plus a one-time code) and se
 Their encore redeems it at your gateway for a key, kept hashed here and encrypted there, and adds your
 GPU to their model connections. If they share too, their invite rides along and you get theirs.
 
-Using it: a buddy needs an approved request. Requests only open within your away hours. You get a
-notification (ntfy, and in the app) to approve or deny, and when you don't answer within your
-auto-approve time the request is approved by itself. An approval lasts the hours asked for, at most
-until your away hours end.
+Using it: a buddy needs an approved request, which they can ask for at any time. You get a
+notification (ntfy, and in the app) to approve or deny. During your away hours an unanswered request
+is approved by itself after a short wait (30 seconds unless you choose otherwise); outside them it
+waits for you, unless you set a (longer) wait for those too. An approval made in away hours lasts
+the hours asked for, at most until they end.
 
 The network is up to you: the gateway URL can be anything your buddies can reach. docker-compose has
 an optional Tailscale sidecar (profile "share") that puts only the gateway on a tailnet, apart from
@@ -52,7 +53,10 @@ DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 MESSAGE_KEYS = {"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content"}
 ROLES = {"system", "user", "assistant", "tool"}
 
-DEFAULTS = {"enabled": False, "name": "", "connections": [], "away": None, "auto_minutes": 10, "url": ""}
+# auto_seconds: wait before an unanswered request is approved during away hours; outside_seconds: outside
+# them. 0 = never (the owner answers).
+DEFAULTS = {"enabled": False, "name": "", "connections": [], "away": None, "auto_seconds": 30, "outside_seconds": 0, "url": ""}
+MAX_WAIT = 24 * 3600
 
 _models_cache: dict[int, tuple[float, dict]] = {}
 _streams: dict[int, int] = {}
@@ -73,7 +77,11 @@ def _hash(secret: str) -> str:
 # ---------------------------------------------------------------------------------------- settings
 def load(user_id: int) -> dict:
     row = db.one("SELECT data FROM share_settings WHERE user_id=?", user_id)
-    data = {**DEFAULTS, **(row["data"] if row else {})}
+    stored = row["data"] if row else {}
+    data = {**DEFAULTS, **stored}
+    old = data.pop("auto_minutes", None)
+    if "auto_seconds" not in stored and isinstance(old, int) and old != 10:   # 10 minutes was the old default
+        data["auto_seconds"] = old * 60
     if not data.get("peer"):
         data["peer"] = secrets.token_urlsafe(18)
         _store(user_id, data)
@@ -109,11 +117,12 @@ def save(user_id: int, changes: dict) -> dict:
             if not isinstance(away, list) or not away or len(away) > MAX_WINDOWS:
                 raise ShareError(400, f"Add between 1 and {MAX_WINDOWS} sets of hours, or share at any time")
             data["away"] = [_window_setting(w) for w in away]
-    if "auto_minutes" in changes:
-        try:
-            data["auto_minutes"] = max(0, min(24 * 60, int(changes["auto_minutes"])))
-        except (TypeError, ValueError):
-            raise ShareError(400, "Auto-approve must be a number of minutes") from None
+    for key in ("auto_seconds", "outside_seconds"):
+        if key in changes:
+            try:
+                data[key] = max(0, min(MAX_WAIT, int(changes[key])))
+            except (TypeError, ValueError):
+                raise ShareError(400, "Auto-approve must be a number of seconds") from None
     if "url" in changes:
         url = str(changes["url"] or "").strip().rstrip("/")
         if url:
@@ -220,17 +229,32 @@ def _hhmm(ts: float, user_id: int) -> str:
 
 
 # ------------------------------------------------------------------------------------- requests
+def _auto_delay(data: dict, user_id: int) -> int | None:
+    """Seconds before a request made now is approved by itself, or None when it waits for the owner."""
+    away = window(data, settings=_settings_tz(user_id))["open"]
+    return (data["auto_seconds"] if away else data["outside_seconds"]) or None
+
+
 def _settle(req: dict, data: dict, user_id: int) -> dict:
-    """Approve a pending request whose owner didn't answer in time; expire leftovers."""
+    """Approve a pending request whose owner didn't answer in time.
+
+    A request made outside away hours gets the quick away-hours wait once they begin.
+    """
+    if req["status"] != "pending":
+        return req
     now = time.time()
-    if req["status"] == "pending" and req.get("decide_by") and req["decide_by"] <= now:
-        win = window(data, settings=_settings_tz(user_id))
-        if win["open"]:
+    away = window(data, settings=_settings_tz(user_id))["open"]
+    decide_by = req.get("decide_by")
+    if away and data["auto_seconds"] and (not decide_by or decide_by > now + data["auto_seconds"]):
+        decide_by = now + data["auto_seconds"]
+        db.run("UPDATE share_requests SET decide_by=? WHERE id=?", decide_by, req["id"])
+    if decide_by and decide_by <= now:
+        if away or data["outside_seconds"]:
             _decide(req, True, "auto")
         else:
-            db.run("UPDATE share_requests SET status='expired', decided=? WHERE id=?", now, req["id"])
-        req = db.one("SELECT * FROM share_requests WHERE id=?", req["id"])
-    return req
+            decide_by = None   # its away hours ended before the wait did: it waits for the owner now
+            db.run("UPDATE share_requests SET decide_by=NULL WHERE id=?", req["id"])
+    return db.one("SELECT * FROM share_requests WHERE id=?", req["id"])
 
 
 def _lease_end(hours: float, data: dict, user_id: int) -> float:
@@ -291,14 +315,9 @@ def _current(buddy: dict) -> tuple[dict | None, dict | None]:
     return lease, pending
 
 
-def _check_open(buddy: dict, data: dict):
-    owner = buddy["user_id"]
+def _check_enabled(buddy: dict, data: dict):
     if not data["enabled"]:
-        raise ShareError(503, f"{display_name(owner, data)} has paused sharing their GPU.")
-    win = window(data, settings=_settings_tz(owner))
-    if not win["open"]:
-        when = f" Next from {_hhmm(win['opens'], owner)} ({_zone_label(owner)})." if win["opens"] else ""
-        raise ShareError(403, f"{display_name(owner, data)}'s GPU is shared {describe_hours(data)}.{when}")
+        raise ShareError(503, f"{display_name(buddy['user_id'], data)} has paused sharing their GPU.")
 
 
 def _zone_label(user_id):
@@ -307,13 +326,14 @@ def _zone_label(user_id):
 
 def request_access(buddy: dict, hours: float = DEFAULT_HOURS) -> dict:
     data = load(buddy["user_id"])
-    _check_open(buddy, data)
+    _check_enabled(buddy, data)
     lease, pending = _current(buddy)
     if lease or pending:
         return lease or pending
     hours = max(0.25, min(MAX_HOURS, float(hours or DEFAULT_HOURS)))
     token = secrets.token_urlsafe(24)
-    decide_by = time.time() + data["auto_minutes"] * 60 if data["auto_minutes"] > 0 else None
+    delay = _auto_delay(data, buddy["user_id"])
+    decide_by = time.time() + delay if delay else None
     rid = db.run("INSERT INTO share_requests(buddy_id,user_id,status,hours,created,decide_by,token_hash) VALUES(?,?,?,?,?,?,?)",
                  buddy["id"], buddy["user_id"], "pending", hours, time.time(), decide_by, _hash(token))
     req = db.one("SELECT * FROM share_requests WHERE id=?", rid)
@@ -334,6 +354,8 @@ async def _notify_owner(req: dict, buddy: dict, token: str):
         body = f"{buddy['name']} wants to use your GPU for {req['hours']:g} h."
         if req.get("decide_by"):
             body += f" It's approved by itself at {_hhmm(req['decide_by'], owner)} unless you deny it."
+        else:
+            body += " It's outside your away hours, so it waits for your answer."
         actions = []
         base = (config.get("base_url") or "").rstrip("/")
         if base:
@@ -359,7 +381,7 @@ def status_for(buddy: dict) -> dict:
     win = window(data, settings=_settings_tz(owner))
     return {"name": display_name(owner, data), "enabled": data["enabled"], "open": data["enabled"] and win["open"],
             "hours": describe_hours(data), "timezone": _zone_label(owner), "closes": win["closes"], "opens": win["opens"],
-            "auto_minutes": data["auto_minutes"], "lease": _public_request(lease), "pending": _public_request(pending)}
+            "auto_seconds": _auto_delay(data, owner), "lease": _public_request(lease), "pending": _public_request(pending)}
 
 
 # ---------------------------------------------------------------------------------------- invites
@@ -742,7 +764,7 @@ async def gw_chat(request: Request):
     body = await _body(request)
     owner = buddy["user_id"]
     data = load(owner)
-    _check_open(buddy, data)
+    _check_enabled(buddy, data)
     if body.get("stream") is not True:
         raise ShareError(400, "Only streaming requests are supported")
     model = body.get("model")
@@ -763,7 +785,8 @@ async def gw_chat(request: Request):
         try:
             if not lease:
                 # Wait for the owner's answer (or the auto-approval), keeping the connection alive meanwhile.
-                deadline = (pending.get("decide_by") or time.time() + WAIT_WITHOUT_AUTO) + 2
+                # Wait for an auto-approval that's due soon; otherwise up to WAIT_WITHOUT_AUTO for the owner.
+                deadline = min((pending.get("decide_by") or float("inf")) + 2, time.time() + WAIT_WITHOUT_AUTO)
                 while True:
                     now_lease, now_pending = _current(buddy)
                     if now_lease:
@@ -771,14 +794,18 @@ async def gw_chat(request: Request):
                     if not now_pending or time.time() > deadline:
                         final = db.one("SELECT status FROM share_requests WHERE id=?", pending["id"])
                         state = final["status"] if final else "expired"
+                        due = now_pending and now_pending.get("decide_by")
                         message = (f"{display_name(owner, data)} denied the request to use their GPU." if state == "denied" else
-                                   f"{display_name(owner, data)} hasn't approved the request to use their GPU yet. Try again later.")
+                                   f"{display_name(owner, data)} hasn't approved the request to use their GPU yet."
+                                   + (f" It's approved by itself at {_hhmm(due, owner)} ({_zone_label(owner)})." if due else " Try again later."))
                         yield _event({"error": {"message": message, "type": "share_error"}})
                         return
                     event = _waiters.setdefault(now_pending["id"], asyncio.Event())
                     yield b": waiting for approval\n\n"
+                    due = now_pending.get("decide_by")
                     try:
-                        await asyncio.wait_for(event.wait(), WAIT_PING)
+                        # Wake right when an auto-approval is due, so a 30-second wait takes 30 seconds.
+                        await asyncio.wait_for(event.wait(), min(WAIT_PING, max(0.2, due - time.time() + 0.05)) if due else WAIT_PING)
                     except asyncio.TimeoutError:
                         pass
             async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:

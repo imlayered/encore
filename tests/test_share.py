@@ -241,17 +241,63 @@ class ShareTest(unittest.IsolatedAsyncioTestCase):
         db.run("UPDATE share_settings SET data=? WHERE user_id=?", {**share.load(A), "away": two[0]}, A)   # saved before lists
         self.assertEqual(share.windows(share.load(A)), [two[0]])
 
-    async def test_outside_away_hours_requests_are_refused(self):
+    def hours_from_now(self, offset):
+        start = (datetime.now().astimezone().hour + offset) % 24
+        return [{"start": f"{start:02d}:00", "end": f"{(start + 1) % 24:02d}:00", "days": list(range(7))}]
+
+    async def test_requests_outside_away_hours_wait_for_the_owner(self):
         connection = await self.paired(both=False)
-        now = datetime.now().astimezone()
-        start = (now.hour + 2) % 24
-        self.put(A, away=[{"start": f"{start:02d}:00", "end": f"{(start + 1) % 24:02d}:00", "days": list(range(7))}])
-        r = await self.gateway("POST", "/share/v1/requests", connection["api_key"], {})
-        self.assertEqual(r.status_code, 403)
-        self.assertIn("herb's GPU is shared", r.json()["detail"])
+        self.put(A, away=self.hours_from_now(2))                                  # away hours are later today
+        status = (await self.gateway("POST", "/share/v1/requests", connection["api_key"], {"hours": 5})).json()
+        self.assertFalse(status["open"])
+        self.assertIsNone(status["auto_seconds"])
+        self.assertIsNone(status["pending"]["decide_by"])                          # no auto-approval
+        req = share.decide(A, status["pending"]["id"], True)
+        self.assertAlmostEqual(req["expires"], time.time() + 5 * 3600, delta=60)  # not cut short: there are no away hours to end
         self.put(A, enabled=False)
         r = await self.gateway("POST", "/share/v1/requests", connection["api_key"], {})
         self.assertEqual((r.status_code, "paused" in r.json()["detail"]), (503, True))
+
+    async def test_outside_away_hours_can_have_their_own_longer_wait(self):
+        connection = await self.paired(both=False)
+        self.put(A, away=self.hours_from_now(2), outside_seconds=900)
+        status = (await self.gateway("POST", "/share/v1/requests", connection["api_key"], {})).json()
+        self.assertEqual(status["auto_seconds"], 900)
+        self.assertAlmostEqual(status["pending"]["decide_by"], time.time() + 900, delta=5)
+
+    async def test_during_away_hours_requests_approve_themselves_after_30_seconds_by_default(self):
+        connection = await self.paired(both=False)
+        self.put(A, away=self.hours_from_now(0))
+        status = (await self.gateway("POST", "/share/v1/requests", connection["api_key"], {})).json()
+        self.assertTrue(status["open"])
+        self.assertEqual(status["auto_seconds"], 30)
+        self.assertAlmostEqual(status["pending"]["decide_by"], time.time() + 30, delta=5)
+
+    async def test_a_request_from_before_away_hours_gets_the_quick_wait_once_they_begin(self):
+        connection = await self.paired(both=False)
+        self.put(A, away=self.hours_from_now(2))
+        status = (await self.gateway("POST", "/share/v1/requests", connection["api_key"], {})).json()
+        self.assertIsNone(status["pending"]["decide_by"])
+        self.put(A, away=self.hours_from_now(0), auto_seconds=10)                 # (as if the clock reached them)
+        status = (await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()
+        self.assertAlmostEqual(status["pending"]["decide_by"], time.time() + 10, delta=5)
+
+    async def test_a_chat_waits_out_the_auto_approval_then_streams(self):
+        connection = await self.paired(both=False)
+        self.put(A, auto_seconds=1)
+        body = {"model": "qwen4", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+        started = time.monotonic()
+        with self.fake_upstream([]), self.models({A: {"qwen4": self.gpu[A]}}):
+            response = await self.gateway("POST", "/v1/chat/completions", connection["api_key"], body)
+        self.assertIn("hi from the GPU", response.text)
+        self.assertLess(time.monotonic() - started, 3)                            # woke when it was due, not on the next 10 s tick
+        self.assertEqual(db.one("SELECT decided_by FROM share_requests")["decided_by"], "auto")
+
+    def test_old_minute_settings_carry_over(self):
+        db.run("INSERT INTO share_settings(user_id,data) VALUES(?,?)", A, {"auto_minutes": 5, "peer": "p" * 20})
+        db.run("INSERT INTO share_settings(user_id,data) VALUES(?,?)", B, {"auto_minutes": 10, "peer": "q" * 20})
+        self.assertEqual((share.load(A)["auto_seconds"], share.load(B)["auto_seconds"]), (300, 30))
+        self.assertNotIn("auto_minutes", share.load(A))
 
     # ------------------------------------------------------------------------------------------ gateway
     async def test_gateway_only_serves_the_chat_api_to_known_keys(self):

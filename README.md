@@ -15,9 +15,11 @@ encore server. see [agent/README.md](agent/README.md) for details.
 ## sharing your gpu with buddies
 
 encore can lend your model servers to friends who also run encore, and borrow theirs. open
-**Settings → Sharing**, turn it on, pick the connections to share, and set your away hours (when buddies
-may ask). each time a buddy wants your GPU you get a notification to approve or deny. if you don't answer
-in time it's approved by itself, until your away hours end at the latest.
+**Settings → Sharing**, turn it on, pick the connections to share, and set your away hours. buddies can
+ask for your GPU at any time, and you get a notification to approve or deny. during your away hours an
+unanswered request is approved by itself after 30 seconds (you can change that, or turn it off). outside
+them it waits for you, unless you give those a wait of their own. an approval made during away hours ends
+when they do.
 
 what a buddy gets: the OpenAI chat API for the models you picked, and nothing else. that's served on its
 own port, apart from encore's app, so they can't reach your chats, files, devices or coding agents. encore

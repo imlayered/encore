@@ -1196,7 +1196,8 @@ class ShareSettingsIn(BaseModel):
     connections: list[int] | None = Field(default=None, max_length=200)
     away: list[ShareAway] | None = Field(default=None, max_length=share.MAX_WINDOWS)
     any_time: bool | None = None
-    auto_minutes: int | None = Field(default=None, ge=0, le=1440)
+    auto_seconds: int | None = Field(default=None, ge=0, le=share.MAX_WAIT)
+    outside_seconds: int | None = Field(default=None, ge=0, le=share.MAX_WAIT)
     url: str | None = Field(default=None, max_length=300)
 
 
