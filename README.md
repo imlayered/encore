@@ -21,6 +21,13 @@ unanswered request is approved by itself after 30 seconds (you can change that, 
 them it waits for you, unless you give those a wait of their own. an approval made during away hours ends
 when they do.
 
+encore can also tell when you've stepped away: pick a computer running the encore agent under **Away from
+your computer**. while a request waits, encore asks it how long since the last keyboard or mouse input (the
+system's own idle timer: windows, macOS, and linux on wayland via idle notifications or on X11/GNOME) and
+how busy its CPU, GPU and disks are. no input for a while, or a locked screen, counts like away hours; a
+busy computer (a game, a render, your own model use) holds automatic approvals until it calms down. it
+never reads what you type, and only checks while a request waits (or while you look at the setting).
+
 what a buddy gets: the OpenAI chat API for the models you picked, and nothing else. that's served on its
 own port, apart from encore's app, so they can't reach your chats, files, devices or coding agents. encore
 doesn't keep their prompts or replies, only who used it, when and how many tokens. each side keeps the

@@ -1202,6 +1202,9 @@ class ShareSettingsIn(BaseModel):
     auto_seconds: int | None = Field(default=None, ge=0, le=share.MAX_WAIT)
     outside_seconds: int | None = Field(default=None, ge=0, le=share.MAX_WAIT)
     url: str | None = Field(default=None, max_length=300)
+    watch_device: int | None = Field(default=None, ge=0)          # 0 = don't watch a computer
+    idle_minutes: int | None = Field(default=None, ge=0, le=share.MAX_IDLE_MINUTES)
+    busy_percent: int | None = Field(default=None, ge=0, le=100)
 
 
 class ShareInviteIn(BaseModel):

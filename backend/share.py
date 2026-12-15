@@ -15,6 +15,12 @@ is approved by itself after a short wait (30 seconds unless you choose otherwise
 waits for you, unless you set a (longer) wait for those too. An approval made in away hours lasts
 the hours asked for, at most until they end.
 
+Away from the computer: the owner can name one of their devices (a computer running the encore agent,
+normally the one with the GPU). encore then asks it, only while a request waits, how long since the
+last keyboard or mouse input and how busy its CPU, GPU and disks are. No input idle for a while (or
+a locked screen) counts like away hours; a busy computer holds every automatic approval until it
+calms down. The owner can still approve by hand at any time.
+
 The network is up to you: the gateway URL can be anything your buddies can reach. docker-compose has
 an optional Tailscale sidecar (profile "share") that puts only the gateway on a tailnet, apart from
 your own Tailscale; encore then reaches buddies through that sidecar's proxy (ENCORE_SHARE_PROXY).
@@ -35,7 +41,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import agent, clock, db, notifications, provider_keys, providers
+from . import agent, clock, db, devices, notifications, provider_keys, providers
 
 INVITE_TTL = 7 * 86400
 DEFAULT_HOURS = 2.0
@@ -55,8 +61,17 @@ ROLES = {"system", "user", "assistant", "tool"}
 
 # auto_seconds: wait before an unanswered request is approved during away hours; outside_seconds: outside
 # them. 0 = never (the owner answers).
-DEFAULTS = {"enabled": False, "name": "", "connections": [], "away": None, "auto_seconds": 30, "outside_seconds": 0, "url": ""}
+# watch_device: the device asked whether you're at the computer (None = don't ask); idle_minutes: no input
+# for this long counts as away (0 = don't use it); busy_percent: CPU, GPU or disk use at or above this holds
+# automatic approvals (0 = don't check).
+DEFAULTS = {"enabled": False, "name": "", "connections": [], "away": None, "auto_seconds": 30, "outside_seconds": 0, "url": "",
+            "watch_device": None, "idle_minutes": 10, "busy_percent": 50}
 MAX_WAIT = 24 * 3600
+MAX_IDLE_MINUTES = 240
+PRESENCE_TTL = 20          # a reading is reused this long
+PRESENCE_FRESH = 45        # an automatic approval needs a reading at most this old
+PRESENCE_TIMEOUT = 12      # the device samples for ~2 s
+BUSY_RETRY = 60            # a busy computer is asked again this much later
 
 _models_cache: dict[int, tuple[float, dict]] = {}
 _streams: dict[int, int] = {}
@@ -117,6 +132,18 @@ def save(user_id: int, changes: dict) -> dict:
             if not isinstance(away, list) or not away or len(away) > MAX_WINDOWS:
                 raise ShareError(400, f"Add between 1 and {MAX_WINDOWS} sets of hours, or share at any time")
             data["away"] = [_window_setting(w) for w in away]
+    if "watch_device" in changes:
+        device = changes["watch_device"] or None
+        if device is not None and not db.one("SELECT id FROM devices WHERE id=? AND user_id=?", device, user_id):
+            raise ShareError(400, "Choose one of your devices")
+        data["watch_device"] = device
+        _presence.pop(user_id, None)
+    for key, top in (("idle_minutes", MAX_IDLE_MINUTES), ("busy_percent", 100)):
+        if key in changes:
+            try:
+                data[key] = max(0, min(top, int(changes[key])))
+            except (TypeError, ValueError):
+                raise ShareError(400, "Use a whole number") from None
     for key in ("auto_seconds", "outside_seconds"):
         if key in changes:
             try:
@@ -228,29 +255,164 @@ def _hhmm(ts: float, user_id: int) -> str:
     return clock.from_ts(ts, _settings_tz(user_id)).strftime("%a %H:%M")
 
 
+# ------------------------------------------------------------------------------------- presence
+_presence: dict[int, dict] = {}            # user id -> latest reading from their watched device
+_presence_tasks: dict[int, asyncio.Task] = {}
+_held: dict[int, str] = {}                 # request id -> why its automatic approval is on hold
+_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _watched(data: dict, user_id: int) -> int | None:
+    device = data.get("watch_device")
+    if device and db.one("SELECT id FROM devices WHERE id=? AND user_id=?", device, user_id):
+        return device
+    return None
+
+
+async def _read_presence(user_id: int, device: int):
+    try:
+        result = await devices.call(device, "_presence", {}, timeout=PRESENCE_TIMEOUT, wait_online=0)
+        reading = result.get("display") or {}
+        if not result.get("ok"):
+            error = str(reading.get("error") or "")
+            reading = {"error": "Update the encore agent on that computer to use this" if "unknown tool" in error else error or "The check failed"}
+    except Exception as exc:  # noqa: BLE001 - offline, timed out: the reading says so
+        reading = {"error": str(exc) or type(exc).__name__}
+    _presence[user_id] = {**reading, "device": device, "at": time.time()}
+
+
+def _refresh(user_id: int, device: int):
+    global _loop
+    task = _presence_tasks.get(user_id)
+    if task and not task.done():
+        return task
+    try:
+        _loop = asyncio.get_running_loop()
+    except RuntimeError:          # a sync endpoint in a worker thread: hand it to the server's loop
+        if _loop and _loop.is_running():
+            _loop.call_soon_threadsafe(lambda: _refresh(user_id, device))
+        return None
+    task = _presence_tasks[user_id] = _loop.create_task(_read_presence(user_id, device))
+    return task
+
+
+def presence(user_id: int, data: dict) -> dict | None:
+    """The latest reading from the watched device (asking for a new one when it's old), or None."""
+    device = _watched(data, user_id)
+    if not device:
+        return None
+    entry = _presence.get(user_id)
+    if entry and entry["device"] != device:
+        entry = None
+    if not entry or time.time() - entry["at"] > PRESENCE_TTL:
+        _refresh(user_id, device)
+    return entry
+
+
+async def fresh_presence(user_id: int, data: dict | None = None) -> dict | None:
+    """Like presence(), but waits (a few seconds) for a reading that isn't old."""
+    data = data or load(user_id)
+    entry = presence(user_id, data)
+    if entry and time.time() - entry["at"] <= PRESENCE_TTL:
+        return entry
+    task = _presence_tasks.get(user_id)
+    if task:
+        try:
+            await asyncio.wait_for(asyncio.shield(task), PRESENCE_TIMEOUT + 2)
+        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+            pass
+    return presence(user_id, data)
+
+
+def _usable(entry: dict | None, max_age: float = PRESENCE_FRESH) -> dict | None:
+    return entry if entry and not entry.get("error") and time.time() - entry["at"] <= max_age else None
+
+
+def _idle_away(data: dict, entry: dict | None) -> bool:
+    entry = _usable(entry)
+    if not entry or not data["idle_minutes"]:
+        return False
+    idle = entry.get("idle_seconds")
+    return entry.get("locked") is True or (idle is not None and idle >= data["idle_minutes"] * 60)
+
+
+def _busy(data: dict, entry: dict | None) -> str | None:
+    """What's keeping the computer busy ("GPU 87%"), or None."""
+    entry = _usable(entry)
+    if not entry or not data["busy_percent"]:
+        return None
+    high = [f"{label} {entry[key]:.0f}%" for key, label in (("gpu", "GPU"), ("cpu", "CPU"), ("disk", "disk"))
+            if isinstance(entry.get(key), (int, float)) and entry[key] >= data["busy_percent"]]
+    return ", ".join(high) or None
+
+
+def _away(data: dict, user_id: int) -> bool:
+    """Whether requests may be approved by themselves after the short (away) wait."""
+    hours = window(data, settings=_settings_tz(user_id))["open"]
+    if not (_watched(data, user_id) and data["idle_minutes"]):
+        return hours
+    idle = _idle_away(data, presence(user_id, data))
+    if not windows(data):
+        return idle            # no away hours: away is when you've left the computer
+    return hours or idle
+
+
+def presence_summary(user_id: int, data: dict) -> dict | None:
+    """For the settings page: what the watched computer said last."""
+    device = _watched(data, user_id)
+    if not device:
+        return None
+    entry = presence(user_id, data)
+    row = db.one("SELECT name FROM devices WHERE id=?", device)
+    out = {"device": device, "device_name": row["name"] if row else "", "online": devices.online(device),
+           "idle_used": bool(data["idle_minutes"]), "busy_used": bool(data["busy_percent"])}
+    if entry:
+        out |= {k: entry.get(k) for k in ("idle_seconds", "idle_source", "locked", "cpu", "gpu", "disk", "error", "at")}
+        out["away"] = _idle_away(data, entry)
+        out["busy"] = _busy(data, entry)
+    return out
+
+
 # ------------------------------------------------------------------------------------- requests
 def _auto_delay(data: dict, user_id: int) -> int | None:
     """Seconds before a request made now is approved by itself, or None when it waits for the owner."""
-    away = window(data, settings=_settings_tz(user_id))["open"]
-    return (data["auto_seconds"] if away else data["outside_seconds"]) or None
+    return (data["auto_seconds"] if _away(data, user_id) else data["outside_seconds"]) or None
 
 
 def _settle(req: dict, data: dict, user_id: int) -> dict:
     """Approve a pending request whose owner didn't answer in time.
 
-    A request made outside away hours gets the quick away-hours wait once they begin.
+    A request made outside away hours gets the quick away-hours wait once they begin (or once the owner
+    has left the computer). While the watched computer is busy, or hasn't answered lately, the
+    approval waits.
     """
     if req["status"] != "pending":
+        _held.pop(req["id"], None)
         return req
     now = time.time()
-    away = window(data, settings=_settings_tz(user_id))["open"]
+    away = _away(data, user_id)
     decide_by = req.get("decide_by")
-    if away and data["auto_seconds"] and (not decide_by or decide_by > now + data["auto_seconds"]):
+    if away and data["auto_seconds"] and req["id"] not in _held and (not decide_by or decide_by > now + data["auto_seconds"]):
         decide_by = now + data["auto_seconds"]
         db.run("UPDATE share_requests SET decide_by=? WHERE id=?", decide_by, req["id"])
     if decide_by and decide_by <= now:
         if away or data["outside_seconds"]:
-            _decide(req, True, "auto")
+            hold = None
+            if _watched(data, user_id) and data["busy_percent"]:
+                entry = presence(user_id, data)
+                if entry and not entry.get("error") and now - entry["at"] > PRESENCE_FRESH:
+                    hold, retry = "Checking the computer", 5          # an old reading: wait for a new one
+                elif entry is None:
+                    hold, retry = "Checking the computer", 5
+                elif busy := _busy(data, entry):
+                    hold, retry = f"Your computer is busy ({busy})", BUSY_RETRY
+            if hold:
+                _held[req["id"]] = hold
+                decide_by = now + retry
+                db.run("UPDATE share_requests SET decide_by=? WHERE id=?", decide_by, req["id"])
+            else:
+                _held.pop(req["id"], None)
+                _decide(req, True, "auto")
         else:
             decide_by = None   # its away hours ended before the wait did: it waits for the owner now
             db.run("UPDATE share_requests SET decide_by=NULL WHERE id=?", req["id"])
@@ -324,6 +486,12 @@ def _zone_label(user_id):
     return clock.now(_settings_tz(user_id)).strftime("%Z")
 
 
+async def request_access_checked(buddy: dict, hours: float = DEFAULT_HOURS) -> dict:
+    """request_access, after a fresh look at the owner's computer so the first answer is right."""
+    await fresh_presence(buddy["user_id"])
+    return request_access(buddy, hours)
+
+
 def request_access(buddy: dict, hours: float = DEFAULT_HOURS) -> dict:
     data = load(buddy["user_id"])
     _check_enabled(buddy, data)
@@ -352,8 +520,11 @@ async def _notify_owner(req: dict, buddy: dict, token: str):
         if not config.get("enabled"):
             return
         body = f"{buddy['name']} wants to use your GPU for {req['hours']:g} h."
+        data = load(owner)
         if req.get("decide_by"):
             body += f" It's approved by itself at {_hhmm(req['decide_by'], owner)} unless you deny it."
+        elif _watched(data, owner) and data["idle_minutes"]:
+            body += f" It waits for your answer, or until you've been away from your computer for {data['idle_minutes']} min."
         else:
             body += " It's outside your away hours, so it waits for your answer."
         actions = []
@@ -379,7 +550,7 @@ def status_for(buddy: dict) -> dict:
     data = load(owner)
     lease, pending = _current(buddy)
     win = window(data, settings=_settings_tz(owner))
-    return {"name": display_name(owner, data), "enabled": data["enabled"], "open": data["enabled"] and win["open"],
+    return {"name": display_name(owner, data), "enabled": data["enabled"], "open": data["enabled"] and _away(data, owner),
             "hours": describe_hours(data), "timezone": _zone_label(owner), "closes": win["closes"], "opens": win["opens"],
             "auto_seconds": _auto_delay(data, owner), "lease": _public_request(lease), "pending": _public_request(pending)}
 
@@ -568,6 +739,9 @@ async def overview(user_id: int) -> dict:
         entry = buddies.setdefault(row["buddy_peer"], {"peer": row["buddy_peer"], "name": row["name"].removesuffix("'s GPU")})
         entry["mine_on_theirs"] = {"connection_id": row["id"], "name": row["name"]}
     return {"settings": {k: data[k] for k in DEFAULTS} | {"away": windows(data) or None, "name_shown": display_name(user_id, data)},
+            "presence": presence_summary(user_id, data),
+            "devices": [{"id": d["id"], "name": d["name"], "online": d["online"], "version": (d["info"] or {}).get("version")}
+                        for d in devices.list_for(user_id)],
             "hours": describe_hours(data), "window": window(data, settings=_settings_tz(user_id)),
             "network": net, "address": await address(user_id, net), "gateway": gateway_running(),
             "proxy": bool(providers.share_proxy()),
@@ -583,7 +757,7 @@ def pending_requests(user_id: int) -> list[dict]:
                       "WHERE r.user_id=? AND r.status='pending' ORDER BY r.created", user_id):
         req = _settle(req, data, user_id) | {"buddy": req["buddy"]}
         if req["status"] == "pending":
-            out.append(_public_request(req) | {"buddy": req["buddy"]})
+            out.append(_public_request(req) | {"buddy": req["buddy"], "held": _held.get(req["id"])})
     return out
 
 
@@ -730,7 +904,7 @@ async def gw_request(request: Request):
         hours = float(body.get("hours") or DEFAULT_HOURS)
     except (TypeError, ValueError):
         hours = DEFAULT_HOURS
-    request_access(buddy, hours)
+    await request_access_checked(buddy, hours)
     return status_for(buddy)
 
 
@@ -777,7 +951,7 @@ async def gw_chat(request: Request):
     connection = providers.get(models[model], owner, model)
     lease, pending = _current(buddy)
     if not lease and not pending:
-        pending = request_access(buddy)
+        pending = await request_access_checked(buddy)
 
     async def stream():
         _streams[buddy["id"]] = _streams.get(buddy["id"], 0) + 1

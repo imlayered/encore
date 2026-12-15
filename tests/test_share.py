@@ -293,6 +293,95 @@ class ShareTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 3)                            # woke when it was due, not on the next 10 s tick
         self.assertEqual(db.one("SELECT decided_by FROM share_requests")["decided_by"], "auto")
 
+    # ------------------------------------------------------------------- away from the computer
+    def computer(self, **reading):
+        """User A's watched computer, answering every presence check with `reading`."""
+        device = db.run("INSERT INTO devices(user_id,name,token_hash,info,created) VALUES(1,'pc','h','{}',0)")
+        share._presence.clear(); share._presence_tasks.clear(); share._held.clear()
+        self.reading = {"idle_seconds": 0, "locked": False, "cpu": 5, "gpu": 3, "disk": 1, **reading}
+        self.asked = 0
+
+        async def call(device_id, tool, args, **kw):
+            self.assertEqual((device_id, tool), (device, "_presence"))
+            self.asked += 1
+            return {"ok": True, "output": "", "display": dict(self.reading)}
+        p = patch.object(share.devices, "call", call)
+        p.start(); self.patches.append(p)
+        return device
+
+    async def ask(self, connection):
+        return (await self.gateway("POST", "/share/v1/requests", connection["api_key"], {})).json()
+
+    async def test_without_away_hours_requests_approve_themselves_only_once_you_left_the_computer(self):
+        connection = await self.paired(both=False)
+        self.put(A, watch_device=self.computer(idle_seconds=30), idle_minutes=10)
+        status = await self.ask(connection)
+        self.assertEqual(self.asked, 1)                                   # checked before answering
+        self.assertFalse(status["open"])
+        self.assertIsNone(status["pending"]["decide_by"])                 # you're at the computer: it waits for you
+        self.reading["idle_seconds"] = 11 * 60
+        share._presence[A]["at"] -= share.PRESENCE_TTL + 1               # the next look asks again
+        await self.gateway("GET", "/share/v1/status", connection["api_key"])
+        await asyncio.sleep(0.05)
+        status = (await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()
+        self.assertTrue(status["open"])
+        self.assertAlmostEqual(status["pending"]["decide_by"], time.time() + 30, delta=5)
+
+    async def test_a_locked_screen_counts_as_away(self):
+        connection = await self.paired(both=False)
+        self.put(A, watch_device=self.computer(idle_seconds=3, locked=True))
+        self.assertEqual((await self.ask(connection))["auto_seconds"], 30)
+
+    async def test_being_at_the_computer_doesnt_close_away_hours(self):
+        connection = await self.paired(both=False)
+        self.put(A, away=self.hours_from_now(0), watch_device=self.computer(idle_seconds=0))
+        self.assertEqual((await self.ask(connection))["auto_seconds"], 30)
+
+    async def test_idle_outside_away_hours_counts_as_away(self):
+        connection = await self.paired(both=False)
+        self.put(A, away=self.hours_from_now(2), watch_device=self.computer(idle_seconds=3600), idle_minutes=15)
+        self.assertEqual((await self.ask(connection))["auto_seconds"], 30)
+
+    async def test_a_busy_computer_holds_the_automatic_approval(self):
+        connection = await self.paired(both=False)
+        self.put(A, watch_device=self.computer(idle_seconds=3600, gpu=92), busy_percent=50)
+        status = await self.ask(connection)
+        db.run("UPDATE share_requests SET decide_by=?", time.time() - 1)
+        status = (await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()
+        self.assertIsNotNone(status["pending"])                           # not approved...
+        self.assertAlmostEqual(status["pending"]["decide_by"], time.time() + share.BUSY_RETRY, delta=5)
+        self.as_user = A
+        held = self.client.get("/api/share/requests").json()
+        self.assertEqual(held[0]["held"], "Your computer is busy (GPU 92%)")
+        self.reading["gpu"] = 4                                            # ...until it calms down
+        share._presence[A]["at"] -= share.PRESENCE_TTL + 1
+        await self.gateway("GET", "/share/v1/status", connection["api_key"])
+        await asyncio.sleep(0.05)
+        db.run("UPDATE share_requests SET decide_by=?", time.time() - 1)  # (as if the minute went by)
+        status = (await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()
+        self.assertIsNone(status["pending"])
+        self.assertEqual(status["lease"]["decided_by"], "auto")
+
+    async def test_an_offline_computer_doesnt_block_away_hours(self):
+        connection = await self.paired(both=False)
+        device = db.run("INSERT INTO devices(user_id,name,token_hash,info,created) VALUES(1,'pc','h','{}',0)")
+        share._presence.clear(); share._presence_tasks.clear()
+        self.put(A, away=self.hours_from_now(0), watch_device=device)     # no agent running: the check fails
+        await self.ask(connection)
+        self.assertIn("error", share._presence[A])
+        db.run("UPDATE share_requests SET decide_by=?", time.time() - 1)
+        status = (await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()
+        self.assertEqual(status["lease"]["decided_by"], "auto")
+
+    def test_only_your_own_devices_can_be_watched(self):
+        other = db.run("INSERT INTO devices(user_id,name,token_hash,info,created) VALUES(2,'theirs','h2','{}',0)")
+        self.as_user = A
+        r = self.client.put("/api/share/settings", json={"watch_device": other})
+        self.assertEqual(r.status_code, 400)
+        mine = db.run("INSERT INTO devices(user_id,name,token_hash,info,created) VALUES(1,'pc','h3','{}',0)")
+        self.assertEqual(self.put(A, watch_device=mine)["settings"]["watch_device"], mine)
+        self.assertIsNone(self.put(A, watch_device=0)["settings"]["watch_device"])
+
     def test_old_minute_settings_carry_over(self):
         db.run("INSERT INTO share_settings(user_id,data) VALUES(?,?)", A, {"auto_minutes": 5, "peer": "p" * 20})
         db.run("INSERT INTO share_settings(user_id,data) VALUES(?,?)", B, {"auto_minutes": 10, "peer": "q" * 20})

@@ -2,6 +2,7 @@
 //  encore front-end: auth, chats, background tasks, schedules, connectors
 // =====================================================================
 const $ = (id) => document.getElementById(id);
+const toBottomBtn = document.getElementById("toBottom");   // moves between reply boxes, so keep hold of it
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const icon = (n, extra = "") => `<svg class="i ${extra}"><use href="#i-${n}"/></svg>`;
 
@@ -542,6 +543,7 @@ async function route() {
 function setView(v) {
   if (v !== "chat" && S.incognito) discardIncognito();
   S.view = v;
+  $("composerWrap").prepend(toBottomBtn); toBottomBtn.classList.remove("show");   // out of the page about to be replaced
   $("view").classList.remove("cs-view");
   $("composerWrap").hidden = v !== "chat" || modelUnavailable();
   $("modelBanner").hidden = true;
@@ -929,23 +931,26 @@ function userEl(content, opts = {}) {
 // scroll handling
 // `stick` = keep following new output. Any upward scroll by the user turns it off at once (a wheel notch
 // is ~100px, so "still near the bottom" can't be the test: streaming would pull them straight back);
-// scrolling back down to the bottom turns it on again.
+// scrolling back down to the bottom turns it on again. Only reaching the bottom does: rejoining "nearly
+// there" snapped people who were reading the last lines down to the end.
 let stick = true, lastScrollTop = 0;
+const TO_BOTTOM_GAP = 200;      // px from the bottom before the ↓ button shows
 const scrollGap = el => el.scrollHeight - el.scrollTop - el.clientHeight;
+function syncToBottom() {
+  const btn = toBottomBtn, host = S.view === "code" ? $("csComposer") : S.view === "chat" ? $("composerWrap") : null;
+  if (host && btn.parentElement !== host) host.prepend(btn);     // it sits above whichever reply box is showing
+  btn.classList.toggle("show", !!host && !host.hidden && scrollGap($("scroll")) > TO_BOTTOM_GAP);
+}
 $("scroll").addEventListener("scroll", () => {
   const el = $("scroll"), gap = scrollGap(el);
   // Going up while not at the bottom. (Content shrinking can also lower scrollTop, but then gap is ~0.)
   if (el.scrollTop < lastScrollTop - 1 && gap > 2) stick = false;
-  // Heading back down: rejoin a little early, or fast output keeps the bottom out of reach.
-  else if (gap < (el.scrollTop > lastScrollTop ? 200 : 40)) stick = true;
+  else if (gap < 24) stick = true;
   lastScrollTop = el.scrollTop;
-  $("toBottom").classList.toggle("show", gap > 300 && S.view === "chat");
+  syncToBottom();
 }, { passive: true });
 // Catch the intent before the scroll lands, so a frame of streamed text can't snap the view back first.
-$("scroll").addEventListener("wheel", e => {
-  if (e.deltaY < 0) stick = false;
-  else if (e.deltaY > 0 && scrollGap($("scroll")) < 200) stick = true;
-}, { passive: true });
+$("scroll").addEventListener("wheel", e => { if (e.deltaY < 0) stick = false; }, { passive: true });
 let touchY = null;
 $("scroll").addEventListener("touchstart", e => { touchY = e.touches[0].clientY; }, { passive: true });
 $("scroll").addEventListener("touchmove", e => { if (touchY != null && e.touches[0].clientY > touchY + 4) stick = false; }, { passive: true });
@@ -955,14 +960,24 @@ document.addEventListener("keydown", e => {
 });
 function scrollDown(force) {
   const el = $("scroll");
-  if (S.settings.auto_scroll === false) {
-    $("toBottom").classList.toggle("show", scrollGap(el) > 300 && S.view === "chat");
-    return;
+  if (S.settings.auto_scroll !== false) {
+    if (force) stick = true;
+    if (stick) { el.scrollTop = el.scrollHeight; lastScrollTop = el.scrollTop; }
   }
-  if (force) stick = true;
-  if (stick) { el.scrollTop = el.scrollHeight; lastScrollTop = el.scrollTop; }
+  syncToBottom();
 }
-$("toBottom").onclick = () => { stick = true; $("scroll").scrollTo({ top: $("scroll").scrollHeight, behavior: "smooth" }); };
+// Re-drawing what's already on screen (a reply finished, a setting changed, a message opened for editing)
+// keeps a reader where they are; only a newly opened chat or session starts at the bottom.
+function keepScrollFor(key) {
+  const el = $("scroll"), same = keepScrollFor.key === key && !stick;
+  keepScrollFor.key = key;
+  const top = el.scrollTop;
+  return () => {
+    if (!same) return scrollDown(true);
+    el.scrollTop = top; lastScrollTop = el.scrollTop; syncToBottom();
+  };
+}
+toBottomBtn.onclick = () => { stick = true; $("scroll").scrollTo({ top: $("scroll").scrollHeight, behavior: "smooth" }); };
 
 // =====================================================================
 //  Chat view
@@ -1014,6 +1029,7 @@ function homeGreeting() {
 
 function renderChat() {
   renderContext();
+  const restoreScroll = keepScrollFor("chat:" + S.chatSession);
   const view = $("view");
   view.innerHTML = ""; view.style.height = "";
   const msgs = S.chat?.messages || [];
@@ -1061,7 +1077,7 @@ function renderChat() {
     }
   });
   view.lastElementChild?.classList.add("last");
-  scrollDown(true);
+  restoreScroll();
 }
 
 function retryReply() {
@@ -1960,6 +1976,22 @@ function openSettingsTab(tab) { modal.classList.add("show"); showTab(tab); }
 const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const shareWait = s => s < 60 ? `${s} seconds` : s < 3600 ? `${s / 60} minute${s === 60 ? "" : "s"}` : `${s / 3600} hour${s === 3600 ? "" : "s"}`;
 const shareWhen = ts => new Date(ts * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+function shareAgentOld(version) {
+  const [a, b] = String(version || "0").split(".").map(Number);
+  return !version || a < 1 || (a === 1 && (b || 0) < 1);
+}
+function sharePresenceText(pr) {
+  if (!pr) return "";
+  const name = `<strong>${esc(pr.device_name)}</strong>`;
+  if (!pr.online) return `${name} is offline, so encore can't tell whether you're there. Away hours still work.`;
+  if (pr.error) return `${name}: ${esc(pr.error)}.`;
+  if (!pr.at) return `Checking ${name}…`;
+  const idle = pr.locked ? "screen locked" : pr.idle_seconds == null ? "idle time unknown on this system" :
+    pr.idle_seconds < 60 ? "in use now" : `no input for ${pr.idle_seconds < 3600 ? `${Math.floor(pr.idle_seconds / 60)} min` : `${(pr.idle_seconds / 3600).toFixed(1)} h`}`;
+  const load = [["CPU", pr.cpu], ["GPU", pr.gpu], ["disk", pr.disk]].filter(([, v]) => v != null).map(([k, v]) => `${k} ${Math.round(v)}%`).join(" · ");
+  const verdict = pr.busy ? `it's busy (${esc(pr.busy)}), so automatic approvals wait` : !pr.idle_used ? "" : pr.away ? "you count as away" : "you count as at the computer";
+  return `${name}: ${esc(idle)}${load ? ` · ${esc(load)}` : ""}.${verdict ? ` Right now ${verdict}.` : ""}`;
+}
 function shareLeaseText(lease, pending) {
   if (lease) return `Approved until ${shareWhen(lease.expires)}`;
   if (pending) return pending.decide_by ? `Asked · approves itself at ${shareWhen(pending.decide_by)}` : "Asked · waiting for an answer";
@@ -1982,7 +2014,7 @@ function renderShare(p, o) {
     .map(v => `<option value="${v}" ${v === current ? "selected" : ""}>${v ? shareWait(v) : never}</option>`).join("");
   p.innerHTML = `
     <div class="sec"><div class="line"><div><span class="lbl" id="shareOnLabel">Share my GPU with buddies</span><div class="sub" style="margin:0">Buddies ask before using it and only get the chat API for the models you pick. They can't see your chats, files, devices or coding agents, and encore keeps none of their prompts.</div></div><button class="switch ${st.enabled ? "on" : ""}" id="shareOn" role="switch" aria-checked="${st.enabled}" aria-labelledby="shareOnLabel"></button></div></div>
-    ${o.pending.length ? `<div class="sec"><span class="lbl">Requests</span>${o.pending.map(r => `<div class="card share-req"><div class="line"><div><strong>${esc(r.buddy)}</strong> wants to use your GPU for ${r.hours} h<div class="meta">${r.decide_by ? `Approves itself at ${shareWhen(r.decide_by)} unless you deny it` : "Outside your away hours · waiting for you"}</div></div><div class="row" style="gap:6px"><button class="pill primary" data-decide="${r.id}" data-approve="1">Approve</button><button class="pill" data-decide="${r.id}" data-approve="0">Deny</button></div></div></div>`).join("")}</div>` : ""}
+    ${o.pending.length ? `<div class="sec"><span class="lbl">Requests</span>${o.pending.map(r => `<div class="card share-req"><div class="line"><div><strong>${esc(r.buddy)}</strong> wants to use your GPU for ${r.hours} h<div class="meta">${r.held ? `${esc(r.held)} · approval on hold` : r.decide_by ? `Approves itself at ${shareWhen(r.decide_by)} unless you deny it` : "Waiting for you"}</div></div><div class="row" style="gap:6px"><button class="pill primary" data-decide="${r.id}" data-approve="1">Approve</button><button class="pill" data-decide="${r.id}" data-approve="0">Deny</button></div></div></div>`).join("")}</div>` : ""}
     <div class="sec"><span class="lbl">Network</span><div class="sub">${netText}</div>
       ${o.gateway ? "" : `<div class="sub err">The sharing gateway isn't running on this server (set ENCORE_SHARE_PORT), so buddies can't reach your GPU yet.</div>`}
       <label for="shareUrl" class="sub" style="display:block;margin:8px 0 4px">Address buddies reach you at <span class="faint">optional, overrides the network's</span></label>
@@ -1998,6 +2030,11 @@ function renderShare(p, o) {
     <div class="sec"><span class="lbl">Approve unanswered requests</span><div class="sub">You get a notification for each request. If you don't answer in time, it's approved.</div>
       <div class="line preference-line"><label for="shareAuto" style="font-weight:400">${st.away ? "During away hours, after" : "After"}</label><select class="field preference-select" id="shareAuto">${waitOptions([0, 10, 30, 60, 120, 300, 600, 1800], st.auto_seconds, "Never")}</select></div>
       ${st.away ? `<div class="line preference-line"><label for="shareOutside" style="font-weight:400">Outside away hours, after</label><select class="field preference-select" id="shareOutside">${waitOptions([0, 300, 900, 1800, 3600, 7200], st.outside_seconds, "Never: wait for me")}</select></div>` : ""}</div>
+    <div class="sec"><span class="lbl">Away from your computer</span><div class="sub">While a request waits, encore can ask one of your computers how long it's been since you last used its keyboard or mouse, and how busy it is. It reads the system's idle timer and load, never what you type or do, and only checks while a request waits or this page is open. ${st.away ? "No input for a while counts like away hours." : "With no away hours set, requests then approve themselves only while you're away from it."} The computer needs the encore agent (Coding agents → Add a device).</div>
+      <div class="line preference-line"><label for="shareWatch" style="font-weight:400">Computer</label><select class="field preference-select" id="shareWatch"><option value="0">Don't check</option>${(o.devices || []).map(d => `<option value="${d.id}" ${d.id === st.watch_device ? "selected" : ""}>${esc(d.name)}${d.online ? "" : " (offline)"}${shareAgentOld(d.version) ? " (update agent)" : ""}</option>`).join("")}</select></div>
+      ${st.watch_device ? `<div class="line preference-line"><label for="shareIdle" style="font-weight:400">Away after no input for</label><select class="field preference-select" id="shareIdle">${[...new Set([0, 5, 10, 15, 30, 60, st.idle_minutes])].sort((a, b) => (a || Infinity) - (b || Infinity)).map(v => `<option value="${v}" ${v === st.idle_minutes ? "selected" : ""}>${v ? `${v} min` : "Don't use"}</option>`).join("")}</select></div>
+      <div class="line preference-line"><label for="shareBusy" style="font-weight:400">Hold approvals while CPU, GPU or disk use is over</label><select class="field preference-select" id="shareBusy">${[...new Set([0, 30, 50, 70, 90, st.busy_percent])].sort((a, b) => (a || Infinity) - (b || Infinity)).map(v => `<option value="${v}" ${v === st.busy_percent ? "selected" : ""}>${v ? `${v}%` : "Don't check"}</option>`).join("")}</select></div>
+      <div class="sub" id="sharePresence">${sharePresenceText(o.presence)}</div>` : ""}</div>
     <div class="sec"><span class="lbl">Buddies</span>
       <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sm" id="shareInvite" ${st.enabled ? "" : "disabled title=\"Turn on sharing first\""}>${icon("plus")} Invite a buddy</button><button class="btn ghost sm" id="shareAdd">Add a buddy's invite</button></div>
       <div id="shareInviteOut"></div>
@@ -2021,6 +2058,13 @@ function renderShare(p, o) {
   $("shareAddHours").onclick = () => save({ away: [...awayNow(), { start: "12:00", end: "20:00", days: [5, 6] }] });
   $("shareAuto").onchange = () => save({ auto_seconds: Number($("shareAuto").value) });
   if ($("shareOutside")) $("shareOutside").onchange = () => save({ outside_seconds: Number($("shareOutside").value) });
+  $("shareWatch").onchange = () => save({ watch_device: Number($("shareWatch").value) });
+  if ($("shareIdle")) $("shareIdle").onchange = () => save({ idle_minutes: Number($("shareIdle").value) });
+  if ($("shareBusy")) $("shareBusy").onchange = () => save({ busy_percent: Number($("shareBusy").value) });
+  if (o.presence && !o.presence.at && !o.presence.error && o.presence.online) {
+    // The first check takes a few seconds: show it when it's in.
+    setTimeout(async () => { const el = $("sharePresence"); if (!el) return; try { el.innerHTML = sharePresenceText((await api("/api/share")).presence); } catch {} }, 4000);
+  }
   p.querySelectorAll("[data-decide]").forEach(b => b.onclick = async () => {
     b.disabled = true;
     try { await api(`/api/share/requests/${b.dataset.decide}/decide`, { body: { approve: b.dataset.approve === "1" } }); }
@@ -3120,12 +3164,13 @@ function queueCodeMsg(i) {
 
 function renderCodeSession() {
   const c = S.code, s = c.session;
+  const restoreScroll = keepScrollFor("code:" + c.id);
   renderCodeHeader();
   const body = $("csBody"); body.innerHTML = ""; c.els = [];
   s.messages.forEach((_, i) => renderCodeMsg(i));
   if (!s.messages.length) body.innerHTML = `<div class="empty-note">No messages yet.</div>`;
   renderCodeComposer(true);
-  scrollDown(true);
+  restoreScroll();
 }
 
 function renderCodeHeader() {
