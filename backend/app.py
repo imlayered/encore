@@ -748,6 +748,9 @@ async def chat(s: Send, u=Depends(current_user)):
             await queue.put({"t": "loading", "model": payload})
         elif kind == "loaded":
             await queue.put({"t": "loaded"})
+        elif kind == "context":
+            partial["context"] = payload
+            await queue.put({"t": "context", "v": payload})
 
     async def work():
         try:

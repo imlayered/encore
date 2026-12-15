@@ -564,9 +564,11 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
             if calls_used < tool_budget:
                 body["tools"] = tools
+            _emit(s["id"], {"t": "context", "i": idx, "v": agent.context_breakdown(body["messages"], body.get("tools"), limit)})
             calls, finish, native, round_text = {}, None, None, ""
             text_p = think_p = None
             streamed = False
+            round_usage = None
             t0 = time.perf_counter()
             try:
                 async for payload in providers.stream(client, connection, body, agent.LLAMA, affinity=f"code:{s['id']}"):
@@ -574,6 +576,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                     if "_native_content" in payload:
                         native = payload["_native_content"]
                     if payload.get("usage"):
+                        round_usage = payload["usage"]
                         usage.record(s["user_id"], "code", payload["usage"], connection["model"] if connection else None)
                     ch = (payload.get("choices") or [None])[0]
                     if not ch:
@@ -623,6 +626,11 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             if text_p is not None:
                 part = msg["parts"][text_p]
                 part["text"] = agent.TOOL_CALL_TEXT.sub("", part["text"])
+            context = agent.context_breakdown(body["messages"], body.get("tools"), limit, round_usage)
+            if not calls:
+                context = agent.with_reply(context, round_text)
+            msg["context"] = context
+            _emit(s["id"], {"t": "context", "i": idx, "v": context})
             if not calls:
                 break
             if finish == "length":

@@ -95,7 +95,8 @@ class ModelLoadingTest(unittest.IsolatedAsyncioTestCase):
         async def fake_stream(*args,**kwargs):
             yield {'choices':[{'delta':{'content':'Hi'},'finish_reason':'stop'}]}
         seen=[]
-        async def on_event(kind,payload):seen.append(kind)
+        async def on_event(kind,payload):
+            if kind!='context':seen.append(kind)    # context size updates come and go around these
         with patch.object(providers,'model_loaded',AsyncMock(return_value=False)),patch.object(providers,'loaded_context',AsyncMock(return_value=None)),patch.object(providers,'stream',fake_stream):
             await agent.run_agent([{'role':'system','content':'x'},{'role':'user','content':'hi'}],settings={},web=False,think=False,use_mcp=False,budget=0,on_event=on_event,connection=self.connection)
         self.assertEqual(seen[:3],['loading','loaded','content'])

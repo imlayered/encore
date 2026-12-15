@@ -136,3 +136,36 @@ class TrimTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BreakdownTests(unittest.TestCase):
+    MESSAGES = [{"role": "system", "content": "s" * 3600},
+                {"role": "user", "content": [{"type": "text", "text": "u" * 360}, {"type": "image_url", "image_url": {"url": "data:"}}]},
+                {"role": "assistant", "content": "", "tool_calls": [call(1, path="a.py", content="x")]},
+                {"role": "tool", "tool_call_id": "c1", "content": "t" * 7200}]
+
+    def test_parts_are_estimated_from_length_without_a_server_count(self):
+        ctx = agent.context_breakdown(self.MESSAGES, None, 32768)
+        parts = {p["key"]: p["tokens"] for p in ctx["parts"]}
+        self.assertEqual((parts["system"], parts["user"], parts["tool"], parts["images"]), (1000, 100, 2000, agent.IMAGE_TOKENS))
+        self.assertGreater(parts["assistant"], 0)
+        self.assertNotIn("tools", parts)
+        self.assertEqual(ctx["used"], sum(parts.values()))
+        self.assertEqual(ctx["limit"], 32768)
+        self.assertFalse(ctx["measured"])
+
+    def test_server_count_sets_the_total_and_keeps_the_proportions(self):
+        tools = coder.tool_specs("auto", False, ([], {}))
+        ctx = agent.context_breakdown(self.MESSAGES, tools, None, {"prompt_tokens": 10000, "completion_tokens": 50})
+        parts = {p["key"]: p["tokens"] for p in ctx["parts"]}
+        self.assertTrue(ctx["measured"])
+        self.assertIsNone(ctx["limit"])
+        self.assertAlmostEqual(ctx["used"], 10000, delta=len(parts))     # rounding per part
+        self.assertAlmostEqual(parts["tool"] / parts["system"], 2, places=1)
+
+    def test_final_answer_is_added_to_the_replies(self):
+        ctx = agent.context_breakdown([{"role": "user", "content": "hi"}], None, 1000)
+        after = agent.with_reply(ctx, "r" * 360)
+        self.assertEqual({p["key"]: p["tokens"] for p in after["parts"]}["assistant"], 100)
+        self.assertEqual(after["used"], ctx["used"] + 100)
+        self.assertIs(agent.with_reply(ctx, ""), ctx)

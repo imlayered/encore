@@ -462,6 +462,66 @@ function dur(a, b) { const s = Math.round((b || Date.now() / 1000) - a); return 
 // =====================================================================
 function go(hash) { const target = hash || "#"; if ((location.hash || "#") !== target) location.hash = target; else route(); }
 window.addEventListener("hashchange", route);
+// =====================================================================
+//  Context usage (header button + breakdown)
+// =====================================================================
+const CTX_LABELS = { system: "System prompt & memory", tools: "Tool definitions", user: "Your messages", assistant: "Replies & tool calls", tool: "Tool results", images: "Images" };
+const CTX_CODE_LABELS = { ...CTX_LABELS, system: "System prompt & project" };
+function currentContext() {
+  if (S.view === "chat") {
+    if (S.liveContext && S.liveContext.session === S.chatSession) return S.liveContext.v;
+    const msgs = S.chat?.messages || [];
+    for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].context) return msgs[i].context;
+  } else if (S.view === "code") {
+    const msgs = S.code?.session?.messages || [];
+    for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].context) return msgs[i].context;
+  }
+  return null;
+}
+const ctxNum = n => n >= 10000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : Number(n || 0).toLocaleString();
+function renderContext() {
+  const ctx = currentContext(), btn = $("ctxBtn");
+  btn.hidden = !ctx;
+  if (!ctx) { if ($("ctxMenu").matches(":popover-open")) $("ctxMenu").hidePopover(); return; }
+  const pct = ctx.limit ? Math.min(100, ctx.used / ctx.limit * 100) : null;
+  $("ctxRingFill").setAttribute("stroke-dasharray", `${pct ?? 0} 100`);
+  $("ctxBtnLabel").textContent = pct != null ? `${pct < 1 && ctx.used ? "<1" : Math.round(pct)}%` : ctxNum(ctx.used);
+  btn.classList.toggle("warn", pct != null && pct >= 75 && pct < 90);
+  btn.classList.toggle("full", pct != null && pct >= 90);
+  btn.title = pct != null ? `Context: ${ctx.used.toLocaleString()} of ${ctx.limit.toLocaleString()} tokens used` : `Context: about ${ctx.used.toLocaleString()} tokens`;
+  btn.setAttribute("aria-label", btn.title);
+  if ($("ctxMenu").matches(":popover-open")) fillContextMenu(ctx);
+}
+function fillContextMenu(ctx) {
+  const labels = S.view === "code" ? CTX_CODE_LABELS : CTX_LABELS;
+  const total = ctx.limit || ctx.used || 1, share = n => n / total * 100;
+  const pctText = n => { const p = share(n); return p > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`; };
+  const parts = ctx.parts.filter(p => p.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+  const free = ctx.limit ? Math.max(0, ctx.limit - ctx.used) : null;
+  const bar = parts.map(p => `<i class="ctx-${esc(p.key)}" style="width:${share(p.tokens).toFixed(2)}%" title="${esc(labels[p.key] || p.key)}"></i>`).join("");
+  const rows = parts.map(p => `<span class="ctx-dot ctx-${esc(p.key)}"></span><span class="lbl">${esc(labels[p.key] || p.key)}</span><span class="num">${ctxNum(p.tokens)}</span><span class="pct">${pctText(p.tokens)}</span>`).join("")
+    + (free != null ? `<span class="ctx-dot ctx-free"></span><span class="lbl free">Free space</span><span class="num">${ctxNum(free)}</span><span class="pct">${pctText(free)}</span>` : "");
+  const note = (ctx.measured ? "Total as counted by the model server at the last request; the split is estimated from text length."
+    : "Estimated from text length; the model server didn't report a count.")
+    + (ctx.limit ? "" : " The server didn't report its context size either.")
+    + (S.view === "chat" && ctx.limit && ctx.used / ctx.limit >= 0.75 ? " Older tool output is trimmed as the chat grows; a new chat starts fresh." : "");
+  setHTML($("ctxMenu"), `<div class="ctx-head"><strong>Context</strong><span>${ctx.limit ? `${pctText(ctx.used)} used` : ""}</span></div>
+    <div class="ctx-total">${ctx.used.toLocaleString()}${ctx.limit ? ` / ${ctx.limit.toLocaleString()}` : ""} tokens</div>
+    <div class="ctx-bar" role="img" aria-label="Context used by part">${bar}</div>
+    <div class="ctx-rows">${rows}</div><div class="ctx-note">${esc(note)}</div>`);
+}
+$("ctxBtn").onclick = () => {
+  const menu = $("ctxMenu"), b = $("ctxBtn").getBoundingClientRect();
+  const ctx = currentContext(); if (!ctx) return;
+  fillContextMenu(ctx);
+  const width = Math.min(300, innerWidth - 20);
+  menu.style.top = (b.bottom + 8) + "px";
+  menu.style.left = Math.max(10, Math.min(b.right - width, innerWidth - width - 10)) + "px";
+  menu.togglePopover();
+};
+$("ctxMenu").addEventListener("toggle", event => $("ctxBtn").setAttribute("aria-expanded", String(event.newState === "open")));
+window.addEventListener("resize", () => { if ($("ctxMenu").matches(":popover-open")) $("ctxMenu").hidePopover(); });
+
 async function route() {
   if (!S.user) return;
   if (S.controller) S.controller.abort();
@@ -491,6 +551,7 @@ function setView(v) {
   $("navAgents").classList.toggle("active", v === "agents" || v === "code");
   if (v !== "chat") S.chatId = null;
   renderSidebar();
+  renderContext();
   if (innerWidth < 800) setSidebar(false);
 }
 
@@ -952,6 +1013,7 @@ function homeGreeting() {
 
 
 function renderChat() {
+  renderContext();
   const view = $("view");
   view.innerHTML = ""; view.style.height = "";
   const msgs = S.chat?.messages || [];
@@ -1406,6 +1468,7 @@ async function streamReply(body, applyLocal) {
 
   S.generationPhase = prefs.think && (!selectedConnection() || selectedConnection().thinking !== false) ? "Thinking it through…" : "Working on it…";
   const ctrl = S.controller = new AbortController(); updateComposer();
+  S.liveContext = null;
   let retryRequested = false;
   const retry = document.createElement("button");
   retry.className = "icon-btn retry-reply";
@@ -1450,6 +1513,7 @@ async function streamReply(body, applyLocal) {
         else if (ev.t === "content_set") { m.content = ev.v; if (ev.v) stall.text(); }
         else if (ev.t === "reasoning") { m.reasoning += ev.d; if (ev.d) stall.text(); setGenerationPhase("Thinking it through…"); }
         else if (ev.t === "steps") { m.steps = ev.v; stall.text(); setGenerationPhase("Working with tools…"); }
+        else if (ev.t === "context") { if (session === S.chatSession) { S.liveContext = { session, v: ev.v }; renderContext(); } }
         // Model still loading; no "retry" yet.
         else if (ev.t === "loading") { stall.stop(); setGenerationPhase(`Loading ${String(ev.model || "model").split("/").pop()}…`); }
         else if (ev.t === "loaded") { stall.text(); setGenerationPhase(prefs.think ? "Thinking it through…" : "Working on it…"); }
@@ -1468,6 +1532,7 @@ async function streamReply(body, applyLocal) {
     toast("Message was not sent. Your images are ready to retry.");
   }
   if (S.controller === ctrl) S.controller = null;
+  if (S.liveContext?.session === session) { if (m.context) S.liveContext.v = m.context; }
   updateComposer();
   if (privateMode && S.incognito && session === S.chatSession && S.view === "chat") {
     m.content ||= ctrl.signal.aborted ? "Stopped." : "No reply received.";
@@ -3026,7 +3091,7 @@ async function showCodeSession(id) {
 function codeEvent(ev) {
   const c = S.code;
   if (!c) return;
-  if (ev.t === "snapshot") { c.session = ev.session; renderCodeSession(); return; }
+  if (ev.t === "snapshot") { c.session = ev.session; renderCodeSession(); renderContext(); return; }
   const s = c.session;
   if (!s) return;
   if (ev.t === "session") {
@@ -3036,6 +3101,7 @@ function codeEvent(ev) {
   } else if (ev.t === "msg") { s.messages[ev.i] = ev.m; queueCodeMsg(ev.i); }
   else if (ev.t === "part") { s.messages[ev.i].parts[ev.p] = ev.part; queueCodeMsg(ev.i); }
   else if (ev.t === "delta") { const part = s.messages[ev.i]?.parts[ev.p]; if (part) { part.text += ev.d; queueCodeMsg(ev.i); } }
+  else if (ev.t === "context") { if (s.messages[ev.i]) { s.messages[ev.i].context = ev.v; renderContext(); } }
   else if (ev.t === "out") { const part = s.messages[ev.i]?.parts[ev.p]; if (part) { part.live = ((part.live || "") + ev.d).slice(-12000); queueCodeMsg(ev.i); } }
 }
 

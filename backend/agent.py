@@ -212,12 +212,14 @@ CONTEXT_OVERFLOW = re.compile(r"(?:greater|longer) than the context length|excee
 
 
 def _duration(seconds):
-    """Total reply time for the stats line: 4.2s, 38s, 2m 05s."""
+    """Total reply time for the stats line: 4.2s, 38s, 2m 05s, 1h 50m."""
     if seconds < 10:
         return f"{seconds:.1f}s"
     if seconds < 60:
         return f"{seconds:.0f}s"
-    return f"{int(seconds // 60)}m {int(seconds % 60):02d}s"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m {int(seconds % 60):02d}s"
+    return f"{int(seconds // 3600)}h {int(seconds % 3600 // 60):02d}m"
 
 
 def _drop_tools(tools, mcp_map):
@@ -252,11 +254,64 @@ def estimate_tokens(history: list, tools: list | None) -> int:
     return int(chars / CHARS_PER_TOKEN) + images * 1000
 
 
+IMAGE_TOKENS = 1000      # a flat guess per image; servers differ a lot
+
+
+def context_breakdown(messages: list, tools: list | None, limit: int | None, usage: dict | None = None) -> dict:
+    """What fills the model's context, for the context menu in the header.
+
+    The parts are estimated from their length; when the server reported how many prompt tokens it
+    really read (`usage`), they are scaled to add up to that.
+    """
+    chars = {"system": 0, "tools": len(json.dumps(tools)) * CHARS_PER_TOKEN / TOOL_CHARS_PER_TOKEN if tools else 0,
+             "user": 0, "assistant": 0, "tool": 0}
+    images = 0
+    for m in messages:
+        role = m.get("role")
+        key = role if role in chars else "user"
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if part.get("type") == "image_url":
+                    images += 1
+                else:
+                    chars[key] += len(part.get("text") or "")
+        else:
+            chars[key] += len(content or "")
+        if m.get("tool_calls"):
+            chars["assistant"] += len(json.dumps(m["tool_calls"]))
+    tokens = {k: v / CHARS_PER_TOKEN for k, v in chars.items()}
+    tokens["images"] = images * IMAGE_TOKENS
+    prompt = (usage or {}).get("prompt_tokens")
+    measured = isinstance(prompt, int) and prompt > 0
+    estimate = sum(tokens.values())
+    if measured and estimate:
+        tokens = {k: v * prompt / estimate for k, v in tokens.items()}
+    parts = [{"key": k, "tokens": round(v)} for k, v in tokens.items() if round(v) > 0]
+    return {"used": sum(p["tokens"] for p in parts), "limit": limit or None, "parts": parts, "measured": measured}
+
+
+def with_reply(context: dict | None, reply: str) -> dict | None:
+    """The breakdown with the final answer added: it joins the conversation, so the next request carries it."""
+    extra = round(len(reply or "") / CHARS_PER_TOKEN)
+    if not context or not extra:
+        return context
+    parts = [dict(p) for p in context["parts"]]
+    mine = next((p for p in parts if p["key"] == "assistant"), None)
+    if mine:
+        mine["tokens"] += extra
+    else:
+        parts.append({"key": "assistant", "tokens": extra})
+    return {**context, "parts": parts, "used": context["used"] + extra}
+
+
 async def _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices=frozenset()):
-    """Drop tools until the request fits the loaded context; raise if it still can't. Returns the tools to use."""
+    """Drop tools until the request fits the loaded context; raise if it still can't.
+
+    Returns the tools to use and the context size (None when the server doesn't say)."""
     limit = await providers.loaded_context(client, connection)
     if not limit:
-        return tools
+        return tools, None
     room = limit - CONTEXT_MARGIN
     for label, keep in (("Apps were", lambda t: t["function"]["name"] not in mcp_map), ("Tools were", lambda t: False)):
         if estimate_tokens(history, body.get("tools")) <= room or not body.get("tools"):
@@ -273,7 +328,7 @@ async def _fit_context(client, connection, history, body, tools, mcp_map, msg, e
         raise RuntimeError(f"{connection['model']} is loaded with a {limit:,}-token context, but this conversation needs about {need:,} tokens. "
                            "Raise the model's context length on the model server (in LM Studio: My Models → model settings → Context Length; "
                            "in Ollama: set OLLAMA_CONTEXT_LENGTH, e.g. 32768, and restart it), reload it, and try again.")
-    return tools
+    return tools, limit
 
 
 def _trim_context(history: list):
@@ -443,6 +498,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
     started, sent = time.perf_counter(), time.time()
+    limit, context = None, None
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10)) as client:
         # On-demand servers (LM Studio) load the model on first request; show that until output arrives.
@@ -462,12 +518,15 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             if offer_tools:
                 body["tools"] = tools
             if connection is not None:
-                tools = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
+                tools, limit = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
                 allowed_tool_names = {tool["function"]["name"] for tool in tools}
+            # An estimate now, so the header shows the request while it runs; the server's count replaces it after.
+            await emit("context", context_breakdown(body["messages"], body.get("tools"), limit))
             round_text, calls, finish = "", {}, None
             t0 = time.perf_counter()
             native_content = None
             streamed = False
+            round_usage = None
             try:
                 async for payload in providers.stream(client, connection, body, LLAMA, affinity=affinity, report_endpoint=is_helper):
                     if "_endpoint" in payload:
@@ -479,6 +538,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         await emit("loaded", None)
                     if "_native_content" in payload:native_content = payload["_native_content"]
                     if payload.get("usage"):
+                        round_usage = payload["usage"]
                         usage.record(user_id, usage_kind, payload["usage"], connection["model"] if connection else None)
                     ch = (payload.get("choices") or [None])[0]
                     if not ch:
@@ -525,6 +585,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                 await _note(msg, emit, f"{label} left out because the prompt was too long for {model}'s context. Raise its context length on the model server to use them.", shown_notices)
                 continue
             gen_s += time.perf_counter() - t0
+            context = context_breakdown(body["messages"], body.get("tools"), limit, round_usage)
+            await emit("context", context)
 
             if not calls or finish == "length":
                 break
@@ -615,6 +677,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                                            "write your final answer now using what you found.]")
 
     msg["content"] = BOX_MARKERS.sub("", TOOL_CALL_TEXT.sub("", msg["content"])).strip()
+    if context:
+        msg["context"] = with_reply(context, msg["content"])
     if tokens and gen_s:
         msg["stats"] = f"{tokens / gen_s:.1f} tok/s · {_duration(time.perf_counter() - started)}"
     return msg
