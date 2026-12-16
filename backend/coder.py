@@ -22,6 +22,7 @@ MODEL_RESULT_CHARS = 30_000      # one tool result, as the model sees it
 CHARS_PER_TOKEN = 3
 MIN_HISTORY_CHARS = 8_000        # room a session needs besides its system prompt and tools
 KEEP_RECENT_TOOL_RESULTS = 6     # never trim these when the context gets tight
+TRIM_TO = 0.7                    # when the history outgrows the context, trim it to this share of it
 REPEAT_WARN = 3                  # the same call with the same result this often in one request: warn the model
 REPEAT_STOP = 5                  # ...this often: take its tools away so it wraps up instead of looping
 DEFAULT_CONTEXT_CHARS = 200_000
@@ -327,21 +328,26 @@ def _shorten_arguments(call: dict) -> bool:
 
 def _trim(history: list, budget: int):
     """Make the history fit the character budget, cheapest losses first: old tool results, then the
-    long arguments of old tool calls, then whole early turns. The latest request is always kept."""
+    long arguments of old tool calls, then whole early turns. The latest request is always kept.
+
+    Once it has to trim, it trims down to TRIM_TO of the budget rather than just under it. Each trim changes
+    the start of the prompt, so the model server has to read the whole prompt again instead of reusing what it
+    already read; trimming a little every round near the limit made every round of a long session that slow."""
     total = sum(_size(m) for m in history)
     if total <= budget:
         return
+    target = int(budget * TRIM_TO)
     tool_idx = [i for i, m in enumerate(history) if m.get("role") == "tool"]
     for i in tool_idx[:-KEEP_RECENT_TOOL_RESULTS] if len(tool_idx) > KEEP_RECENT_TOOL_RESULTS else []:
-        if total <= budget:
+        if total <= target:
             return
         m = history[i]
         if len(m["content"]) > 300:
             total -= len(m["content"]) - 70
-            m["content"] = "[older tool output removed to save context; run the tool again if you need it]"
+            m["content"] = "[older tool output removed to save context; rely on what you concluded from it, and run the tool again only if you need details you no longer have]"
     call_idx = [i for i, m in enumerate(history) if m.get("role") == "assistant" and m.get("tool_calls")]
     for i in call_idx[:-KEEP_RECENT_TOOL_RESULTS] if len(call_idx) > KEEP_RECENT_TOOL_RESULTS else []:
-        if total <= budget:
+        if total <= target:
             return
         m = history[i]
         before = _size(m)
@@ -352,7 +358,7 @@ def _trim(history: list, budget: int):
     starts = [i for i, m in enumerate(history) if m.get("role") == "user"]
     cut = 0
     for start in starts[1:]:
-        if total <= budget:
+        if total <= target:
             break
         total -= sum(_size(m) for m in history[cut:start])
         cut = start
@@ -362,7 +368,7 @@ def _trim(history: list, budget: int):
         first = history[0]
         if isinstance(first.get("content"), str) and not first["content"].startswith(note):
             first["content"] = note + "\n\n" + first["content"]
-    if total <= budget:
+    if total <= target:
         return
     # Still too long: the latest request itself ran for many steps. Drop its oldest steps (a reply with the
     # tool results that answer it), keeping the request and the most recent steps.
@@ -376,7 +382,7 @@ def _trim(history: list, budget: int):
         i = end
     drop_to = start
     for begin, end in steps[:-KEEP_RECENT_TOOL_RESULTS]:
-        if total <= budget:
+        if total <= target:
             break
         total -= sum(_size(m) for m in history[begin:end])
         drop_to = end

@@ -88,7 +88,7 @@ class TrimTests(unittest.TestCase):
         self.assertLessEqual(sum(coder._size(m) for m in h), 120_000)
 
     def test_drops_early_turns_whole_when_nothing_else_is_left(self):
-        h = [m for t in range(10) for m in ({"role": "user", "content": "u" * 20_000}, {"role": "assistant", "content": "a" * 20_000})]
+        h = [m for t in range(20) for m in ({"role": "user", "content": "u" * 2_000}, {"role": "assistant", "content": "a" * 2_000})]
         h.append({"role": "user", "content": "the latest request"})
         coder._trim(h, 50_000)
         self.assertEqual(h[0]["role"], "user")
@@ -96,6 +96,25 @@ class TrimTests(unittest.TestCase):
         self.assertIn("removed to fit", h[0]["content"])
         self.assertLessEqual(sum(coder._size(m) for m in h), 50_000 + 100)
         self.assertGreater(len(h), 1)
+
+    def test_trims_with_headroom_so_the_next_rounds_keep_the_same_start(self):
+        # Trimming changes the start of the prompt, which makes the model server read all of it again. Trimming
+        # only just under the limit did that every round; with headroom, the rounds after a trim only append.
+        h = [{"role": "user", "content": "fix the build"}]
+        def step(n):
+            h.append({"role": "assistant", "content": "", "tool_calls": [call(n, path=f"f{n}.py")]})
+            h.append({"role": "tool", "tool_call_id": f"c{n}", "content": "r" * 4_000})
+        for n in range(30):
+            step(n)
+        coder._trim(h, 100_000)
+        self.assertLessEqual(sum(coder._size(m) for m in h), 100_000 * coder.TRIM_TO)
+        prompts = [json.dumps(h)]
+        for n in range(30, 35):
+            step(n)
+            coder._trim(h, 100_000)
+            prompts.append(json.dumps(h))
+        for before, after in zip(prompts, prompts[1:]):
+            self.assertTrue(after.startswith(before[:-1]))     # only appended to
 
     def test_never_drops_the_latest_request(self):
         h = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "x" * 99_000}]
