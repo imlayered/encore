@@ -170,7 +170,8 @@ class BusAndSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p["type"] for p in parts], ["text", "tool", "text"])
         self.assertEqual(parts[1]["status"], "done")
         self.assertEqual(parts[1]["output"], "ok")
-        self.assertEqual(saved["history"][-1]["role"], "tool")
+        # The closing reply is part of the history, so the next request knows how this one ended.
+        self.assertEqual(saved["history"][-1], {"role": "assistant", "content": "All tests pass."})
         self.assertIn("make test", json.dumps(rounds[1]["messages"]))
         self.assertIn("Working directory: /w", rounds[0]["messages"][0]["content"])
         events = [json.loads(q.get_nowait()[6:]) for _ in range(q.qsize())]
@@ -234,7 +235,7 @@ class BusAndSessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("tracker__close_issue", ro)
             self.assertFalse([n for n in (t["function"]["name"] for t in coder.tool_specs("auto", False, coder.app_tools({}))) if "__" in n])
 
-    async def test_repeating_the_same_call_is_warned_then_stopped(self):
+    async def test_a_looping_model_is_restarted_then_stopped(self):
         did = devices.pair(devices.create_pairing(1)["code"], "d", {"shell": "bash"})["device_id"]
         device = db.one("SELECT * FROM devices WHERE id=?", did)
         cid = db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model) VALUES(1,'fake','openai','http://x/v1','m')")
@@ -254,31 +255,96 @@ class BusAndSessionTest(unittest.IsolatedAsyncioTestCase):
                     out = {"_context": ("{}", {"context": {"cwd": "/w", "listing": "x"}})}.get(cmd["tool"], ("inactive\n[exit code 3]", {"exit_code": 3, "output": "inactive", "secs": 0.1}))
                     devices.deliver_result(device, {"id": cmd["id"], "ok": True, "output": out[0], "display": out[1]})
 
+        def request(body):     # the messages of the latest request
+            msgs = body["messages"]
+            return msgs[max(i for i, m in enumerate(msgs) if m["role"] == "user"):]
+
         bot = asyncio.create_task(agent_loop())
         await asyncio.sleep(0)
         with patch.object(providers, "stream", fake_stream), patch.object(providers, "loaded_context", return_value=None):
             s = coder.create(1, did, "/w", "auto", {"connection_id": cid, "model": "m"})
             run = coder.start_turn(s, "start the app")
             await asyncio.wait_for(run.task, 10)
-            self.assertEqual(len(rounds), coder.REPEAT_STOP + 1)     # four calls, then one round with no tools
+            stop = coder.REPEAT_STOP
+            # Warned at the second repeat; at the fourth its repeated steps are cleared out and it carries on, twice;
+            # after that its tools go and it has to say what it found.
+            self.assertEqual(len(rounds), stop * (coder.MAX_LOOP_RESTARTS + 1) + 1)
+            self.assertIn("exact call 2 times", json.dumps(request(rounds[2])))
+            self.assertNotIn("exact call", json.dumps(request(rounds[1])))
+            restarted = request(rounds[stop])
+            self.assertEqual(len([m for m in restarted if m["role"] == "tool"]), 1)    # only the first run is left
+            self.assertIn("encore restarted you", restarted[-1]["content"])
             self.assertNotIn("tools", rounds[-1])
-            results = [m["content"] for m in s["history"] if m["role"] == "tool"]
-            self.assertIn("exact call 2 times", results[1])
-            self.assertNotIn("exact call", results[0])
-            self.assertIn("tools are switched off", results[-1])
-            self.assertTrue(any(p["type"] == "notice" and "repeating" in p["text"] for p in s["messages"][-1]["parts"]))
+            self.assertIn("tools are switched off", json.dumps(request(rounds[-1])))
+            notices = [p["text"] for p in s["messages"][-1]["parts"] if p["type"] == "notice"]
+            self.assertEqual(len([n for n in notices if "restarted it" in n]), coder.MAX_LOOP_RESTARTS)
+            self.assertIn("repeating", notices[-1])
+            self.assertEqual(s["history"][-1]["content"], "It never came up; here's what I found.")
             # At the usual low temperature a stuck model repeats itself word for word; after a repeat it gets more room.
             self.assertEqual([r["temperature"] for r in rounds[:3]], [0.3, 0.3, coder.REPEAT_TEMPERATURE])
+            self.assertEqual(rounds[stop]["temperature"], coder.REPEAT_TEMPERATURE)
 
-            # "continue" doesn't start the count over: the same call is warned about the first time it comes back.
+            # "continue" is a fresh start, and the model sees how the last request ended.
             rounds.clear()
             run = coder.start_turn(s, "continue")
             await asyncio.wait_for(run.task, 10)
-            self.assertEqual(len(rounds), coder.REPEAT_STOP - coder.REPEAT_WARN + 2)
-            results = [m["content"] for m in s["history"] if m["role"] == "tool"][coder.REPEAT_STOP:]
-            self.assertIn("exact call", results[0])
-            self.assertIn("tools are switched off", results[-1])
+            self.assertEqual(rounds[0]["temperature"], 0.3)
+            self.assertIn("It never came up", json.dumps(rounds[0]["messages"]))
         bot.cancel()
+
+    async def test_the_same_output_after_an_edit_is_not_a_repeat(self):
+        test = ("run_command", {"command": "pytest -q"})
+        steps = [[test]]
+        for n in range(3):
+            steps += [[("edit_file", {"path": "a.py", "old_text": str(n), "new_text": str(n + 1)})], [test]]
+        s, rounds = await self._scripted(steps + [[test], [test], "Still failing."])
+        results = [m["content"] for m in s["history"] if m["role"] == "tool"]
+        self.assertFalse([r for r in results[:7] if "exact call" in r])
+        self.assertIn("exact call 2 times", results[7])     # running it again with nothing in between is
+        self.assertEqual(s["history"][-1]["content"], "Still failing.")
+
+    async def test_reasoning_goes_back_to_the_model_within_its_request(self):
+        did = devices.pair(devices.create_pairing(1)["code"], "d", {"shell": "bash"})["device_id"]
+        device = db.one("SELECT * FROM devices WHERE id=?", did)
+        cid = db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model) VALUES(1,'fake','llama','http://x/v1','m')")
+        rounds = []
+
+        async def fake_stream(client, connection, body, local, **kwargs):
+            rounds.append(json.loads(json.dumps(body["messages"])))
+            if len(rounds) % 2:
+                yield {"choices": [{"delta": {"reasoning_content": "I should look at a.py first."}}]}
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"c{len(rounds)}", "function": {
+                    "name": "read_file", "arguments": '{"path": "a.py"}'}}]}, "finish_reason": "tool_calls"}]}
+            else:
+                yield {"choices": [{"delta": {"content": "```\n<tool_call>{}</tool_call>\n```\nIt's fine."}, "finish_reason": "stop"}]}
+
+        async def agent_loop():
+            while True:
+                for cmd in await devices.poll(device, [], None):
+                    devices.deliver_result(device, {"id": cmd["id"], "ok": True, "output": "x = 1", "display": {}})
+
+        bot = asyncio.create_task(agent_loop())
+        with patch.object(providers, "stream", fake_stream), patch.object(providers, "loaded_context", return_value=None):
+            s = coder.create(1, did, "/w", "auto", {"connection_id": cid, "model": "m", "snapshot": {"cwd": "/w"}})
+            await asyncio.wait_for(coder.start_turn(s, "check a.py").task, 10)
+            await asyncio.wait_for(coder.start_turn(s, "again").task, 10)
+        bot.cancel()
+        step = next(m for m in rounds[1] if m.get("tool_calls"))
+        self.assertEqual(step["reasoning_content"], "I should look at a.py first.")
+        later = [m for m in rounds[3] if m.get("tool_calls")]
+        self.assertNotIn("reasoning_content", later[0])     # an older request's reasoning is left out
+        self.assertEqual(later[1]["reasoning_content"], "I should look at a.py first.")
+        self.assertEqual(s["history"][-1]["content"], "It's fine.")      # tool calls written as text are dropped
+        self.assertEqual([p["text"] for p in s["messages"][-1]["parts"] if p["type"] == "text"], ["It's fine."])
+
+    def test_an_old_session_gets_its_last_reply_back(self):
+        h = [{"role": "user", "content": "fix it"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}]},
+             {"role": "tool", "tool_call_id": "a", "content": "ok"}]
+        last = {"role": "assistant", "parts": [{"type": "text", "text": "Looking."}, {"type": "tool"}, {"type": "text", "text": "Fixed it."}]}
+        coder._close_request(h, last)
+        self.assertEqual(h[-1], {"role": "assistant", "content": "Fixed it."})
+        coder._close_request(h, last)
+        self.assertEqual(len(h), 4)     # only when the history ends on a tool result
 
     async def _scripted(self, replies, prompt="do it", on_round=None):
         """Run one turn against a fake model that sends `replies` in order (lists of (tool, args), or text)."""
