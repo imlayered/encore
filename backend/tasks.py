@@ -18,6 +18,7 @@ def user_settings(user_id: int) -> dict:
     onboarded = bool(row) or bool(db.one("SELECT 1 FROM chats WHERE user_id=? LIMIT 1", user_id))
     return {"onboarded": onboarded, "default_connection_id": None, "default_model": "",
             "system_connection_id": None, "system_model": "",
+            "helper_connection_id": None, "helper_model": "",   # coding agents' helpers; None = the session's model
             "custom": "", "temp": 0.7, "memory": True, "display_name": "", "default_reasoning": "off",
             "default_web": True, "default_apps": True, "auto_scroll": True, "suggestions_enabled": True, "show_metrics": True,
             "system_tasks": True,   # chat titles and suggestions written by the System model

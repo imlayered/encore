@@ -62,6 +62,100 @@ DELEGATE_TOOL = {"type": "function", "function": {
         "title": {"type": "string", "description": "A short label for the user, e.g. 'Compare laptop prices'"}},
         "required": ["task"]}}}
 MAX_HELPERS = 8           # helpers one reply can start at once
+
+# A checklist pinned under the reply, and questions with options: for chats and coding sessions, where the user watches.
+PLAN_MAX_ITEMS = 7        # short enough to read at a glance
+PLAN_ITEM_CHARS = 80
+PLAN_NUDGE_CALLS = 3      # tool calls without a plan update before the model is reminded to tick items off
+ASK_MAX_OPTIONS = 3
+PLAN_TOOL = {"type": "function", "function": {
+    "name": "update_plan",
+    "description": "Show the user a short checklist of the steps for this request, pinned under your reply. Call it first "
+                   "for any request with more than two or three steps, then again each time you finish an item. Send the whole "
+                   "list each time: 3-6 items of a few words each, exactly one in_progress, finished ones done. End with every "
+                   "item done, or drop the ones you decided not to do.",
+    "parameters": {"type": "object", "properties": {
+        "items": {"type": "array", "description": f"The whole list, in order (at most {PLAN_MAX_ITEMS})", "items": {
+            "type": "object", "properties": {
+                "text": {"type": "string", "description": "A few words, e.g. 'Compare prices'"},
+                "status": {"type": "string", "enum": ["pending", "in_progress", "done"]}},
+            "required": ["text", "status"]}}},
+        "required": ["items"]}}}
+ASK_TOOL = {"type": "function", "function": {
+    "name": "ask_user",
+    "description": "Ask the user a question and wait for the answer. Use it only when a decision is genuinely theirs (which "
+                   "approach, an ambiguous request, a trade-off) and you can't settle it yourself. Offer 2-3 concrete options "
+                   "and mark the one you'd pick as recommended; the user can also type their own answer.",
+    "parameters": {"type": "object", "properties": {
+        "question": {"type": "string", "description": "One clear question"},
+        "options": {"type": "array", "description": "2-3 options", "items": {"type": "object", "properties": {
+            "label": {"type": "string", "description": "A few words"},
+            "description": {"type": "string", "description": "One short sentence: what this means or costs"},
+            "recommended": {"type": "boolean", "description": "true on exactly one option: the one you'd pick"}},
+            "required": ["label"]}}},
+        "required": ["question", "options"]}}}
+PLAN_TOOL_NAMES = {"update_plan", "ask_user"}
+
+
+def clean_plan(args: dict) -> tuple[list | None, str]:
+    """The checklist from an update_plan call, kept short, and the text for the model (an error when items is None)."""
+    raw = args.get("items") if isinstance(args, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return None, "Error: items must be a non-empty list of {text, status}."
+    items = []
+    for item in raw[:PLAN_MAX_ITEMS]:
+        if isinstance(item, str):
+            item = {"text": item}
+        if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+            continue
+        status = item.get("status") if item.get("status") in ("pending", "in_progress", "done") else "pending"
+        items.append({"text": " ".join(str(item["text"]).split())[:PLAN_ITEM_CHARS], "status": status})
+    if not items:
+        return None, "Error: every item needs a text."
+    done = sum(i["status"] == "done" for i in items)
+    note = f"Plan updated: {done} of {len(items)} done."
+    if len(raw) > PLAN_MAX_ITEMS:
+        note += f" Only the first {PLAN_MAX_ITEMS} items were kept: keep the list short."
+    if done < len(items):
+        note += " Mark each item done with update_plan as soon as it's finished."
+    return items, note
+
+
+def plan_reminder(plan: list | None, calls_since: int) -> str:
+    """A nudge for the end of a tool result when the model has worked a while without updating its list."""
+    if not plan or all(i["status"] == "done" for i in plan) or calls_since < PLAN_NUDGE_CALLS:
+        return ""
+    left = ", ".join(f"'{i['text']}' ({i['status'].replace('_', ' ')})" for i in plan if i["status"] != "done")
+    return (f"\n\n[Checklist, not done yet: {left}. If you've finished any of these, mark them done with update_plan "
+            "now; keep the item you're working on in_progress.]")
+
+
+def clean_question(args: dict, step_id: str) -> dict | str:
+    """The question step for an ask_user call (2-3 options, exactly one recommended), or an error for the model."""
+    args = args if isinstance(args, dict) else {}
+    question = str(args.get("question") or "").strip()[:1000]
+    options = []
+    for o in args.get("options") or []:
+        if isinstance(o, str):
+            o = {"label": o}
+        if isinstance(o, dict) and str(o.get("label") or "").strip():
+            options.append({"label": " ".join(str(o["label"]).split())[:120],
+                            "description": " ".join(str(o.get("description") or "").split())[:300],
+                            "recommended": o.get("recommended") is True})
+    options = options[:ASK_MAX_OPTIONS]
+    if not question or len(options) < 2:
+        return "Error: ask_user needs a question and 2-3 options, each with a label."
+    first = next((n for n, o in enumerate(options) if o["recommended"]), 0)
+    for n, o in enumerate(options):
+        o["recommended"] = n == first
+    return {"type": "question", "id": step_id, "question": question, "options": options, "status": "waiting"}
+
+
+def answer_text(step: dict) -> str:
+    """What the model is told about the user's answer to its question."""
+    text = step["answer"]
+    picked = any(o["label"] == text for o in step["options"])
+    return f"The user answered: {text}" + ("" if picked else "\n(Their own words, not one of your options.)")
 HELPER_TOOL_BUDGET = 8    # tool calls per helper
 _NUMBERS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
 AGENTS_ASKED = re.compile(r"\b(?:use|using|with|run|start|spin up|launch|deploy|split (?:it|this|the work) (?:between|across|among))\s+"
@@ -120,18 +214,21 @@ TOOL_CALL_TEXT = re.compile(r"<tool_call>.*?(</tool_call>|$)", re.S)
 BOX_MARKERS = re.compile(r"<\|(?:begin|end)_of_box\|>")
 
 
-def with_clock(messages: list, settings: dict | str | None = None) -> list:
-    """The messages to send, with the current time on the newest user message.
+def with_clock(messages: list, settings: dict | str | None = None, at: float | None = None) -> list:
+    """The messages to send, with the time on the newest user message.
 
     The time lives there rather than in the system prompt because the server reuses the processed
     start of a conversation only while it stays byte-identical: a clock at the top changes every
-    minute and forces it to re-read the whole conversation (minutes, on a long chat)."""
+    minute and forces it to re-read the whole conversation (minutes, on a long chat). For the same
+    reason a loop that answers one message in many tool steps passes `at`, the time that message was
+    sent: with the current time instead, every new minute would re-read all the steps after it."""
     out = list(messages)
     for i in range(len(out) - 1, -1, -1):
         m = out[i]
         if m.get("role") != "user":
             continue
-        stamp = f"[Sent {clock.now(settings).strftime('%a %Y-%m-%d %H:%M %Z')}]\n"
+        when = clock.from_ts(at, settings) if at is not None else clock.now(settings)
+        stamp = f"[Sent {when.strftime('%a %Y-%m-%d %H:%M %Z')}]\n"
         content = m.get("content")
         if isinstance(content, str):
             out[i] = {**m, "content": stamp + content}
@@ -159,6 +256,13 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
          "(no \"The user wants…\" or \"I should call…\") — just give the answer.")
     if incognito:
         s += "\nThis is an incognito conversation. Chat history is not saved. Memory changes, reminders, and connected apps are unavailable; do not claim to save anything. Saved personalization, if provided, is read-only."
+    if not task_mode:
+        s += ("\n\nFor a request that takes several steps of work (research across several sources, a multi-part task), "
+              "make update_plan your first call: a checklist of 3-6 items of a few words each, the first in_progress. Each "
+              "time you finish an item, call update_plan again with it done and the next in_progress. Skip it for simple "
+              "questions and quick answers. When a request is ambiguous in a way that changes your answer, or a choice is "
+              "genuinely the user's, call ask_user with 2-3 concrete options and mark the one you'd pick as recommended; "
+              "don't ask about things you can reasonably decide yourself.")
     if not task_mode and not incognito:
         s += ("\nYou can create, list and cancel real reminders via create_reminder, list_reminders and cancel_reminder. "
               "For explicit reminder requests, call the tool; only confirm a reminder after it succeeds. "
@@ -209,12 +313,14 @@ CONTEXT_OVERFLOW = re.compile(r"(?:greater|longer) than the context length|excee
 
 
 def _duration(seconds):
-    """Total reply time for the stats line: 4.2s, 38s, 2m 05s."""
+    """Total reply time for the stats line: 4.2s, 38s, 2m 05s, 1h 50m."""
     if seconds < 10:
         return f"{seconds:.1f}s"
     if seconds < 60:
         return f"{seconds:.0f}s"
-    return f"{int(seconds // 60)}m {int(seconds % 60):02d}s"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m {int(seconds % 60):02d}s"
+    return f"{int(seconds // 3600)}h {int(seconds % 3600 // 60):02d}m"
 
 
 def _drop_tools(tools, mcp_map):
@@ -249,11 +355,64 @@ def estimate_tokens(history: list, tools: list | None) -> int:
     return int(chars / CHARS_PER_TOKEN) + images * 1000
 
 
+IMAGE_TOKENS = 1000      # a flat guess per image; servers differ a lot
+
+
+def context_breakdown(messages: list, tools: list | None, limit: int | None, usage: dict | None = None) -> dict:
+    """What fills the model's context, for the context menu in the header.
+
+    The parts are estimated from their length; when the server reported how many prompt tokens it
+    really read (`usage`), they are scaled to add up to that.
+    """
+    chars = {"system": 0, "tools": len(json.dumps(tools)) * CHARS_PER_TOKEN / TOOL_CHARS_PER_TOKEN if tools else 0,
+             "user": 0, "assistant": 0, "tool": 0}
+    images = 0
+    for m in messages:
+        role = m.get("role")
+        key = role if role in chars else "user"
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if part.get("type") == "image_url":
+                    images += 1
+                else:
+                    chars[key] += len(part.get("text") or "")
+        else:
+            chars[key] += len(content or "")
+        if m.get("tool_calls"):
+            chars["assistant"] += len(json.dumps(m["tool_calls"]))
+    tokens = {k: v / CHARS_PER_TOKEN for k, v in chars.items()}
+    tokens["images"] = images * IMAGE_TOKENS
+    prompt = (usage or {}).get("prompt_tokens")
+    measured = isinstance(prompt, int) and prompt > 0
+    estimate = sum(tokens.values())
+    if measured and estimate:
+        tokens = {k: v * prompt / estimate for k, v in tokens.items()}
+    parts = [{"key": k, "tokens": round(v)} for k, v in tokens.items() if round(v) > 0]
+    return {"used": sum(p["tokens"] for p in parts), "limit": limit or None, "parts": parts, "measured": measured}
+
+
+def with_reply(context: dict | None, reply: str) -> dict | None:
+    """The breakdown with the final answer added: it joins the conversation, so the next request carries it."""
+    extra = round(len(reply or "") / CHARS_PER_TOKEN)
+    if not context or not extra:
+        return context
+    parts = [dict(p) for p in context["parts"]]
+    mine = next((p for p in parts if p["key"] == "assistant"), None)
+    if mine:
+        mine["tokens"] += extra
+    else:
+        parts.append({"key": "assistant", "tokens": extra})
+    return {**context, "parts": parts, "used": context["used"] + extra}
+
+
 async def _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices=frozenset()):
-    """Drop tools until the request fits the loaded context; raise if it still can't. Returns the tools to use."""
+    """Drop tools until the request fits the loaded context; raise if it still can't.
+
+    Returns the tools to use and the context size (None when the server doesn't say)."""
     limit = await providers.loaded_context(client, connection)
     if not limit:
-        return tools
+        return tools, None
     room = limit - CONTEXT_MARGIN
     for label, keep in (("Apps were", lambda t: t["function"]["name"] not in mcp_map), ("Tools were", lambda t: False)):
         if estimate_tokens(history, body.get("tools")) <= room or not body.get("tools"):
@@ -270,7 +429,7 @@ async def _fit_context(client, connection, history, body, tools, mcp_map, msg, e
         raise RuntimeError(f"{connection['model']} is loaded with a {limit:,}-token context, but this conversation needs about {need:,} tokens. "
                            "Raise the model's context length on the model server (in LM Studio: My Models → model settings → Context Length; "
                            "in Ollama: set OLLAMA_CONTEXT_LENGTH, e.g. 32768, and restart it), reload it, and try again.")
-    return tools
+    return tools, limit
 
 
 def _trim_context(history: list):
@@ -411,12 +570,15 @@ def thinking_options(think=False, reasoning_level=None):
 
 async def run_agent(history: list, *, settings: dict, web: bool, think: bool, use_mcp: bool,
                     budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset(), affinity: str | None = None,
-                    helpers: bool = False, is_helper: bool = False, images: dict | None = None) -> dict:
+                    helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
 
     on_event(kind, msg) is awaited on progress: "content", "reasoning", "steps", "content_set", and for a helper
     "endpoint" (the name of the server answering). helpers offers the delegate tool: helper agents that run
     this same loop in parallel, each with its own affinity so a pool spreads them over its servers.
+
+    ask, when the user is watching: awaited with a question step (from ask_user) and returns their answer. It also
+    turns on update_plan, a checklist sent to on_event as "plan".
     """
     msg = {"role": "assistant", "content": "", "reasoning": "", "steps": []}
     emit = on_event or (lambda *a: asyncio.sleep(0))
@@ -437,9 +599,13 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         images = {"url": settings["comfyui_url"], "workflow": settings["image_workflow"], "owner": user_id}
     if images:
         tools.append(imagegen.tool_for(images["workflow"]))
+    if ask is not None and not is_helper:
+        tools += [PLAN_TOOL, ASK_TOOL]
+    plan_calls = 0
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
-    started = time.perf_counter()
+    started, sent = time.perf_counter(), time.time()
+    limit, context = None, None
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10)) as client:
         # On-demand servers (LM Studio) load the model on first request; show that until output arrives.
@@ -449,7 +615,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         while True:
             offer_tools = tools and calls_used < budget
             _trim_context(history)
-            messages = with_clock(history, settings)
+            messages = with_clock(history, settings, sent)
             if asked and "delegate" in allowed_tool_names:
                 messages = _ask_for_helpers(messages, asked)
             body = {"messages": messages, "stream": True, "temperature": settings.get("temp", 0.7),
@@ -459,12 +625,15 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             if offer_tools:
                 body["tools"] = tools
             if connection is not None:
-                tools = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
+                tools, limit = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
                 allowed_tool_names = {tool["function"]["name"] for tool in tools}
+            # An estimate now, so the header shows the request while it runs; the server's count replaces it after.
+            await emit("context", context_breakdown(body["messages"], body.get("tools"), limit))
             round_text, calls, finish = "", {}, None
             t0 = time.perf_counter()
             native_content = None
             streamed = False
+            round_usage = None
             try:
                 async for payload in providers.stream(client, connection, body, LLAMA, affinity=affinity, report_endpoint=is_helper):
                     if "_endpoint" in payload:
@@ -476,6 +645,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         await emit("loaded", None)
                     if "_native_content" in payload:native_content = payload["_native_content"]
                     if payload.get("usage"):
+                        round_usage = payload["usage"]
                         usage.record(user_id, usage_kind, payload["usage"], connection["model"] if connection else None)
                     ch = (payload.get("choices") or [None])[0]
                     if not ch:
@@ -522,6 +692,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                 await _note(msg, emit, f"{label} left out because the prompt was too long for {model}'s context. Raise its context length on the model server to use them.", shown_notices)
                 continue
             gen_s += time.perf_counter() - t0
+            context = context_breakdown(body["messages"], body.get("tools"), limit, round_usage)
+            await emit("context", context)
 
             if not calls or finish == "length":
                 break
@@ -572,6 +744,29 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         history.append({"role": "tool", "tool_call_id": call["id"], "content":
                                         f"Error: start at most {MAX_HELPERS} helpers at once. Start this one after the others report back."})
                         continue
+                    if name in PLAN_TOOL_NAMES and name in allowed_tool_names:     # not counted against the budget
+                        try:
+                            args = json.loads(call["function"]["arguments"] or "{}")
+                        except ValueError:
+                            args = {}
+                        if name == "update_plan":
+                            items, result = clean_plan(args)
+                            if items is not None:
+                                msg["plan"], plan_calls = items, 0
+                                await emit("plan", items)
+                        else:
+                            step = clean_question(args, call["id"])
+                            if isinstance(step, str):
+                                result = step
+                            else:
+                                msg["steps"].append(step)
+                                await emit("steps", msg)
+                                step["answer"] = str(await ask(step))[:4000]
+                                step["status"] = "answered"
+                                await emit("steps", msg)
+                                result = answer_text(step)
+                        history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+                        continue
                     is_memory = name in MEMORY_TOOL_NAMES and name in allowed_tool_names
                     if calls_used >= budget and not is_memory:
                         history.append({"role": "tool", "tool_call_id": call["id"],
@@ -593,6 +788,10 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         result = await _run_tool(name, args, mcp_map, step, user_id, settings, connection, images)
                     step.pop("pending", None)
                     await emit("steps", msg)
+                    plan_calls += 1
+                    nudge = plan_reminder(msg.get("plan"), plan_calls)
+                    if nudge:
+                        result, plan_calls = result + nudge, 0
                     history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
             finally:
                 pending = [task for _, task in started_helpers.values() if not task.done()]
@@ -612,6 +811,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                                            "write your final answer now using what you found.]")
 
     msg["content"] = BOX_MARKERS.sub("", TOOL_CALL_TEXT.sub("", msg["content"])).strip()
+    if context:
+        msg["context"] = with_reply(context, msg["content"])
     if tokens and gen_s:
         msg["stats"] = f"{tokens / gen_s:.1f} tok/s · {_duration(time.perf_counter() - started)}"
     return msg

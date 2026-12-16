@@ -2,6 +2,7 @@
 //  encore front-end: auth, chats, background tasks, schedules, connectors
 // =====================================================================
 const $ = (id) => document.getElementById(id);
+const toBottomBtn = document.getElementById("toBottom");   // moves between reply boxes, so keep hold of it
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const icon = (n, extra = "") => `<svg class="i ${extra}"><use href="#i-${n}"/></svg>`;
 
@@ -417,7 +418,7 @@ function markdownBlocks(src) {
   return out;
 }
 function flash(btn, label) { const old = btn.innerHTML; btn.innerHTML = icon("check") + (label || ""); setTimeout(() => btn.innerHTML = old, 1300); }
-window.copyCode = (btn) => { navigator.clipboard.writeText(btn.closest("pre").querySelector("code").innerText); flash(btn, "Copied"); };
+window.copyCode = (btn) => copyCommand(btn, btn.closest("pre").querySelector("code").innerText, "Copied");
 
 // ---------------------------------------------------------------- small helpers
 const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return u; } };
@@ -462,6 +463,66 @@ function dur(a, b) { const s = Math.round((b || Date.now() / 1000) - a); return 
 // =====================================================================
 function go(hash) { const target = hash || "#"; if ((location.hash || "#") !== target) location.hash = target; else route(); }
 window.addEventListener("hashchange", route);
+// =====================================================================
+//  Context usage (header button + breakdown)
+// =====================================================================
+const CTX_LABELS = { system: "System prompt & memory", tools: "Tool definitions", user: "Your messages", assistant: "Replies & tool calls", tool: "Tool results", images: "Images" };
+const CTX_CODE_LABELS = { ...CTX_LABELS, system: "System prompt & project" };
+function currentContext() {
+  if (S.view === "chat") {
+    if (S.liveContext && S.liveContext.session === S.chatSession) return S.liveContext.v;
+    const msgs = S.chat?.messages || [];
+    for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].context) return msgs[i].context;
+  } else if (S.view === "code") {
+    const msgs = S.code?.session?.messages || [];
+    for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].context) return msgs[i].context;
+  }
+  return null;
+}
+const ctxNum = n => n >= 10000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : Number(n || 0).toLocaleString();
+function renderContext() {
+  const ctx = currentContext(), btn = $("ctxBtn");
+  btn.hidden = !ctx;
+  if (!ctx) { if ($("ctxMenu").matches(":popover-open")) $("ctxMenu").hidePopover(); return; }
+  const pct = ctx.limit ? Math.min(100, ctx.used / ctx.limit * 100) : null;
+  $("ctxRingFill").setAttribute("stroke-dasharray", `${pct ?? 0} 100`);
+  $("ctxBtnLabel").textContent = pct != null ? `${pct < 1 && ctx.used ? "<1" : Math.round(pct)}%` : ctxNum(ctx.used);
+  btn.classList.toggle("warn", pct != null && pct >= 75 && pct < 90);
+  btn.classList.toggle("full", pct != null && pct >= 90);
+  btn.title = pct != null ? `Context: ${ctx.used.toLocaleString()} of ${ctx.limit.toLocaleString()} tokens used` : `Context: about ${ctx.used.toLocaleString()} tokens`;
+  btn.setAttribute("aria-label", btn.title);
+  if ($("ctxMenu").matches(":popover-open")) fillContextMenu(ctx);
+}
+function fillContextMenu(ctx) {
+  const labels = S.view === "code" ? CTX_CODE_LABELS : CTX_LABELS;
+  const total = ctx.limit || ctx.used || 1, share = n => n / total * 100;
+  const pctText = n => { const p = share(n); return p > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`; };
+  const parts = ctx.parts.filter(p => p.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+  const free = ctx.limit ? Math.max(0, ctx.limit - ctx.used) : null;
+  const bar = parts.map(p => `<i class="ctx-${esc(p.key)}" style="width:${share(p.tokens).toFixed(2)}%" title="${esc(labels[p.key] || p.key)}"></i>`).join("");
+  const rows = parts.map(p => `<span class="ctx-dot ctx-${esc(p.key)}"></span><span class="lbl">${esc(labels[p.key] || p.key)}</span><span class="num">${ctxNum(p.tokens)}</span><span class="pct">${pctText(p.tokens)}</span>`).join("")
+    + (free != null ? `<span class="ctx-dot ctx-free"></span><span class="lbl free">Free space</span><span class="num">${ctxNum(free)}</span><span class="pct">${pctText(free)}</span>` : "");
+  const note = (ctx.measured ? "Total as counted by the model server at the last request; the split is estimated from text length."
+    : "Estimated from text length; the model server didn't report a count.")
+    + (ctx.limit ? "" : " The server didn't report its context size either.")
+    + (S.view === "chat" && ctx.limit && ctx.used / ctx.limit >= 0.75 ? " Older tool output is trimmed as the chat grows; a new chat starts fresh." : "");
+  setHTML($("ctxMenu"), `<div class="ctx-head"><strong>Context</strong><span>${ctx.limit ? `${pctText(ctx.used)} used` : ""}</span></div>
+    <div class="ctx-total">${ctx.used.toLocaleString()}${ctx.limit ? ` / ${ctx.limit.toLocaleString()}` : ""} tokens</div>
+    <div class="ctx-bar" role="img" aria-label="Context used by part">${bar}</div>
+    <div class="ctx-rows">${rows}</div><div class="ctx-note">${esc(note)}</div>`);
+}
+$("ctxBtn").onclick = () => {
+  const menu = $("ctxMenu"), b = $("ctxBtn").getBoundingClientRect();
+  const ctx = currentContext(); if (!ctx) return;
+  fillContextMenu(ctx);
+  const width = Math.min(300, innerWidth - 20);
+  menu.style.top = (b.bottom + 8) + "px";
+  menu.style.left = Math.max(10, Math.min(b.right - width, innerWidth - width - 10)) + "px";
+  menu.togglePopover();
+};
+$("ctxMenu").addEventListener("toggle", event => $("ctxBtn").setAttribute("aria-expanded", String(event.newState === "open")));
+window.addEventListener("resize", () => { if ($("ctxMenu").matches(":popover-open")) $("ctxMenu").hidePopover(); });
+
 async function route() {
   if (!S.user) return;
   if (S.controller) S.controller.abort();
@@ -474,6 +535,7 @@ async function route() {
   if ((m = h.match(/^task\/(\d+)$/))) return showTask(+m[1]);
   if (h === "scheduled") return showSchedules();
   if (h === "agents") return showAgents();
+  if (h === "share") { history.replaceState(null, "", location.pathname); openSettingsTab("share"); return openChat(null); }
   if ((m = h.match(/^code\/(.+)$/))) return showCodeSession(m[1]);
   if ((m = h.match(/^c\/(.+)$/))) return openChat(m[1]);
   return openChat(null);
@@ -481,6 +543,7 @@ async function route() {
 function setView(v) {
   if (v !== "chat" && S.incognito) discardIncognito();
   S.view = v;
+  $("composerWrap").prepend(toBottomBtn); toBottomBtn.classList.remove("show");   // out of the page about to be replaced
   $("view").classList.remove("cs-view");
   $("composerWrap").hidden = v !== "chat" || modelUnavailable();
   $("modelBanner").hidden = true;
@@ -490,6 +553,7 @@ function setView(v) {
   $("navAgents").classList.toggle("active", v === "agents" || v === "code");
   if (v !== "chat") S.chatId = null;
   renderSidebar();
+  renderContext();
   if (innerWidth < 800) setSidebar(false);
 }
 
@@ -739,7 +803,7 @@ function stepHtml(s) {
 
 function assistantEl() {
   const wrap = document.createElement("div"); wrap.className = "msg assistant";
-  wrap.innerHTML = `<div class="mem-slot"></div><div class="act-slot"></div><div class="content"></div><div class="img-slot"></div><div class="src-slot"></div><div class="msg-actions"></div>`;
+  wrap.innerHTML = `<div class="mem-slot"></div><div class="act-slot"></div><div class="q-slot"></div><div class="content"></div><div class="img-slot"></div><div class="src-slot"></div><div class="msg-actions"></div>`;
   return wrap;
 }
 
@@ -760,7 +824,13 @@ function fillAssistant(wrap, m, live, opts = {}) {
     wrap.querySelectorAll(".mem-note").forEach(b => b.onclick = () => { modal.classList.add("show"); showTab("memory"); });
 
   const slot = wrap.querySelector(".act-slot");
-  const steps = (m.steps || []).filter(s => s.type !== "memory" && s.type !== "notice");
+  const steps = (m.steps || []).filter(s => s.type !== "memory" && s.type !== "notice" && s.type !== "question");
+  const qSlot = wrap.querySelector(".q-slot"), questions = (m.steps || []).filter(s => s.type === "question");
+  while (qSlot.children.length > questions.length) qSlot.lastElementChild.remove();
+  questions.forEach((q, n) => {
+    const el = qSlot.children[n] || qSlot.appendChild(document.createElement("div"));
+    renderQuestion(el, q, "/api/chat/answer", live && q.status === "waiting");
+  });
   if (m.reasoning || steps.length) {
     const busy = live && !m.content;
     const nS = steps.filter(s => s.type === "search").length;
@@ -833,7 +903,7 @@ function fillAssistant(wrap, m, live, opts = {}) {
     (m.model ? `<span class="reply-model" title="${esc(m.model)}">${esc(m.model.split("/").pop())}</span>` : "") +
     (m.stats ? `<span class="stats">${esc(m.stats)}</span>` : "");
   const cp = actions.querySelector("[data-copy]");
-  if (cp) cp.onclick = () => { navigator.clipboard.writeText(answer); flash(cp); };
+  if (cp) cp.onclick = () => copyCommand(cp, answer);
 }
 // Errors live in m.error, never in the text: a paragraph starting with ⚠️ is the model's own words.
 function splitReplyError(m) {
@@ -859,7 +929,7 @@ function userEl(content, opts = {}) {
     const img = document.createElement("img"); img.src = src; img.alt = "Attached image"; img.className = "message-image"; bubble.appendChild(img);
   }
   const [cp, ed] = wrap.querySelectorAll(".msg-actions button");
-  cp.onclick = () => { navigator.clipboard.writeText(content); flash(cp); };
+  cp.onclick = () => copyCommand(cp, content);
   if (ed) ed.onclick = opts.onEdit;
   return wrap;
 }
@@ -867,23 +937,26 @@ function userEl(content, opts = {}) {
 // scroll handling
 // `stick` = keep following new output. Any upward scroll by the user turns it off at once (a wheel notch
 // is ~100px, so "still near the bottom" can't be the test: streaming would pull them straight back);
-// scrolling back down to the bottom turns it on again.
+// scrolling back down to the bottom turns it on again. Only reaching the bottom does: rejoining "nearly
+// there" snapped people who were reading the last lines down to the end.
 let stick = true, lastScrollTop = 0;
+const TO_BOTTOM_GAP = 200;      // px from the bottom before the ↓ button shows
 const scrollGap = el => el.scrollHeight - el.scrollTop - el.clientHeight;
+function syncToBottom() {
+  const btn = toBottomBtn, host = S.view === "code" ? $("csComposer") : S.view === "chat" ? $("composerWrap") : null;
+  if (host && btn.parentElement !== host) host.prepend(btn);     // it sits above whichever reply box is showing
+  btn.classList.toggle("show", !!host && !host.hidden && scrollGap($("scroll")) > TO_BOTTOM_GAP);
+}
 $("scroll").addEventListener("scroll", () => {
   const el = $("scroll"), gap = scrollGap(el);
   // Going up while not at the bottom. (Content shrinking can also lower scrollTop, but then gap is ~0.)
   if (el.scrollTop < lastScrollTop - 1 && gap > 2) stick = false;
-  // Heading back down: rejoin a little early, or fast output keeps the bottom out of reach.
-  else if (gap < (el.scrollTop > lastScrollTop ? 200 : 40)) stick = true;
+  else if (gap < 24) stick = true;
   lastScrollTop = el.scrollTop;
-  $("toBottom").classList.toggle("show", gap > 300 && S.view === "chat");
+  syncToBottom();
 }, { passive: true });
 // Catch the intent before the scroll lands, so a frame of streamed text can't snap the view back first.
-$("scroll").addEventListener("wheel", e => {
-  if (e.deltaY < 0) stick = false;
-  else if (e.deltaY > 0 && scrollGap($("scroll")) < 200) stick = true;
-}, { passive: true });
+$("scroll").addEventListener("wheel", e => { if (e.deltaY < 0) stick = false; }, { passive: true });
 let touchY = null;
 $("scroll").addEventListener("touchstart", e => { touchY = e.touches[0].clientY; }, { passive: true });
 $("scroll").addEventListener("touchmove", e => { if (touchY != null && e.touches[0].clientY > touchY + 4) stick = false; }, { passive: true });
@@ -893,14 +966,24 @@ document.addEventListener("keydown", e => {
 });
 function scrollDown(force) {
   const el = $("scroll");
-  if (S.settings.auto_scroll === false) {
-    $("toBottom").classList.toggle("show", scrollGap(el) > 300 && S.view === "chat");
-    return;
+  if (S.settings.auto_scroll !== false) {
+    if (force) stick = true;
+    if (stick) { el.scrollTop = el.scrollHeight; lastScrollTop = el.scrollTop; }
   }
-  if (force) stick = true;
-  if (stick) { el.scrollTop = el.scrollHeight; lastScrollTop = el.scrollTop; }
+  syncToBottom();
 }
-$("toBottom").onclick = () => { stick = true; $("scroll").scrollTo({ top: $("scroll").scrollHeight, behavior: "smooth" }); };
+// Re-drawing what's already on screen (a reply finished, a setting changed, a message opened for editing)
+// keeps a reader where they are; only a newly opened chat or session starts at the bottom.
+function keepScrollFor(key) {
+  const el = $("scroll"), same = keepScrollFor.key === key && !stick;
+  keepScrollFor.key = key;
+  const top = el.scrollTop;
+  return () => {
+    if (!same) return scrollDown(true);
+    el.scrollTop = top; lastScrollTop = el.scrollTop; syncToBottom();
+  };
+}
+toBottomBtn.onclick = () => { stick = true; $("scroll").scrollTo({ top: $("scroll").scrollHeight, behavior: "smooth" }); };
 
 // =====================================================================
 //  Chat view
@@ -951,6 +1034,8 @@ function homeGreeting() {
 
 
 function renderChat() {
+  renderContext(); renderChatPlan();
+  const restoreScroll = keepScrollFor("chat:" + S.chatSession);
   const view = $("view");
   view.innerHTML = ""; view.style.height = "";
   const msgs = S.chat?.messages || [];
@@ -998,7 +1083,13 @@ function renderChat() {
     }
   });
   view.lastElementChild?.classList.add("last");
-  scrollDown(true);
+  restoreScroll();
+}
+
+// The checklist pinned above the message box: the reply being written, else the last reply's unfinished list.
+function renderChatPlan() {
+  const live = S.controller && S.livePlan?.session === S.chatSession;
+  renderPlan($("chatPlan"), live ? S.livePlan.plan : [...(S.chat?.messages || [])].reverse().find(m => m.role === "assistant")?.plan, !!live);
 }
 
 function retryReply() {
@@ -1405,6 +1496,8 @@ async function streamReply(body, applyLocal) {
 
   S.generationPhase = prefs.think && (!selectedConnection() || selectedConnection().thinking !== false) ? "Thinking it through…" : "Working on it…";
   const ctrl = S.controller = new AbortController(); updateComposer();
+  S.liveContext = null;
+  S.livePlan = { session, plan: null }; renderChatPlan();
   let retryRequested = false;
   const retry = document.createElement("button");
   retry.className = "icon-btn retry-reply";
@@ -1448,7 +1541,13 @@ async function streamReply(body, applyLocal) {
         } else if (ev.t === "content") { setGenerationPhase("Writing a reply…"); m.content += ev.d; if (ev.d) stall.text(); }
         else if (ev.t === "content_set") { m.content = ev.v; if (ev.v) stall.text(); }
         else if (ev.t === "reasoning") { m.reasoning += ev.d; if (ev.d) stall.text(); setGenerationPhase("Thinking it through…"); }
-        else if (ev.t === "steps") { m.steps = ev.v; stall.text(); setGenerationPhase("Working with tools…"); }
+        else if (ev.t === "steps") {
+          m.steps = ev.v;
+          if (m.steps.some(st => st.type === "question" && st.status === "waiting")) { stall.stop(); setGenerationPhase("Waiting for your answer…"); }
+          else { stall.text(); setGenerationPhase("Working with tools…"); }
+        }
+        else if (ev.t === "plan") { m.plan = ev.v; S.livePlan = { session, plan: ev.v }; if (session === S.chatSession) renderChatPlan(); }
+        else if (ev.t === "context") { if (session === S.chatSession) { S.liveContext = { session, v: ev.v }; renderContext(); } }
         // Model still loading; no "retry" yet.
         else if (ev.t === "loading") { stall.stop(); setGenerationPhase(`Loading ${String(ev.model || "model").split("/").pop()}…`); }
         else if (ev.t === "loaded") { stall.text(); setGenerationPhase(prefs.think ? "Thinking it through…" : "Working on it…"); }
@@ -1467,6 +1566,8 @@ async function streamReply(body, applyLocal) {
     toast("Message was not sent. Your images are ready to retry.");
   }
   if (S.controller === ctrl) S.controller = null;
+  if (S.livePlan?.session === session) S.livePlan = null;
+  if (S.liveContext?.session === session) { if (m.context) S.liveContext.v = m.context; }
   updateComposer();
   if (privateMode && S.incognito && session === S.chatSession && S.view === "chat") {
     m.content ||= ctrl.signal.aborted ? "Stopped." : "No reply received.";
@@ -1884,6 +1985,161 @@ function showTab(tab) {
   if (tab === "account") return accountTab(p);
   if (tab === "about") return aboutTab(p);
   if (tab === "models") return modelsTab(p);
+  if (tab === "share") return shareTab(p);
+}
+function openSettingsTab(tab) { modal.classList.add("show"); showTab(tab); }
+
+// =====================================================================
+//  Settings → Sharing: lend your GPU to buddies and borrow theirs
+// =====================================================================
+const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const shareWait = s => s < 60 ? `${s} seconds` : s < 3600 ? `${s / 60} minute${s === 60 ? "" : "s"}` : `${s / 3600} hour${s === 3600 ? "" : "s"}`;
+const shareWhen = ts => new Date(ts * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+function shareAgentOld(version) {
+  const [a, b] = String(version || "0").split(".").map(Number);
+  return !version || a < 1 || (a === 1 && (b || 0) < 1);
+}
+function sharePresenceText(pr) {
+  if (!pr) return "";
+  const name = `<strong>${esc(pr.device_name)}</strong>`;
+  if (!pr.online) return `${name} is offline, so encore can't tell whether you're there. Away hours still work.`;
+  if (pr.error) return `${name}: ${esc(pr.error)}.`;
+  if (!pr.at) return `Checking ${name}…`;
+  const idle = pr.locked ? "screen locked" : pr.idle_seconds == null ? "idle time unknown on this system" :
+    pr.idle_seconds < 60 ? "in use now" : `no input for ${pr.idle_seconds < 3600 ? `${Math.floor(pr.idle_seconds / 60)} min` : `${(pr.idle_seconds / 3600).toFixed(1)} h`}`;
+  const load = [["CPU", pr.cpu], ["GPU", pr.gpu], ["disk", pr.disk]].filter(([, v]) => v != null).map(([k, v]) => `${k} ${Math.round(v)}%`).join(" · ");
+  const verdict = pr.busy ? `it's busy (${esc(pr.busy)}), so automatic approvals wait` : !pr.idle_used ? "" : pr.away ? "you count as away" : "you count as at the computer";
+  return `${name}: ${esc(idle)}${load ? ` · ${esc(load)}` : ""}.${verdict ? ` Right now ${verdict}.` : ""}`;
+}
+function shareLeaseText(lease, pending) {
+  if (lease) return lease.expires ? `Approved until ${shareWhen(lease.expires)}` : "Approved";
+  if (pending) return pending.decide_by ? `Asked · approves itself at ${shareWhen(pending.decide_by)}` : "Asked · waiting for an answer";
+  return "No access right now";
+}
+async function shareTab(p) {
+  p.innerHTML = `<div class="empty-note"><span class="spin"></span></div>`;
+  let o;
+  try { o = await api("/api/share"); } catch (e) { p.innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  renderShare(p, o);
+}
+function renderShare(p, o) {
+  const st = o.settings, away = st.away || [{ start: "22:00", end: "08:00", days: [0, 1, 2, 3, 4, 5, 6] }];
+  const net = o.network || {};
+  const netText = o.address ? `Buddies reach you at <span class="mono">${esc(o.address)}</span>` :
+    net.state === "NeedsLogin" ? `The sharing network needs a sign-in${net.auth_url ? `: <a href="${esc(net.auth_url)}" target="_blank" rel="noopener">open the Tailscale login</a>` : ""}.` :
+    net.state === "none" ? "The sharing network isn't set up. Start encore's Tailscale sidecar (see the README), or enter an address buddies can reach below." :
+    `The sharing network is ${esc(String(net.state || "starting").toLowerCase())}.`;
+  const waitOptions = (values, current, never) => [...new Set([...values, current])].sort((a, b) => (a || Infinity) - (b || Infinity))
+    .map(v => `<option value="${v}" ${v === current ? "selected" : ""}>${v ? shareWait(v) : never}</option>`).join("");
+  p.innerHTML = `
+    <div class="sec"><div class="line"><div><span class="lbl" id="shareOnLabel">Share my GPU with buddies</span><div class="sub" style="margin:0">Buddies ask before using it and only get the chat API for the models you pick. They can't see your chats, files, devices or coding agents, and encore keeps none of their prompts.</div></div><button class="switch ${st.enabled ? "on" : ""}" id="shareOn" role="switch" aria-checked="${st.enabled}" aria-labelledby="shareOnLabel"></button></div></div>
+    ${o.pending.length ? `<div class="sec"><span class="lbl">Requests</span>${o.pending.map(r => `<div class="card share-req"><div class="line"><div><strong>${esc(r.buddy)}</strong> wants to use your GPU<div class="meta">${r.held ? `${esc(r.held)} · approval on hold` : r.decide_by ? `Approves itself at ${shareWhen(r.decide_by)} unless you deny it` : "Waiting for you"}</div></div><div class="row" style="gap:6px"><button class="pill primary" data-decide="${r.id}" data-approve="1">Approve</button><button class="pill" data-decide="${r.id}" data-approve="0">Deny</button></div></div></div>`).join("")}</div>` : ""}
+    <div class="sec"><span class="lbl">Network</span><div class="sub">${netText}</div>
+      ${o.gateway ? "" : `<div class="sub err">The sharing gateway isn't running on this server (set ENCORE_SHARE_PORT), so buddies can't reach your GPU yet.</div>`}
+      <label for="shareUrl" class="sub" style="display:block;margin:8px 0 4px">Address buddies reach you at <span class="faint">optional, overrides the network's</span></label>
+      <input class="field mono" id="shareUrl" placeholder="${esc(o.address && !st.url ? o.address : "http://encore-share.your-tailnet.ts.net")}" value="${esc(st.url || "")}" spellcheck="false" autocomplete="off"></div>
+    <div class="sec"><label for="shareName">Name buddies see</label><input class="field" id="shareName" maxlength="40" placeholder="${esc(st.name_shown)}" value="${esc(st.name || "")}"></div>
+    <div class="sec"><span class="lbl">Models to share</span><div class="sub">Each connection's models are listed for your buddies automatically.</div>
+      ${o.connections.length ? o.connections.map(c => `<label class="share-conn"><input type="checkbox" data-conn="${c.id}" ${st.connections.includes(c.id) ? "checked" : ""}> ${esc(c.name)} <span class="meta mono">${esc(c.base_url || "")}</span></label>`).join("") : `<div class="sub">Add a model connection in Settings → Models first. Claude API connections and buddies' GPUs can't be shared.</div>`}</div>
+    <div class="sec"><span class="lbl">Away hours</span><div class="sub">Buddies can ask any time, and an approval lasts until you end it. During these hours (${esc(o.hours)}, your time zone) their requests are approved quickly; outside them they wait for you. ${o.window.open ? (o.window.closes ? `Open now until ${shareWhen(o.window.closes)}.` : "Open now.") : o.window.opens ? `Next from ${shareWhen(o.window.opens)}.` : ""}</div>
+      <div class="line preference-line"><span id="shareAnyLabel">Any time</span><button class="switch ${st.away ? "" : "on"}" id="shareAny" role="switch" aria-checked="${!st.away}" aria-labelledby="shareAnyLabel"></button></div>
+      <div id="shareHours" ${st.away ? "" : "hidden"}>${away.map((w, i) => `<div class="share-window" data-window="${i}"><div class="row share-hours"><input class="field" type="time" data-start value="${esc(w.start)}" aria-label="From"><span>to</span><input class="field" type="time" data-end value="${esc(w.end)}" aria-label="Until">${away.length > 1 ? `<button type="button" class="icon-btn" data-drop title="Remove these hours" aria-label="Remove these hours">${icon("trash")}</button>` : ""}</div>
+      <div class="seg share-days">${DAY_NAMES.map((d, j) => `<button type="button" data-day="${j}" class="${w.days.includes(j) ? "on" : ""}">${d}</button>`).join("")}</div></div>`).join("")}
+      <button type="button" class="btn ghost sm" id="shareAddHours">${icon("plus")} Add hours</button></div></div>
+    <div class="sec"><span class="lbl">Approve unanswered requests</span><div class="sub">You get a notification for each request. If you don't answer in time, it's approved.</div>
+      <div class="line preference-line"><label for="shareAuto" style="font-weight:400">${st.away ? "During away hours, after" : "After"}</label><select class="field preference-select" id="shareAuto">${waitOptions([0, 10, 30, 60, 120, 300, 600, 1800], st.auto_seconds, "Never")}</select></div>
+      ${st.away ? `<div class="line preference-line"><label for="shareOutside" style="font-weight:400">Outside away hours, after</label><select class="field preference-select" id="shareOutside">${waitOptions([0, 300, 900, 1800, 3600, 7200], st.outside_seconds, "Never: wait for me")}</select></div>` : ""}</div>
+    <div class="sec"><span class="lbl">Away from your computer</span><div class="sub">While a request waits, encore can ask one of your computers how long it's been since you last used its keyboard or mouse, and how busy it is. It reads the system's idle timer and load, never what you type or do, and only checks while a request waits or this page is open. ${st.away ? "No input for a while counts like away hours." : "With no away hours set, requests then approve themselves only while you're away from it."} The computer needs the encore agent (Coding agents → Add a device).</div>
+      <div class="line preference-line"><label for="shareWatch" style="font-weight:400">Computer</label><select class="field preference-select" id="shareWatch"><option value="0">Don't check</option>${(o.devices || []).map(d => `<option value="${d.id}" ${d.id === st.watch_device ? "selected" : ""}>${esc(d.name)}${d.online ? "" : " (offline)"}${shareAgentOld(d.version) ? " (update agent)" : ""}</option>`).join("")}</select></div>
+      ${st.watch_device ? `<div class="line preference-line"><label for="shareIdle" style="font-weight:400">Away after no input for</label><select class="field preference-select" id="shareIdle">${[...new Set([0, 5, 10, 15, 30, 60, st.idle_minutes])].sort((a, b) => (a || Infinity) - (b || Infinity)).map(v => `<option value="${v}" ${v === st.idle_minutes ? "selected" : ""}>${v ? `${v} min` : "Don't use"}</option>`).join("")}</select></div>
+      <div class="line preference-line"><label for="shareBusy" style="font-weight:400">Hold approvals while CPU, GPU or disk use is over</label><select class="field preference-select" id="shareBusy">${[...new Set([0, 30, 50, 70, 90, st.busy_percent])].sort((a, b) => (a || Infinity) - (b || Infinity)).map(v => `<option value="${v}" ${v === st.busy_percent ? "selected" : ""}>${v ? `${v}%` : "Don't check"}</option>`).join("")}</select></div>
+      <div class="sub" id="sharePresence">${sharePresenceText(o.presence)}</div>` : ""}</div>
+    <div class="sec"><span class="lbl">Buddies</span>
+      <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sm" id="shareInvite" ${st.enabled ? "" : "disabled title=\"Turn on sharing first\""}>${icon("plus")} Invite a buddy</button><button class="btn ghost sm" id="shareAdd">Add a buddy's invite</button></div>
+      <div id="shareInviteOut"></div>
+      <div id="sharePair" hidden><textarea class="field mono" id="sharePairText" rows="3" placeholder="Paste the encore-buddy:… invite your buddy sent you"></textarea><div class="row" style="gap:8px;margin-top:8px"><button class="btn sm" id="sharePairGo">Add buddy</button></div><div class="err" id="sharePairErr"></div></div>
+      <div id="shareBuddies">${o.buddies.length ? "" : `<div class="sub" style="margin-top:12px">No buddies yet. Send someone an invite, or paste theirs.</div>`}</div></div>`;
+  const save = async changes => {
+    try { renderShare(p, await api("/api/share/settings", { method: "PUT", body: changes })); }
+    catch (e) { toast(e.message); shareTab(p); }
+  };
+  $("shareOn").onclick = () => save({ enabled: !st.enabled });
+  $("shareUrl").onchange = () => save({ url: $("shareUrl").value.trim() });
+  $("shareName").onchange = () => save({ name: $("shareName").value.trim() });
+  p.querySelectorAll("[data-conn]").forEach(box => box.onchange = () =>
+    save({ connections: [...p.querySelectorAll("[data-conn]:checked")].map(b => Number(b.dataset.conn)) }));
+  const awayNow = () => [...p.querySelectorAll(".share-window")].map(w => ({ start: w.querySelector("[data-start]").value, end: w.querySelector("[data-end]").value,
+    days: [...w.querySelectorAll(".share-days .on")].map(b => Number(b.dataset.day)) }));
+  $("shareAny").onclick = () => st.away ? save({ any_time: true }) : save({ away: awayNow() });
+  p.querySelectorAll(".share-window [data-start], .share-window [data-end]").forEach(input => input.onchange = () => save({ away: awayNow() }));
+  p.querySelectorAll(".share-window .share-days button").forEach(b => b.onclick = () => { b.classList.toggle("on"); save({ away: awayNow() }); });
+  p.querySelectorAll(".share-window [data-drop]").forEach(b => b.onclick = () => { b.closest(".share-window").remove(); save({ away: awayNow() }); });
+  $("shareAddHours").onclick = () => save({ away: [...awayNow(), { start: "12:00", end: "20:00", days: [5, 6] }] });
+  $("shareAuto").onchange = () => save({ auto_seconds: Number($("shareAuto").value) });
+  if ($("shareOutside")) $("shareOutside").onchange = () => save({ outside_seconds: Number($("shareOutside").value) });
+  $("shareWatch").onchange = () => save({ watch_device: Number($("shareWatch").value) });
+  if ($("shareIdle")) $("shareIdle").onchange = () => save({ idle_minutes: Number($("shareIdle").value) });
+  if ($("shareBusy")) $("shareBusy").onchange = () => save({ busy_percent: Number($("shareBusy").value) });
+  if (o.presence && !o.presence.at && !o.presence.error && o.presence.online) {
+    // The first check takes a few seconds: show it when it's in.
+    setTimeout(async () => { const el = $("sharePresence"); if (!el) return; try { el.innerHTML = sharePresenceText((await api("/api/share")).presence); } catch {} }, 4000);
+  }
+  p.querySelectorAll("[data-decide]").forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    try { await api(`/api/share/requests/${b.dataset.decide}/decide`, { body: { approve: b.dataset.approve === "1" } }); }
+    catch (e) { toast(e.message); }
+    shareTab(p); health();
+  });
+  $("shareInvite").onclick = async () => {
+    const out = $("shareInviteOut");
+    try {
+      const { invite, expires } = await api("/api/share/invites", { body: {} });
+      out.innerHTML = `<div class="card share-invite"><div class="sub">Send this to your buddy. It works once, until ${new Date(expires * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}. Anyone holding it can pair with you, so send it privately.</div><div class="cmd-row"><input class="field mono" readonly value="${esc(invite)}"><button class="btn ghost sm" type="button" id="shareCopy">${icon("copy")} Copy</button></div></div>`;
+      $("shareCopy").onclick = () => copyCommand($("shareCopy"), invite, "Copied");
+    } catch (e) { out.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  };
+  $("shareAdd").onclick = () => { $("sharePair").hidden = !$("sharePair").hidden; $("sharePairText").focus(); };
+  $("sharePairGo").onclick = async () => {
+    const btn = $("sharePairGo"); btn.disabled = true; $("sharePairErr").textContent = "";
+    try {
+      const { connection, overview } = await api("/api/share/pair", { body: { invite: $("sharePairText").value.trim() } });
+      toast(`Added ${connection.name}. Its models are in your model picker.`);
+      S.connections = await api("/api/model-connections").catch(() => S.connections);
+      renderShare(p, overview);
+    } catch (e) { $("sharePairErr").textContent = e.message; btn.disabled = false; }
+  };
+  const list = $("shareBuddies");
+  o.buddies.forEach(b => {
+    const el = document.createElement("div"); el.className = "card share-buddy";
+    const mine = b.theirs_on_mine, theirs = b.mine_on_theirs;
+    el.innerHTML = `<div class="line"><strong>${esc(b.name)}</strong><button class="icon-btn" data-remove title="Remove buddy" aria-label="Remove buddy">${icon("trash")}</button></div>
+      ${mine ? `<div class="line share-dir"><div><div>Uses your GPU</div><div class="meta">${esc(shareLeaseText(mine.lease, mine.pending))}${mine.tokens ? ` · ${mine.tokens.toLocaleString()} tokens so far` : ""}${mine.last_used ? ` · last ${shareWhen(mine.last_used)}` : ""}</div></div>${mine.lease ? `<button class="pill" data-end="${mine.lease.id}">End access</button>` : ""}</div>` : ""}
+      ${theirs ? `<div class="line share-dir"><div><div>You can use their GPU <span class="meta">(${esc(theirs.name)} in your model picker)</span></div><div class="meta" data-their-status><span class="spin"></span></div></div><button class="pill" data-ask hidden>Ask for 2 h</button></div>` : `<div class="meta share-dir">They haven't shared their GPU with you.</div>`}`;
+    list.appendChild(el);
+    el.querySelector("[data-remove]").onclick = async () => {
+      if (!(await confirmAction(`Remove ${b.name}? Neither of you will be able to use the other's GPU until you pair again.`))) return;
+      try { renderShare(p, await api(`/api/share/buddies/${encodeURIComponent(b.peer)}`, { method: "DELETE" })); S.connections = await api("/api/model-connections").catch(() => S.connections); }
+      catch (e) { toast(e.message); }
+    };
+    el.querySelector("[data-end]")?.addEventListener("click", async () => {
+      try { await api(`/api/share/leases/${mine.lease.id}/end`, { body: {} }); } catch (e) { toast(e.message); }
+      shareTab(p);
+    });
+    if (!theirs) return;
+    const statusEl = el.querySelector("[data-their-status]"), ask = el.querySelector("[data-ask]");
+    const show = s => {
+      const speed = s.auto_seconds ? `requests approve themselves after ${shareWait(s.auto_seconds)}` : `${s.name} approves requests by hand`;
+      statusEl.textContent = !s.enabled ? `${s.name} has paused sharing` :
+        `${s.hours === "any time" ? "" : s.open ? "Their away hours now · " : `Outside their away hours (${s.hours}, ${s.timezone}) · `}${s.lease || s.pending ? shareLeaseText(s.lease, s.pending) : speed}`;
+      ask.hidden = !(s.enabled && !s.lease && !s.pending);
+    };
+    api(`/api/share/buddies/${encodeURIComponent(b.peer)}/status`).then(show).catch(e => { statusEl.textContent = e.message; });
+    ask.onclick = async () => {
+      ask.disabled = true;
+      try { show(await api(`/api/share/buddies/${encodeURIComponent(b.peer)}/request`, { body: { hours: 2 } })); toast(`Asked ${b.name}`); }
+      catch (e) { toast(e.message); ask.disabled = false; }
+    };
+  });
 }
 
 // Settings → Models → Image generation: a ComfyUI address and the workflow to run there.
@@ -2181,6 +2437,7 @@ function generalTab(p) {
     <div class="sec"><div class="line"><label for="defaultModelPref">Default model</label><select class="field preference-select form-model-select" id="defaultModelPref">${modelSelectOptions({ connection_id: S.settings.default_connection_id, model: S.settings.default_model })}</select></div></div>
     <div class="sec"><div class="line"><div><span class="lbl" id="systemTasksPrefLabel">System tasks</span><div class="sub" style="margin:0">Let a model write chat titles and suggestions in the background. When off, chats are named after your first message.</div></div><button class="switch ${S.settings.system_tasks !== false ? "on" : ""}" id="systemTasksPref" role="switch" aria-checked="${S.settings.system_tasks !== false}" aria-labelledby="systemTasksPrefLabel"></button></div></div>
     <div class="sec" id="systemModelSec" ${S.settings.system_tasks === false ? "hidden" : ""}><div class="line"><div><label for="systemModelPref">System model</label><div class="sub" style="margin:0">Writes chat titles and suggestions</div></div><select class="field preference-select form-model-select" id="systemModelPref"></select></div></div>
+    <div class="sec"><div class="line"><div><label for="helperModelPref">Helper model</label><div class="sub" style="margin:0">Runs the helpers coding agents start to read and search. Falls back to the session's model when it can't be reached.</div></div><select class="field preference-select form-model-select" id="helperModelPref"></select></div></div>
     <div class="sec"><div class="line"><label for="defaultReasoningPref">Default reasoning</label><select class="field preference-select" id="defaultReasoningPref">${REASONING_LEVELS.map((level,i) => `<option value="${level}" ${level === (S.settings.default_reasoning || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></div></div>
     <div class="sec"><span class="lbl">Default tools</span>${[["defaultWebPref","default_web","Search"],["defaultAppsPref","default_apps","Apps"]].map(([id,key,label]) => `<div class="line preference-line"><span id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div>`).join("")}</div>
     ${[["autoScrollPref","auto_scroll","Auto-scroll to new messages"],["suggestionsPref","suggestions_enabled","Personalized suggestions"],["metricsPref","show_metrics","Show system metrics (CPU, RAM, GPU)"]].map(([id,key,label]) => `<div class="sec"><div class="line"><span class="lbl" id="${id}Label">${label}</span><button class="switch ${S.settings[key] !== false ? "on" : ""}" id="${id}" role="switch" aria-checked="${S.settings[key] !== false}" aria-labelledby="${id}Label"></button></div></div>`).join("")}
@@ -2216,6 +2473,19 @@ function generalTab(p) {
     try { S.settings = await api("/api/settings", { method: "PUT", body: { system_connection_id: connection_id, system_model: model } }); }
     catch (err) { toast(err.message); }
     finally { systemModel.innerHTML = systemOptions(); systemModel.disabled = false; }
+  };
+  // Model for coding agents' helpers; "Same as the session" uses the session's model.
+  const helperModel = $("helperModelPref");
+  const helperOptions = () => `<option value="auto" ${S.settings.helper_connection_id == null ? "selected" : ""}>Same as the session</option>` +
+    modelSelectOptions({ connection_id: S.settings.helper_connection_id, model: S.settings.helper_model }).replace(/^<option value="local"[^]*?<\/option>/, "");
+  helperModel.innerHTML = helperOptions();
+  ensureConnectionModels().then(() => { if (helperModel.isConnected) helperModel.innerHTML = helperOptions(); });
+  helperModel.onchange = async () => {
+    const [connection_id, model] = helperModel.value === "auto" ? [null, ""] : JSON.parse(helperModel.value);
+    helperModel.disabled = true;
+    try { S.settings = await api("/api/settings", { method: "PUT", body: { helper_connection_id: connection_id, helper_model: model } }); }
+    catch (err) { toast(err.message); }
+    finally { helperModel.innerHTML = helperOptions(); helperModel.disabled = false; }
   };
   for (const [id, key] of [["displayNamePref","display_name"],["defaultReasoningPref","default_reasoning"],["timeFormatPref","time_format"],["timezonePref","timezone"]]) {
     const input = $(id);
@@ -2276,7 +2546,7 @@ async function deviceNotificationPanel(panel) {
       <label for="deviceBase" style="margin-top:14px;display:block">encore address (optional)</label><input class="field" id="deviceBase" value="${esc(config.base_url)}" placeholder="https://your-encore-address"><p class="sub">Use an address your devices can reach.</p>
       <div class="row"><button class="btn sm" id="saveDeviceNotif">Save</button><button class="btn ghost sm" id="testDeviceNotif" ${config.enabled ? "" : "disabled"}>Send test</button></div><div class="meta" id="deviceNotifStatus" role="status" style="margin-top:10px"></div>`;
     $("copyDeviceTopic").onclick = async () => {
-      try { await navigator.clipboard.writeText(config.topic); $("deviceNotifStatus").textContent = "Topic copied."; }
+      try { await copyText(config.topic); $("deviceNotifStatus").textContent = "Topic copied."; }
       catch { $("deviceTopic").select(); $("deviceNotifStatus").textContent = "Press Ctrl+C to copy the selected topic."; }
     };
     $("saveDeviceNotif").onclick = async () => {
@@ -2574,6 +2844,15 @@ async function health() {
   }
   if (S.view === "scheduled") refreshReminders();
   S.unseen = h.unseen_tasks;
+  if (h.share_pending > (S.sharePending || 0)) {
+    const msg = "A buddy wants to use your GPU";
+    toast(msg + " — click to answer", () => openSettingsTab("share"));
+    if ("Notification" in window && Notification.permission === "granted" && document.hidden) {
+      const n = new Notification("encore", { body: msg }); n.onclick = () => { focus(); openSettingsTab("share"); };
+    }
+    if (modal.classList.contains("show") && curTab === "share") showTab("share");
+  }
+  S.sharePending = h.share_pending || 0;
   codeHealth(h.code || {});
   if (!S.controller) loadSuggestions();
   if (!S.renamingId && document.activeElement?.id !== "filter") await loadChats().catch(() => {});
@@ -2757,10 +3036,12 @@ function closePairing() {
   clearInterval(S.pairing?.timer); S.pairing = null; $("pairBox").innerHTML = ""; renderDevices();
 }
 
-async function copyCommand(btn, text) {
+// navigator.clipboard only exists on HTTPS and localhost, so every copy button goes through copyText,
+// which falls back to the older copy command when encore is opened over plain HTTP (e.g. http://nas:8080).
+async function copyCommand(btn, text, label) {
   try { await copyText(text); }
-  catch { toast("Couldn't copy. Select the command and copy it yourself."); return; }
-  flash(btn);
+  catch { toast("Couldn't copy. Select the text and copy it yourself."); return; }
+  flash(btn, label);
 }
 
 async function copyText(text) {
@@ -2769,9 +3050,11 @@ async function copyText(text) {
   }
   const ta = document.createElement("textarea");
   ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
-  document.body.appendChild(ta); ta.select();
+  const focused = document.activeElement;
+  document.body.appendChild(ta); ta.focus(); ta.select(); ta.setSelectionRange(0, text.length);
   const ok = document.execCommand("copy");
   ta.remove();
+  focused?.focus?.({ preventScroll: true });
   if (!ok) throw new Error("copy failed");
 }
 
@@ -2856,6 +3139,7 @@ async function showCodeSession(id) {
     <div class="task-bar" id="csBar"></div>
     <div id="csBody" class="cs-body"><div class="empty-note"><span class="spin"></span></div></div>
     <div class="cs-composer" id="csComposer" hidden>
+      <div class="cs-plan" id="csPlan" hidden></div>
       <textarea id="csInput" rows="1" placeholder="Reply, or give the agent a follow-up task"></textarea>
       <div class="comp-row wrap" id="csOptions"></div>
     </div>`;
@@ -2871,16 +3155,18 @@ async function showCodeSession(id) {
 function codeEvent(ev) {
   const c = S.code;
   if (!c) return;
-  if (ev.t === "snapshot") { c.session = ev.session; renderCodeSession(); return; }
+  if (ev.t === "snapshot") { c.session = ev.session; renderCodeSession(); renderContext(); renderCodePlan(); return; }
   const s = c.session;
   if (!s) return;
   if (ev.t === "session") {
     const { t, ...rest } = ev; Object.assign(s, rest);
-    renderCodeHeader(); renderCodeComposer();
+    renderCodeHeader(); renderCodeComposer(); renderCodePlan();
     if (s.messages.length) queueCodeMsg(s.messages.length - 1);
-  } else if (ev.t === "msg") { s.messages[ev.i] = ev.m; queueCodeMsg(ev.i); }
+  } else if (ev.t === "msg") { s.messages[ev.i] = ev.m; queueCodeMsg(ev.i); renderCodePlan(); }
+  else if (ev.t === "plan") { if (s.messages[ev.i]) { s.messages[ev.i].plan = ev.v; renderCodePlan(); } }
   else if (ev.t === "part") { s.messages[ev.i].parts[ev.p] = ev.part; queueCodeMsg(ev.i); }
   else if (ev.t === "delta") { const part = s.messages[ev.i]?.parts[ev.p]; if (part) { part.text += ev.d; queueCodeMsg(ev.i); } }
+  else if (ev.t === "context") { if (s.messages[ev.i]) { s.messages[ev.i].context = ev.v; renderContext(); } }
   else if (ev.t === "out") { const part = s.messages[ev.i]?.parts[ev.p]; if (part) { part.live = ((part.live || "") + ev.d).slice(-12000); queueCodeMsg(ev.i); } }
 }
 
@@ -2899,12 +3185,13 @@ function queueCodeMsg(i) {
 
 function renderCodeSession() {
   const c = S.code, s = c.session;
+  const restoreScroll = keepScrollFor("code:" + c.id);
   renderCodeHeader();
   const body = $("csBody"); body.innerHTML = ""; c.els = [];
   s.messages.forEach((_, i) => renderCodeMsg(i));
   if (!s.messages.length) body.innerHTML = `<div class="empty-note">No messages yet.</div>`;
   renderCodeComposer(true);
-  scrollDown(true);
+  restoreScroll();
 }
 
 function renderCodeHeader() {
@@ -2963,9 +3250,31 @@ function renderCodeComposer(rebuild = false) {
   btn.className = busy ? "btn danger sm" : "btn sm";
   btn.disabled = !busy && !$("csInput").value.trim();
   const d = s.device;
-  $("csHint").textContent = !d ? "This session's device was removed" : !d.online ? `${d.name} is offline` : busy ? (s.status === "waiting" ? "Waiting for your approval" : "Working…") : "";
+  $("csHint").textContent = !d ? "This session's device was removed" : !d.online ? `${d.name} is offline` : busy ? (s.status === "waiting" ? (waitingQuestion() ? "Waiting for your answer" : "Waiting for your approval") : "Working…") : "";
 }
 const busyNow = () => ["running", "waiting"].includes(S.code?.session?.status);
+const waitingQuestion = () => (S.code?.session?.messages.at(-1)?.parts || []).some(p => p.type === "question" && p.status === "waiting");
+
+// The agent's checklist, pinned above the reply box: shown while it works, and afterwards while items are left.
+function renderPlan(el, plan, busy) {
+  if (!el) return;
+  plan = plan || [];
+  const done = plan.filter(x => x.status === "done").length;
+  const show = plan.length > 0 && (busy || done < plan.length);
+  el.hidden = !show;
+  if (!show) { el._html = null; return; }
+  const open = el.dataset.closed !== "1";
+  const mark = st => st === "done" ? icon("check") : st === "in_progress" ? `<span class="plan-dot now"></span>` : `<span class="plan-dot"></span>`;
+  if (setHTML(el, `<button class="plan-head" aria-expanded="${open}">${icon("chev", "chev")}<span>Plan</span><span class="meta">${done} of ${plan.length} done</span></button>
+    ${open ? `<ol>${plan.map(x => `<li class="${x.status}">${mark(x.status)}<span>${esc(x.text)}</span></li>`).join("")}</ol>` : ""}`)) {
+    el.querySelector(".plan-head").onclick = () => { el.dataset.closed = open ? "1" : ""; el._html = null; renderPlan(el, plan, busy); };
+  }
+}
+function renderCodePlan() {
+  const s = S.code?.session;
+  if (!s) return;
+  renderPlan($("csPlan"), [...s.messages].reverse().find(x => x.role === "assistant")?.plan, busyNow());
+}
 
 function renderCodeMsg(i) {
   const c = S.code, s = c.session, m = s.messages[i], body = $("csBody");
@@ -2993,7 +3302,7 @@ function renderCodeMsg(i) {
   const runningTool = (m.parts || []).some(p => p.type === "tool" && p.status === "running");
   const helpers = (m.parts || []).filter(p => p.tool === "delegate" && p.status === "running").length;
   setHTML(el.querySelector(".cs-working"), live ? `<div class="meta working"><span class="spin"></span><span class="shimmer">${
-    pendingApproval ? "Waiting for your approval" : helpers ? `${helpers} helper${helpers === 1 ? "" : "s"} working…` : runningTool ? "Running on " + esc(s.device?.name || "the device") + "…" : "Thinking…"}</span></div>` : "");
+    pendingApproval ? "Waiting for your approval" : (m.parts || []).some(p => p.type === "question" && p.status === "waiting") ? "Waiting for your answer" : helpers ? `${helpers} helper${helpers === 1 ? "" : "s"} working…` : runningTool ? "Running on " + esc(s.device?.name || "the device") + "…" : "Thinking…"}</span></div>` : "");
   setHTML(el.querySelector(".cs-error"), m.error ? `<div class="reply-error" role="alert">${icon("alert")}<span>${esc(m.error)}</span></div>` :
     m.stopped ? `<div class="meta stopped-note">${icon("stop")} Stopped</div>` : "");
   const actions = el.querySelector(".msg-actions");
@@ -3003,7 +3312,7 @@ function renderCodeMsg(i) {
     (m.model ? `<span class="reply-model" title="${esc(m.model)}">${esc(m.model.split("/").pop())}</span>` : "") +
     (m.stats ? `<span class="stats">${esc(m.stats)}</span>` : ""))) {
     const cp = actions.querySelector("[data-copy]");
-    if (cp) cp.onclick = () => { navigator.clipboard.writeText(text); flash(cp); };
+    if (cp) cp.onclick = () => copyCommand(cp, text);
   }
 }
 
@@ -3025,6 +3334,28 @@ function renderCodePart(pe, part, live) {
   }
   if (part.type === "notice") { setHTML(pe, `<div class="mem-note context-note">${icon("info")}<span>${esc(part.text)}</span></div>`); return; }
   if (part.type === "tool") return renderCodeStep(pe, part);
+  if (part.type === "question") return renderQuestion(pe, part, `/api/code/sessions/${S.code.id}/answer`);
+}
+
+// ask_user: 2-3 options (one recommended) and a box for the user's own answer. `url` takes {step, answer}.
+function renderQuestion(pe, q, url, active = q.status === "waiting") {
+  pe.className = `cs-question ${active ? "waiting" : q.status}`;
+  const picked = q.answer != null ? q.options.find(o => o.label === q.answer) : null;
+  const html = `<div class="q-text">${icon("chat")}<span>${esc(q.question)}</span></div>
+    <div class="q-options">${q.options.map((o, n) => `<button class="q-opt${picked === o ? " picked" : ""}" data-n="${n}" ${active ? "" : "disabled"}>
+      <span class="q-label">${esc(o.label)}${o.recommended ? ` <span class="q-rec">Recommended</span>` : ""}</span>
+      ${o.description ? `<span class="q-desc">${esc(o.description)}</span>` : ""}</button>`).join("")}</div>
+    ${active ? `<form class="q-own"><input class="field" placeholder="Or type your own answer" maxlength="4000"><button class="btn sm">Send</button></form>`
+      : q.answer != null && !picked ? `<div class="q-answer meta">You answered: ${esc(q.answer)}</div>` : q.answer == null ? `<div class="q-answer meta">Not answered</div>` : ""}`;
+  if (!setHTML(pe, html) || !active) return;
+  const send = async text => {
+    if (!text.trim()) return;
+    pe.querySelectorAll("button, input").forEach(x => x.disabled = true);
+    try { await api(url, { body: { step: q.id, answer: text.trim() } }); }
+    catch (e) { toast(e.message); pe.querySelectorAll("button, input").forEach(x => x.disabled = false); }
+  };
+  pe.querySelectorAll(".q-opt").forEach(b => b.onclick = () => send(q.options[+b.dataset.n].label));
+  pe.querySelector(".q-own").onsubmit = e => { e.preventDefault(); send(pe.querySelector(".q-own input").value); };
 }
 
 function codeStepLabel(st) {
@@ -3090,8 +3421,11 @@ function renderCodeStep(pe, st) {
   } else if (st.diff) bodyHtml = diffHtml(st.diff);
   else if (st.tool === "run_command" || st.tool === "process") {
     const out = st.status === "running" ? st.live : st.output;
-    if (out) bodyHtml = `<pre class="term">${esc(out)}</pre>`;
-    else if (st.status === "running") bodyHtml = `<pre class="term faint">Waiting for output…</pre>`;
+    // The label above cuts a long command off, so the open step starts with all of it.
+    const cmd = st.tool === "run_command" && st.args?.command ? `<span class="term-cmd">$ ${esc(st.args.command)}${st.args.cwd ? `\n# in ${esc(st.args.cwd)}` : ""}</span>\n` : "";
+    if (out) bodyHtml = `<pre class="term">${cmd}${esc(out)}</pre>`;
+    else if (st.status === "running") bodyHtml = `<pre class="term">${cmd}<span class="faint">Waiting for output…</span></pre>`;
+    else if (cmd) bodyHtml = `<pre class="term">${cmd}<span class="faint">(no output)</span></pre>`;
   } else if (st.results?.length) bodyHtml = `<div class="res">${st.results.map(r => chip(r.url, r.title)).join("")}</div>`;
   else if (st.preview && st.tool !== "read_file") bodyHtml = `<pre class="term">${esc(st.preview)}</pre>`;
   if (st.error && st.tool !== "run_command") bodyHtml += `<div class="cstep-error">${esc(st.error)}</div>`;

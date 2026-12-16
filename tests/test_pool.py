@@ -273,6 +273,66 @@ class HelperTest(Base):
         self.assertIn("delegate", json.dumps(main_rounds[0]["tools"]))
 
 
+class HelperModelTest(Base):
+    """The Helper model setting sends helpers to another model, and back to the session's when that one is down."""
+    async def run_helper(self, mac_down=False):
+        did = devices.pair(devices.create_pairing(ADMIN)["code"], "d", {"shell": "bash"})["device_id"]
+        device = db.one("SELECT * FROM devices WHERE id=?", did)
+        pc, mac = self.add("pc"), self.add("mac")
+        self.as_user = ADMIN
+        r = self.client.put("/api/settings", json={"helper_connection_id": mac["id"], "helper_model": "small"})
+        self.assertEqual((r.json()["helper_connection_id"], r.json()["helper_model"]), (mac["id"], "small"))
+        helper_calls, main_rounds = [], []
+
+        async def fake_completions(client, connection, body):
+            if "You are a helper" in body["messages"][0]["content"]:
+                helper_calls.append((connection["name"], connection["model"]))
+                if connection["name"] == "mac" and mac_down:
+                    raise httpx.ConnectError("asleep")
+                yield {"choices": [{"delta": {"content": f"Report from {connection['name']}"}, "finish_reason": "stop"}]}
+                return
+            main_rounds.append(body)
+            if len(main_rounds) == 1:
+                call = {"index": 0, "id": "d0", "function": {"name": "delegate", "arguments": json.dumps({"task": "look", "title": "x"})}}
+                yield {"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}
+            else:
+                yield {"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}
+
+        async def agent_loop():
+            while True:
+                for cmd in await devices.poll(device, [], None):
+                    devices.deliver_result(device, {"id": cmd["id"], "ok": True, "output": "{}", "display": {"context": None}})
+
+        bot = asyncio.create_task(agent_loop())
+        with patch.object(providers, "_completions", fake_completions), patch.object(providers, "loaded_context", return_value=None):
+            s = coder.create(ADMIN, did, "/w", "ask", {"connection_id": pc["id"], "model": "big"})
+            await asyncio.wait_for(coder.start_turn(s, "investigate").task, 5)
+        bot.cancel()
+        saved = db.one("SELECT * FROM code_sessions WHERE id=?", s["id"])
+        helper = next(p for p in saved["messages"][-1]["parts"] if p.get("tool") == "delegate")
+        return helper, helper_calls, main_rounds
+
+    async def test_helpers_use_the_chosen_model(self):
+        helper, calls, main_rounds = await self.run_helper()
+        self.assertEqual(calls, [("mac", "small")])
+        self.assertEqual((helper["status"], helper["endpoint"]), ("done", "mac"))
+        self.assertEqual(len(main_rounds), 2)
+
+    async def test_helpers_fall_back_to_the_session_model_when_the_chosen_one_is_down(self):
+        helper, calls, _ = await self.run_helper(mac_down=True)
+        self.assertEqual(calls, [("mac", "small"), ("pc", "big")])
+        self.assertEqual((helper["status"], helper["endpoint"]), ("done", "pc"))
+        self.assertIn("Report from pc", helper["report"])
+
+    def test_same_as_the_session_is_the_default_and_can_be_chosen_again(self):
+        mac = self.add("mac")
+        self.assertIsNone(self.client.get("/api/settings").json()["helper_connection_id"])
+        self.client.put("/api/settings", json={"helper_connection_id": mac["id"], "helper_model": "small"})
+        self.assertEqual(providers.helper_connection(ADMIN)["name"], "mac")
+        r = self.client.put("/api/settings", json={"helper_connection_id": None, "helper_model": ""})
+        self.assertIsNone(r.json()["helper_connection_id"])
+        self.assertIsNone(providers.helper_connection(ADMIN))
+
 class ThinkingTest(Base):
     def test_automatic_thinking_control(self):
         mode = lambda kind, url, m="auto": providers.thinking_mode({"kind": kind, "base_url": url, "reasoning_mode": m})

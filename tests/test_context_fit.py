@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -87,7 +88,7 @@ class TrimTests(unittest.TestCase):
         self.assertLessEqual(sum(coder._size(m) for m in h), 120_000)
 
     def test_drops_early_turns_whole_when_nothing_else_is_left(self):
-        h = [m for t in range(10) for m in ({"role": "user", "content": "u" * 20_000}, {"role": "assistant", "content": "a" * 20_000})]
+        h = [m for t in range(20) for m in ({"role": "user", "content": "u" * 2_000}, {"role": "assistant", "content": "a" * 2_000})]
         h.append({"role": "user", "content": "the latest request"})
         coder._trim(h, 50_000)
         self.assertEqual(h[0]["role"], "user")
@@ -96,11 +97,94 @@ class TrimTests(unittest.TestCase):
         self.assertLessEqual(sum(coder._size(m) for m in h), 50_000 + 100)
         self.assertGreater(len(h), 1)
 
+    def test_trims_with_headroom_so_the_next_rounds_keep_the_same_start(self):
+        # Trimming changes the start of the prompt, which makes the model server read all of it again. Trimming
+        # only just under the limit did that every round; with headroom, the rounds after a trim only append.
+        h = [{"role": "user", "content": "fix the build"}]
+        def step(n):
+            h.append({"role": "assistant", "content": "", "tool_calls": [call(n, path=f"f{n}.py")]})
+            h.append({"role": "tool", "tool_call_id": f"c{n}", "content": "r" * 4_000})
+        for n in range(30):
+            step(n)
+        coder._trim(h, 100_000)
+        self.assertLessEqual(sum(coder._size(m) for m in h), 100_000 * coder.TRIM_TO)
+        prompts = [json.dumps(h)]
+        for n in range(30, 35):
+            step(n)
+            coder._trim(h, 100_000)
+            prompts.append(json.dumps(h))
+        for before, after in zip(prompts, prompts[1:]):
+            self.assertTrue(after.startswith(before[:-1]))     # only appended to
+
     def test_never_drops_the_latest_request(self):
         h = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "x" * 99_000}]
         coder._trim(h, 10_000)
         self.assertTrue(h[-1]["content"].endswith("x" * 99_000))
 
+    def test_one_long_request_drops_its_oldest_steps(self):
+        # One request followed by hundreds of small tool steps: no earlier turn to drop, nothing long to shorten.
+        h = [{"role": "user", "content": "watch the build"}]
+        for n in range(300):
+            h.append({"role": "assistant", "content": "checking " + "." * 200,
+                      "tool_calls": [{"id": f"c{n}", "type": "function", "function": {"name": "run", "arguments": '{"cmd": "status"}'}}]})
+            h.append({"role": "tool", "tool_call_id": f"c{n}", "content": "still running"})
+        coder._trim(h, 20_000)
+        self.assertLessEqual(sum(coder._size(m) for m in h), 20_000)
+        self.assertEqual(h[0]["role"], "user")
+        self.assertTrue(h[0]["content"].startswith("watch the build"))
+        self.assertIn("earlier steps of this request were removed", h[0]["content"])
+        self.assertEqual(h[1]["role"], "assistant")          # every tool result still follows its call
+        self.assertEqual(h[-1]["tool_call_id"], "c299")      # the latest steps are kept
+        calls = {c["id"] for m in h if m.get("tool_calls") for c in m["tool_calls"]}
+        self.assertTrue(all(m["tool_call_id"] in calls for m in h if m["role"] == "tool"))
+
+    def test_time_stamp_stays_put_while_one_request_runs(self):
+        # The stamp sits on the request, before all its steps: if it followed the clock, every new minute
+        # would change the start of the conversation and make the server re-read every step after it.
+        from datetime import datetime, timezone
+        from backend import agent, clock
+        h = [{"role": "user", "content": "fix the build"}, {"role": "assistant", "content": "ok"}]
+        sent = datetime(2026, 12, 11, 23, 52, 30, tzinfo=timezone.utc).timestamp()
+        first = agent.with_clock(h, "UTC", sent)
+        with patch.object(clock, "now", return_value=datetime(2026, 12, 11, 23, 58, tzinfo=timezone.utc)):
+            later = agent.with_clock(h, "UTC", sent)
+        self.assertEqual(first, later)
+        self.assertIn("23:52", first[0]["content"])
+        self.assertEqual(h[0]["content"], "fix the build")     # the stored history is left alone
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BreakdownTests(unittest.TestCase):
+    MESSAGES = [{"role": "system", "content": "s" * 3600},
+                {"role": "user", "content": [{"type": "text", "text": "u" * 360}, {"type": "image_url", "image_url": {"url": "data:"}}]},
+                {"role": "assistant", "content": "", "tool_calls": [call(1, path="a.py", content="x")]},
+                {"role": "tool", "tool_call_id": "c1", "content": "t" * 7200}]
+
+    def test_parts_are_estimated_from_length_without_a_server_count(self):
+        ctx = agent.context_breakdown(self.MESSAGES, None, 32768)
+        parts = {p["key"]: p["tokens"] for p in ctx["parts"]}
+        self.assertEqual((parts["system"], parts["user"], parts["tool"], parts["images"]), (1000, 100, 2000, agent.IMAGE_TOKENS))
+        self.assertGreater(parts["assistant"], 0)
+        self.assertNotIn("tools", parts)
+        self.assertEqual(ctx["used"], sum(parts.values()))
+        self.assertEqual(ctx["limit"], 32768)
+        self.assertFalse(ctx["measured"])
+
+    def test_server_count_sets_the_total_and_keeps_the_proportions(self):
+        tools = coder.tool_specs("auto", False, ([], {}))
+        ctx = agent.context_breakdown(self.MESSAGES, tools, None, {"prompt_tokens": 10000, "completion_tokens": 50})
+        parts = {p["key"]: p["tokens"] for p in ctx["parts"]}
+        self.assertTrue(ctx["measured"])
+        self.assertIsNone(ctx["limit"])
+        self.assertAlmostEqual(ctx["used"], 10000, delta=len(parts))     # rounding per part
+        self.assertAlmostEqual(parts["tool"] / parts["system"], 2, places=1)
+
+    def test_final_answer_is_added_to_the_replies(self):
+        ctx = agent.context_breakdown([{"role": "user", "content": "hi"}], None, 1000)
+        after = agent.with_reply(ctx, "r" * 360)
+        self.assertEqual({p["key"]: p["tokens"] for p in after["parts"]}["assistant"], 100)
+        self.assertEqual(after["used"], ctx["used"] + 100)
+        self.assertIs(agent.with_reply(ctx, ""), ctx)

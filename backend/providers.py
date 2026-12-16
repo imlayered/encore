@@ -3,6 +3,7 @@ import asyncio
 import copy
 import ipaddress
 import json
+import os
 import re
 import time
 from contextlib import asynccontextmanager
@@ -75,6 +76,31 @@ def _own_network(url):
         return host == "localhost" or "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".home.arpa"))
 
 
+def share_proxy():
+    """The sharing network's HTTP proxy (the Tailscale sidecar), or None to reach buddies directly."""
+    proxy = os.environ.get("ENCORE_SHARE_PROXY", "").strip()
+    socket = os.environ.get("ENCORE_TAILSCALE_SOCKET")
+    if not proxy or (socket and not os.path.exists(socket)):
+        return None    # the sidecar isn't running: buddies' addresses must be reachable directly
+    return proxy
+
+
+def via_share(connection) -> bool:
+    return bool(connection and connection.get("buddy_peer"))
+
+
+def client_for(connection, **kwargs) -> httpx.AsyncClient:
+    """An HTTP client for this connection: a buddy's GPU is reached through the sharing network."""
+    proxy = share_proxy() if via_share(connection) else None
+    client = httpx.AsyncClient(proxy=proxy, **kwargs)
+    client._encore_share = via_share(connection)
+    return client
+
+
+def _needs_share_client(client, connection) -> bool:
+    return via_share(connection) and bool(share_proxy()) and not getattr(client, "_encore_share", False)
+
+
 def thinking_mode(connection):
     """How a request says how much to think: "llama", "openai", "both", "anthropic_…" or "none".
 
@@ -85,6 +111,8 @@ def thinking_mode(connection):
     mode = connection.get("reasoning_mode") or "none"
     if mode != "auto":
         return mode
+    if via_share(connection):
+        return "llama"    # a buddy's encore takes llama.cpp's fields and translates them for its own servers
     if connection.get("kind") == "anthropic" or not _own_network(connection.get("base_url") or ""):
         return "none"
     return "both" if connection.get("kind") == "llama" else "openai"
@@ -172,6 +200,19 @@ def system_connection(user_id, fallback_connection_id):
     return get(fallback_connection_id, user_id, background_model(fallback_connection_id, user_id))
 
 
+def helper_connection(user_id):
+    """Connection and model for coding agents' helpers when the user chose one, else None (use the session's)."""
+    row = db.one("SELECT data FROM user_settings WHERE user_id=?", user_id)
+    data = row["data"] if row else {}
+    cid, model = data.get("helper_connection_id"), data.get("helper_model")
+    if cid is None or not model:
+        return None
+    try:
+        return get(cid, user_id, model)
+    except ValueError:
+        return None  # chosen connection was removed
+
+
 def learn_context(connection, error) -> int | None:
     """Remember the context size a model server named in an overflow error; returns it, or None if it named none."""
     found = CONTEXT_IN_ERROR.search(str(error))
@@ -229,6 +270,9 @@ async def _ollama_context(client, connection, root):
 async def _context_of(client, connection):
     if connection["kind"] == "anthropic":
         return None
+    if _needs_share_client(client, connection):
+        async with client_for(connection, timeout=10) as share_client:
+            return await _context_of(share_client, connection)
     key = (connection["base_url"], connection["model"])
     cached = _context_cache.get(key)
     # Unknown often means "not loaded yet", which changes as soon as the first request loads it.
@@ -276,7 +320,7 @@ async def _router_context(client, connection, root):
 
 async def model_loaded(client, connection):
     """Whether the model is in memory (LM Studio, Ollama), or None when the server can't say."""
-    if connection["kind"] == "anthropic" or not connection.get("model"):
+    if connection["kind"] == "anthropic" or not connection.get("model") or via_share(connection):
         return None
     root = connection["base_url"].removesuffix("/v1")
     try:
@@ -415,6 +459,11 @@ async def _gpu_free(connection):
 
 
 async def _completions(client, connection, body):
+    if _needs_share_client(client, connection):
+        async with client_for(connection, timeout=httpx.Timeout(900, connect=15)) as share_client:
+            async for event in _completions(share_client, connection, body):
+                yield event
+        return
     await _gpu_free(connection)
     native=connection["kind"]=="anthropic"
     level=body.get("chat_template_kwargs",{}).get("reasoning_effort","off")

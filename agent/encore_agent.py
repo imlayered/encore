@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 WINDOWS = os.name == "nt"
 POLL_TIMEOUT = 45            # the server holds a poll open for up to 25s
 MAX_WORKERS = 8
@@ -694,6 +694,283 @@ def _human(n: int) -> str:
     return f"{n:.1f} TB"
 
 
+# ------------------------------------------------------------------ presence (GPU sharing)
+# When a buddy asks to borrow your GPU, encore can ask this computer two things: how long since the
+# last keyboard or mouse input, and how busy it is. Both come from counters the OS already keeps (the
+# same ones screen locks use); no input is read or recorded, and nothing runs until encore asks.
+PRESENCE_SAMPLE = 2.0          # seconds the CPU, GPU and disk are watched for each check
+WAYLAND_IDLE_MS = 5000         # the compositor says "idle" after this long without input
+
+
+def _run(argv, timeout=5) -> str:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class WaylandIdle(threading.Thread):
+    """Follows the compositor's ext-idle-notify-v1 events (KDE, GNOME 45+, Sway, Hyprland...).
+
+    Speaks just enough of the Wayland wire protocol to ask "tell me when nobody has touched the
+    keyboard or mouse for 5 seconds, and when they're back". Apps that keep the screen awake (a
+    video, a game) count as activity, like they do for the screen lock.
+    """
+
+    def __init__(self):
+        super().__init__(daemon=True, name="wayland-idle")
+        self.idle_since = None     # monotonic time the last input happened, while idle
+        self.ready = False         # True once the compositor accepted the request
+
+    @staticmethod
+    def socket_path():
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        name = os.environ.get("WAYLAND_DISPLAY")
+        if name:
+            return name if name.startswith("/") else os.path.join(runtime, name)
+        try:
+            found = sorted(n for n in os.listdir(runtime) if re.fullmatch(r"wayland-\d+", n))
+        except OSError:
+            return None
+        return os.path.join(runtime, found[0]) if found else None
+
+    def idle_seconds(self):
+        if not self.ready:
+            return None
+        return 0.0 if self.idle_since is None else time.monotonic() - self.idle_since
+
+    @staticmethod
+    def _msg(obj, opcode, payload=b""):
+        import struct
+        return struct.pack("<II", obj, ((8 + len(payload)) << 16) | opcode) + payload
+
+    @staticmethod
+    def _string(text):
+        import struct
+        raw = text.encode() + b"\0"
+        return struct.pack("<I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+    def run(self):
+        while True:
+            try:
+                self._session()
+            except Exception:  # noqa: BLE001 - try again later; the check just says "unknown" meanwhile
+                pass
+            self.ready, self.idle_since = False, None
+            time.sleep(60)
+
+    def _session(self):
+        import struct
+        path = self.socket_path()
+        if not path or not os.path.exists(path):
+            return
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(path)
+        buf = b""
+
+        def messages():
+            nonlocal buf
+            while True:
+                while len(buf) >= 8:
+                    obj, word = struct.unpack_from("<II", buf)
+                    size = word >> 16
+                    if size < 8 or len(buf) < size:
+                        break
+                    body, buf = buf[8:size], buf[size:]
+                    yield obj, word & 0xFFFF, body
+                chunk = sock.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+
+        with sock:
+            # wl_display(1).get_registry -> 2, then sync -> 3 so we know when every global was announced.
+            sock.sendall(self._msg(1, 1, struct.pack("<I", 2)) + self._msg(1, 0, struct.pack("<I", 3)))
+            globals_ = {}
+            stream = messages()
+            for obj, op, body in stream:
+                if obj == 2 and op == 0:                       # wl_registry.global(name, interface, version)
+                    name, length = struct.unpack_from("<II", body)
+                    iface = body[8:8 + length - 1].decode(errors="replace")
+                    globals_.setdefault(iface, name)
+                elif obj == 3 and op == 0:                     # wl_callback.done
+                    break
+                elif obj == 1 and op == 0:                     # wl_display.error
+                    return
+            if "ext_idle_notifier_v1" not in globals_ or "wl_seat" not in globals_:
+                return
+            bind = lambda name, iface, new_id: self._msg(2, 0, struct.pack("<I", name) + self._string(iface) + struct.pack("<II", 1, new_id))
+            sock.sendall(bind(globals_["wl_seat"], "wl_seat", 4) + bind(globals_["ext_idle_notifier_v1"], "ext_idle_notifier_v1", 5)
+                         # ext_idle_notifier_v1(5).get_idle_notification(new id 6, timeout, seat 4)
+                         + self._msg(5, 1, struct.pack("<III", 6, WAYLAND_IDLE_MS, 4)))
+            self.ready = True
+            for obj, op, body in stream:
+                if obj == 6 and op == 0:                       # idled
+                    self.idle_since = time.monotonic() - WAYLAND_IDLE_MS / 1000
+                elif obj == 6 and op == 1:                     # resumed
+                    self.idle_since = None
+                elif obj == 1 and op == 0:
+                    return
+
+
+class Presence:
+    def __init__(self):
+        self.wayland = None
+        if sys.platform.startswith("linux") and WaylandIdle.socket_path():
+            self.wayland = WaylandIdle()
+            self.wayland.start()
+
+    # -- time since the last input ------------------------------------------------------------
+    def idle(self):
+        """(seconds since the last keyboard/mouse input, where that came from), or (None, None)."""
+        if sys.platform == "win32":
+            import ctypes
+
+            class LASTINPUTINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+            info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+            if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+                ticks = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+                return ((ticks - info.dwTime) & 0xFFFFFFFF) / 1000, "windows"
+            return None, None
+        if sys.platform == "darwin":
+            found = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', _run(["ioreg", "-c", "IOHIDSystem", "-d", "4"]))
+            return (int(found.group(1)) / 1e9, "macos") if found else (None, None)
+        if self.wayland and self.wayland.ready:
+            return self.wayland.idle_seconds(), "wayland"
+        found = re.search(r"uint64 (\d+)", _run(["gdbus", "call", "--session", "--dest", "org.gnome.Mutter.IdleMonitor",
+                                                 "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
+                                                 "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"]))
+        if found:
+            return int(found.group(1)) / 1000, "gnome"
+        found = re.search(r"\(uint32 (\d+),\)|\((\d+),\)", _run(["gdbus", "call", "--session", "--dest", "org.freedesktop.ScreenSaver",
+                                                                "--object-path", "/ScreenSaver",
+                                                                "--method", "org.freedesktop.ScreenSaver.GetSessionIdleTime"]))
+        if found:
+            return int(found.group(1) or found.group(2)) / 1000, "screensaver"
+        return self._x11_idle(), "x11"
+
+    @staticmethod
+    def _x11_idle():
+        if not os.environ.get("DISPLAY"):
+            return None
+        import ctypes
+        import ctypes.util
+
+        class Info(ctypes.Structure):
+            _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
+                        ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
+        try:
+            x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+            xss = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xss") or "libXss.so.1")
+        except OSError:
+            return None
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(Info)
+        xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(Info)]
+        display = x11.XOpenDisplay(None)
+        if not display:
+            return None
+        try:
+            info = xss.XScreenSaverAllocInfo()
+            if not xss.XScreenSaverQueryInfo(display, x11.XDefaultRootWindow(display), info):
+                return None
+            return info.contents.idle / 1000
+        finally:
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay(display)
+
+    @staticmethod
+    def locked():
+        """True when the screen is locked (Linux desktops that say so), else None when unknown."""
+        if not sys.platform.startswith("linux"):
+            return None
+        for dest, path in (("org.freedesktop.ScreenSaver", "/ScreenSaver"), ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")):
+            out = _run(["gdbus", "call", "--session", "--dest", dest, "--object-path", path, "--method", f"{dest}.GetActive"], timeout=3)
+            if "true" in out:
+                return True
+            if "false" in out:
+                return False
+        return None
+
+    # -- how busy the computer is ------------------------------------------------------------
+    @staticmethod
+    def _cpu_times():
+        if sys.platform.startswith("linux"):
+            try:
+                fields = [int(v) for v in open("/proc/stat").readline().split()[1:]]
+            except (OSError, ValueError):
+                return None
+            return fields[3] + (fields[4] if len(fields) > 4 else 0), sum(fields)   # idle + iowait, total
+        if sys.platform == "win32":
+            import ctypes
+            idle, kernel, user = (ctypes.c_ulonglong(), ctypes.c_ulonglong(), ctypes.c_ulonglong())
+            if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+                return idle.value, kernel.value + user.value                          # kernel time includes idle
+        return None
+
+    @staticmethod
+    def _disk_ticks():
+        """Milliseconds each whole disk spent busy (Linux), or None."""
+        try:
+            lines = open("/proc/diskstats").read().splitlines()
+        except OSError:
+            return None
+        out = {}
+        for line in lines:
+            parts = line.split()
+            if len(parts) > 12 and os.path.exists(f"/sys/block/{parts[2]}/device"):   # real disks, not partitions or loops
+                out[parts[2]] = int(parts[12])
+        return out
+
+    @staticmethod
+    def _gpu():
+        """Busiest GPU's utilization in percent, or None."""
+        values = []
+        if shutil.which("nvidia-smi"):
+            values += [int(v) for v in re.findall(r"\d+", _run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"]))]
+        if sys.platform.startswith("linux"):
+            for p in Path("/sys/class/drm").glob("card*/device/gpu_busy_percent"):
+                try:
+                    values.append(int(p.read_text().strip()))
+                except (OSError, ValueError):
+                    pass
+        elif sys.platform == "darwin":
+            values += [int(v) for v in re.findall(r'"Device Utilization %"=(\d+)', _run(["ioreg", "-r", "-d", "1", "-c", "IOAccelerator"]))]
+        return max(values) if values else None
+
+    def check(self) -> dict:
+        idle, source = self.idle()
+        cpu0, disk0, t0 = self._cpu_times(), self._disk_ticks(), time.monotonic()
+        try:
+            import psutil   # optional: disk activity on Windows and macOS
+            io0 = psutil.disk_io_counters()
+        except Exception:  # noqa: BLE001
+            psutil = io0 = None
+        gpu = [self._gpu()]
+        time.sleep(PRESENCE_SAMPLE)
+        gpu.append(self._gpu())
+        cpu1, disk1, elapsed = self._cpu_times(), self._disk_ticks(), time.monotonic() - t0
+        cpu = None
+        if cpu0 and cpu1 and cpu1[1] > cpu0[1]:
+            cpu = 100 * (1 - (cpu1[0] - cpu0[0]) / (cpu1[1] - cpu0[1]))
+        elif hasattr(os, "getloadavg"):
+            cpu = min(100.0, os.getloadavg()[0] / (os.cpu_count() or 1) * 100)
+        disk = None
+        if disk0 and disk1:
+            disk = max([min(100.0, (disk1[d] - disk0[d]) / (elapsed * 1000) * 100) for d in disk1 if d in disk0] or [0.0])
+        elif io0 is not None:
+            io1 = psutil.disk_io_counters()
+            spent = (io1.read_time + io1.write_time) - (io0.read_time + io0.write_time)   # ms, summed over disks
+            disk = min(100.0, spent / (elapsed * 1000) * 100)
+        gpus = [g for g in gpu if g is not None]
+        rounded = lambda v: None if v is None else round(v, 1)
+        return {"idle_seconds": rounded(idle), "idle_source": source if idle is not None else None, "locked": self.locked(),
+                "cpu": rounded(cpu), "gpu": rounded(sum(gpus) / len(gpus)) if gpus else None, "disk": rounded(disk)}
+
+
 # ------------------------------------------------------------------ agent loop
 class Agent:
     def __init__(self, cfg: dict):
@@ -702,6 +979,7 @@ class Agent:
         self.cfg = cfg
         self.http = Http(cfg["server"], cfg["token"], cfg.get("insecure", False))
         self.tools = Tools(cfg)
+        self.presence = Presence()
         self.pool = ThreadPoolExecutor(MAX_WORKERS, thread_name_prefix="tool")
         self.running = {}                 # command id -> list of cancel callbacks
         self.cancelled = set()            # cancelled before they could start
@@ -776,6 +1054,8 @@ class Agent:
         started = time.monotonic()
         try:
             fn = getattr(self.tools, tool, None) if tool and (tool[0] != "_" or tool in ("_context", "_browse")) else None
+            if tool == "_presence":
+                fn = lambda args, cwd: ("", self.presence.check())
             if fn is None or tool in ("resolve", "resolve_cwd", "rel"):
                 raise ToolError(f"unknown tool {tool}")
             if cid in self.cancelled:

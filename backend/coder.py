@@ -4,6 +4,7 @@ A session belongs to one device and working folder. Each user prompt starts a tu
 background (closing the dashboard doesn't stop it); the dashboard follows along over Server-Sent Events.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import secrets
@@ -22,6 +23,10 @@ MODEL_RESULT_CHARS = 30_000      # one tool result, as the model sees it
 CHARS_PER_TOKEN = 3
 MIN_HISTORY_CHARS = 8_000        # room a session needs besides its system prompt and tools
 KEEP_RECENT_TOOL_RESULTS = 6     # never trim these when the context gets tight
+TRIM_TO = 0.7                    # when the history outgrows the context, trim it to this share of it
+REPEAT_WARN = 2                  # the same call with the same result this often in one request: warn the model
+REPEAT_STOP = 4                  # ...this often: take its tools away so it wraps up instead of looping
+REPEAT_TEMPERATURE = 0.8         # the round after a repeat: at the usual low temperature a stuck model repeats word for word
 DEFAULT_CONTEXT_CHARS = 200_000
 REPLY_RESERVE_TOKENS = 4096
 HELPER_TOOLS = {"list_dir", "read_file", "search", "find_files"}
@@ -84,6 +89,8 @@ MODE_TEXT = {
 # Live state. Subscribers are SSE queues; runs are turns in progress.
 subscribers: dict[str, set] = {}
 runs: dict[str, "Run"] = {}
+# The calls each session repeated in its last request, so "continue" after a loop doesn't start the count over.
+last_repeats: dict[str, dict] = {}
 
 
 class Run:
@@ -92,6 +99,7 @@ class Run:
         self.task: asyncio.Task | None = None
         self.approvals: dict[str, asyncio.Future] = {}
         self.saved_at = 0.0
+        self.plan_calls = 0     # tool calls since the checklist was last updated
 
 
 # ------------------------------------------------------------------ helpers
@@ -100,7 +108,7 @@ def tool_specs(mode: str, web: bool, apps: tuple[list, dict] = ([], {})) -> list
     specs, mapping = apps
     if mode == "read_only":
         specs = [t for t in specs if _app_read_only(mapping.get(t["function"]["name"]))]
-    return tools + (agent.WEB_TOOLS if web else []) + specs + [DELEGATE_TOOL]
+    return tools + (agent.WEB_TOOLS if web else []) + specs + [DELEGATE_TOOL, agent.PLAN_TOOL, agent.ASK_TOOL]
 
 
 def app_tools(opts: dict) -> tuple[list, dict]:
@@ -204,7 +212,7 @@ def init():
         if msgs and msgs[-1].get("role") == "assistant":
             msgs[-1]["error"] = "Interrupted because the encore server restarted."
             for part in msgs[-1].get("parts", []):
-                if part.get("status") in ("running", "approval"):
+                if part.get("status") in ("running", "approval", "waiting"):
                     part["status"] = "error"
         db.update("code_sessions", s["id"], status="idle", messages=msgs)
 
@@ -325,21 +333,26 @@ def _shorten_arguments(call: dict) -> bool:
 
 def _trim(history: list, budget: int):
     """Make the history fit the character budget, cheapest losses first: old tool results, then the
-    long arguments of old tool calls, then whole early turns. The latest request is always kept."""
+    long arguments of old tool calls, then whole early turns. The latest request is always kept.
+
+    Once it has to trim, it trims down to TRIM_TO of the budget rather than just under it. Each trim changes
+    the start of the prompt, so the model server has to read the whole prompt again instead of reusing what it
+    already read; trimming a little every round near the limit made every round of a long session that slow."""
     total = sum(_size(m) for m in history)
     if total <= budget:
         return
+    target = int(budget * TRIM_TO)
     tool_idx = [i for i, m in enumerate(history) if m.get("role") == "tool"]
     for i in tool_idx[:-KEEP_RECENT_TOOL_RESULTS] if len(tool_idx) > KEEP_RECENT_TOOL_RESULTS else []:
-        if total <= budget:
+        if total <= target:
             return
         m = history[i]
         if len(m["content"]) > 300:
             total -= len(m["content"]) - 70
-            m["content"] = "[older tool output removed to save context; run the tool again if you need it]"
+            m["content"] = "[older tool output removed to save context; rely on what you concluded from it, and run the tool again only if you need details you no longer have]"
     call_idx = [i for i, m in enumerate(history) if m.get("role") == "assistant" and m.get("tool_calls")]
     for i in call_idx[:-KEEP_RECENT_TOOL_RESULTS] if len(call_idx) > KEEP_RECENT_TOOL_RESULTS else []:
-        if total <= budget:
+        if total <= target:
             return
         m = history[i]
         before = _size(m)
@@ -350,7 +363,7 @@ def _trim(history: list, budget: int):
     starts = [i for i, m in enumerate(history) if m.get("role") == "user"]
     cut = 0
     for start in starts[1:]:
-        if total <= budget:
+        if total <= target:
             break
         total -= sum(_size(m) for m in history[cut:start])
         cut = start
@@ -360,6 +373,30 @@ def _trim(history: list, budget: int):
         first = history[0]
         if isinstance(first.get("content"), str) and not first["content"].startswith(note):
             first["content"] = note + "\n\n" + first["content"]
+    if total <= target:
+        return
+    # Still too long: the latest request itself ran for many steps. Drop its oldest steps (a reply with the
+    # tool results that answer it), keeping the request and the most recent steps.
+    start = next((i + 1 for i in range(len(history) - 1, -1, -1) if history[i].get("role") == "user"), 0)
+    steps, i = [], start
+    while i < len(history):
+        end = i + 1
+        while end < len(history) and history[end].get("role") == "tool":
+            end += 1
+        steps.append((i, end))
+        i = end
+    drop_to = start
+    for begin, end in steps[:-KEEP_RECENT_TOOL_RESULTS]:
+        if total <= target:
+            break
+        total -= sum(_size(m) for m in history[begin:end])
+        drop_to = end
+    if drop_to > start:
+        del history[start:drop_to]
+        note = "[The earlier steps of this request were removed to fit the model's context. Check the current state with tools before relying on what you did before.]"
+        request = history[start - 1] if start else None
+        if request and isinstance(request.get("content"), str) and not request["content"].endswith(note):
+            request["content"] += "\n\n" + note
 
 
 def _context_text(ctx: dict | None) -> str:
@@ -395,8 +432,14 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
             "global installs, editing files outside the project). Never reveal secrets such as API keys or .env values.\n"
             "- For broad exploration or several independent questions, use delegate: each helper investigates with read-only "
             "tools and reports back, and several delegate calls in one reply run in parallel. Give each a complete task.\n"
-            "- Before a group of tool calls, say in one short sentence what you're about to do. Work autonomously; only ask "
-            "the user when you're truly blocked or a decision is theirs.\n"
+            "- Checklist: when a request takes more than two or three steps (several files, a fix plus tests, anything to "
+            "verify), make update_plan your first call: 3-6 items of a few words each, the first one in_progress. Then, every "
+            "time you finish an item, call update_plan again with it marked done and the next one in_progress, before you "
+            "move on. The user watches this list to see where you are, so keep it current and short. Skip it for quick "
+            "questions and one-step changes.\n"
+            "- Before a group of tool calls, say in one short sentence what you're about to do. Work autonomously; when a "
+            "decision is truly the user's (an approach, an ambiguity you can't settle from the code), call ask_user with 2-3 "
+            "concrete options and mark the one you'd pick as recommended. Don't ask what you can find out yourself.\n"
             "- Finish with a concise summary in Markdown: what you changed (files), how you verified it, and anything left to do.")
     if not (info.get("git")):
         text += "\nGit is not installed on this device."
@@ -444,6 +487,9 @@ async def _turn(run: Run, prompt: str):
     now = time.time()
     user_msg = {"role": "user", "content": prompt, "created": now}
     msg = {"role": "assistant", "parts": [], "created": now}
+    last = next((m for m in reversed(s["messages"]) if m.get("role") == "assistant"), None)
+    if last and any(item["status"] != "done" for item in last.get("plan") or []):
+        msg["plan"] = [dict(item) for item in last["plan"]]     # "continue" picks the unfinished list up again
     s["messages"] += [user_msg, msg]
     idx = len(s["messages"]) - 1
     if s["title"] == "New session":
@@ -490,7 +536,7 @@ async def _turn(run: Run, prompt: str):
         logging.debug("coding turn failed", exc_info=True)
     finally:
         for p, part in enumerate(msg["parts"]):
-            if part.get("status") in ("running", "approval"):
+            if part.get("status") in ("running", "approval", "waiting"):
                 part["status"] = "stopped" if msg.get("stopped") else "error"
                 _emit(sid, {"t": "part", "i": idx, "p": p, "part": part})
         for fut in run.approvals.values():
@@ -524,6 +570,9 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     calls_used, tokens, gen_s, overflow_retries, shrink = 0, 0, 0.0, 0, 1
     tool_budget = limits.get()["coding"]
     started = time.perf_counter()
+    # A call the last request already repeated is warned about the first time it comes back.
+    repeats = last_repeats[s["id"]] = {k: min(n, REPEAT_WARN - 1) for k, n in last_repeats.get(s["id"], {}).items() if n >= REPEAT_WARN}
+    looping, repeated, sent = False, False, time.time()
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
         while True:
             apps = app_tools(opts)
@@ -532,14 +581,17 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             # Asked every round (it's cached): some servers only report it once the first request has loaded the model.
             limit = await providers.loaded_context(client, connection) if connection else None
             _trim(s["history"], _budget(limit, shrink, system, tools, connection and connection["model"]))
-            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"], clock.for_user(s["user_id"])), "stream": True, "temperature": 0.3,
+            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"], clock.for_user(s["user_id"]), sent), "stream": True,
+                    "temperature": REPEAT_TEMPERATURE if repeated else 0.3,
                     "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
             if calls_used < tool_budget:
                 body["tools"] = tools
+            _emit(s["id"], {"t": "context", "i": idx, "v": agent.context_breakdown(body["messages"], body.get("tools"), limit)})
             calls, finish, native, round_text = {}, None, None, ""
             text_p = think_p = None
             streamed = False
+            round_usage = None
             t0 = time.perf_counter()
             try:
                 async for payload in providers.stream(client, connection, body, agent.LLAMA, affinity=f"code:{s['id']}"):
@@ -547,6 +599,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                     if "_native_content" in payload:
                         native = payload["_native_content"]
                     if payload.get("usage"):
+                        round_usage = payload["usage"]
                         usage.record(s["user_id"], "code", payload["usage"], connection["model"] if connection else None)
                     ch = (payload.get("choices") or [None])[0]
                     if not ch:
@@ -596,6 +649,11 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             if text_p is not None:
                 part = msg["parts"][text_p]
                 part["text"] = agent.TOOL_CALL_TEXT.sub("", part["text"])
+            context = agent.context_breakdown(body["messages"], body.get("tools"), limit, round_usage)
+            if not calls:
+                context = agent.with_reply(context, round_text)
+            msg["context"] = context
+            _emit(s["id"], {"t": "context", "i": idx, "v": context})
             if not calls:
                 break
             if finish == "length":
@@ -607,7 +665,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             s["history"].append({"role": "assistant", "content": round_text, "tool_calls": call_list,
                                  **({"_anthropic_content": native} if native else {})})
             # Helpers start together and run in parallel; the other calls run one by one, in order.
-            helpers = {}
+            helpers, repeated = {}, False
             try:
                 for call in call_list:
                     if call["function"]["name"] == "delegate" and "delegate" in names and len(helpers) < MAX_HELPERS:
@@ -620,7 +678,19 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                         result = f"Error: start at most {MAX_HELPERS} helpers at once. Start this one after the others report back."
                     else:
                         result = await _run_call(run, idx, call, names)
-                    s["history"].append({"role": "tool", "tool_call_id": call["id"], "content": result[:MODEL_RESULT_CHARS]})
+                    result = result[:MODEL_RESULT_CHARS]
+                    seen = _count_repeat(repeats, call, result)
+                    if call["function"]["name"] != "update_plan":
+                        run.plan_calls += 1
+                        result += _plan_reminder(run, idx)
+                    repeated = repeated or seen >= REPEAT_WARN
+                    if seen >= REPEAT_STOP:
+                        looping = True
+                    elif seen == REPEAT_WARN:
+                        result += (f"\n\n[You have run this exact call {seen} times in this request and got the same result each "
+                                   "time. Running it again won't change it. Use what you have, try a different approach, or stop "
+                                   "and tell the user what's blocking you.]")
+                    s["history"].append({"role": "tool", "tool_call_id": call["id"], "content": result})
                     _maybe_save(run)
             finally:
                 pending = [t for t in helpers.values() if not t.done()]
@@ -628,19 +698,42 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                     t.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
-            if calls_used >= tool_budget:
+            if looping and calls_used < tool_budget:
+                calls_used = tool_budget     # no tools next round
+                s["history"][-1]["content"] += ("\n\n[You are repeating the same tool calls and getting the same results, so tools "
+                                                "are switched off for the rest of this request. Don't call more tools: tell the user "
+                                                "what you did, what's verified, and what's blocking you so they can decide.]")
+                msg["parts"].append({"type": "notice", "text": "The agent kept repeating the same tool calls, so encore stopped it."})
+            elif calls_used >= tool_budget:
                 s["history"][-1]["content"] += ("\n\n[Tool budget for this turn is used up. Don't call more tools: summarize what "
                                                 "you did, what's verified, and what's left so the user can continue.]")
     if tokens and gen_s:
         msg["stats"] = f"{tokens / gen_s:.1f} tok/s · {agent._duration(time.perf_counter() - started)} · {calls_used} tool call{'s' if calls_used != 1 else ''}"
 
 
+def _count_repeat(repeats: dict, call: dict, result: str) -> int:
+    """How often this request has made this call (same tool, same arguments) and got this same result.
+
+    The result is part of the key so that re-running tests after an edit, which changes what they print,
+    doesn't count: only calls that can't tell the model anything new do.
+    """
+    fn = call["function"]
+    try:
+        args = json.dumps(json.loads(fn["arguments"] or "{}"), sort_keys=True)
+    except ValueError:
+        args = fn["arguments"]
+    key = (fn["name"], args, hashlib.sha1(result.encode()).hexdigest())
+    repeats[key] = repeats.get(key, 0) + 1
+    return repeats[key]
+
+
 def _display_args(name: str, args: dict) -> dict:
     """What the dashboard shows about a call (file contents are left out; the diff covers them)."""
     shown = {k: v for k, v in args.items() if k not in ("content", "old_text", "new_text")}
     for k, v in shown.items():
-        if isinstance(v, str) and len(v) > 2000:
-            shown[k] = v[:2000] + "…"
+        cap = 20_000 if k == "command" else 2000     # a command is shown whole when its step is opened
+        if isinstance(v, str) and len(v) > cap:
+            shown[k] = v[:cap] + "…"
     return shown
 
 
@@ -653,6 +746,10 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
             raise ValueError
     except ValueError:
         args = None
+    if name == "update_plan" and args is not None and name in allowed:
+        return _update_plan(run, idx, args)
+    if name == "ask_user" and args is not None and name in allowed:
+        return await _ask_user(run, idx, call["id"], args)
     step = {"type": "tool", "id": call["id"], "tool": name, "args": _display_args(name, args or {}), "status": "running"}
     p = _part(run, idx, step)
     t0 = [time.perf_counter()]
@@ -722,6 +819,62 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
     return finish(status, output, **shown)
 
 
+def _update_plan(run: Run, idx: int, args: dict) -> str:
+    """Replace the checklist pinned under the reply. It isn't a step of its own: the list is what the user sees."""
+    items, result = agent.clean_plan(args)
+    if items is None:
+        return result
+    run.session["messages"][idx]["plan"] = items
+    run.plan_calls = 0
+    _emit(run.session["id"], {"t": "plan", "i": idx, "v": items})
+    _maybe_save(run)
+    return result
+
+
+def _plan_reminder(run: Run, idx: int) -> str:
+    """A nudge for the end of a tool result when the model has worked a while without updating its list."""
+    text = agent.plan_reminder(run.session["messages"][idx].get("plan"), run.plan_calls)
+    if text:
+        run.plan_calls = 0
+    return text
+
+
+async def _ask_user(run: Run, idx: int, call_id: str, args: dict) -> str:
+    """Show a question with 2-3 options (one recommended) and a box for the user's own answer; wait for it."""
+    s = run.session
+    step = agent.clean_question(args, call_id)
+    if isinstance(step, str):
+        return step
+    p = _part(run, idx, step)
+    _set_status(run, "waiting")
+    fut = asyncio.get_running_loop().create_future()
+    run.approvals[call_id] = fut
+    if not subscribers.get(s["id"]):
+        asyncio.create_task(_notify(s, "The agent has a question", f"{s['title']}\n\n{step['question']}"[:800]))
+    try:
+        reply = await fut
+    finally:
+        run.approvals.pop(call_id, None)
+    step.update(status="answered", answer=reply["answer"])
+    _set_status(run, "running")
+    _update(run, idx, p)
+    return agent.answer_text(step)
+
+
+def answer(sid: str, step_id: str, text: str) -> bool:
+    """The user's answer to an ask_user question: one of its options' labels, or their own words."""
+    run = runs.get(sid)
+    fut = run and run.approvals.get(step_id)
+    text = (text or "").strip()[:4000]
+    if not fut or fut.done() or not text:
+        return False
+    msg = run.session["messages"][-1]
+    if not any(p.get("id") == step_id and p.get("type") == "question" for p in msg.get("parts", [])):
+        return False
+    fut.set_result({"answer": text})
+    return True
+
+
 async def _exec(s: dict, name: str, args: dict, on_progress=None) -> tuple[str, str, dict]:
     """Run a tool on the session's device, or on the web. Returns (status, text for the model, fields to show)."""
     if name in WEB_TOOL_NAMES:
@@ -761,7 +914,13 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
     step.update(steps=[], calls=0)
     connection = None
     try:
-        connection = providers.get(opts.get("connection_id"), s["user_id"], opts.get("model"))
+        session_connection = providers.get(opts.get("connection_id"), s["user_id"], opts.get("model"))
+        # The user may run helpers on another model (say, a second machine); if it can't answer, they fall
+        # back to the session's model.
+        chosen = providers.helper_connection(s["user_id"])
+        connection = chosen or session_connection
+        can_fall_back = chosen is not None and not (
+            session_connection and (chosen["id"], chosen["model"]) == (session_connection["id"], session_connection["model"]))
         device = db.one("SELECT * FROM devices WHERE id=?", s["device_id"])
         if not device:
             raise RuntimeError("This session's device was removed.")
@@ -770,6 +929,7 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
         tools = helper_tool_specs(bool(opts.get("web")))
         names = {t["function"]["name"] for t in tools}
         history = [{"role": "user", "content": task}]
+        sent = time.time()
         affinity = f"code:{s['id']}:{step['id']}"
         report = ""
         async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
@@ -777,7 +937,7 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
             while True:
                 limit = await providers.loaded_context(client, connection) if connection else None
                 _trim(history, _budget(limit, shrink, system, tools, model_name))
-                body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history, clock.for_user(s["user_id"])), "stream": True,
+                body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history, clock.for_user(s["user_id"]), sent), "stream": True,
                         "temperature": 0.3, "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                         "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
                 if step["calls"] < HELPER_TOOL_BUDGET:
@@ -805,13 +965,23 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
                             fn = tc.get("function") or {}
                             c["function"]["name"] += fn.get("name") or ""
                             c["function"]["arguments"] += fn.get("arguments") or ""
-                except RuntimeError as exc:
-                    if retries < 3 and not text and not calls and agent.CONTEXT_OVERFLOW.search(str(exc)):
+                except (RuntimeError, httpx.TransportError) as exc:
+                    overflow = isinstance(exc, RuntimeError) and agent.CONTEXT_OVERFLOW.search(str(exc))
+                    if retries < 3 and not text and not calls and overflow:
                         # The size estimate was off: retry at the size the server named, else with half the history.
                         new_limit = providers.learn_context(connection, exc)
                         if not new_limit or new_limit == limit:
                             shrink *= 2
                         retries += 1
+                        continue
+                    if can_fall_back and not text and not calls and not overflow:
+                        # The helper model is down or unreachable (a laptop asleep, a server stopped): carry on
+                        # with the session's model.
+                        logging.info("helper model %s failed (%s); using the session's model", model_name, exc)
+                        connection, can_fall_back = session_connection, False
+                        model_name = connection["model"] if connection else None
+                        system = helper_prompt(s, device, opts.get("snapshot"), model_name)
+                        shrink, retries = 1, 0
                         continue
                     raise
                 text = agent.TOOL_CALL_TEXT.sub("", agent.BOX_MARKERS.sub("", text))

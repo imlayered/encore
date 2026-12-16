@@ -190,7 +190,7 @@ async def _probe(row: dict):
     connection = row | {"api_key": provider_keys.decrypt(row["key_cipher"])}
     root = row["base_url"].removesuffix("/v1")
     try:
-        async with httpx.AsyncClient(timeout=PROBE_TIMEOUT) as client:
+        async with providers.client_for(row, timeout=PROBE_TIMEOUT) as client:
             response = await client.get(row["base_url"] + "/models", headers=providers.headers(connection))
             if response.status_code in (401, 403):
                 ep.up, ep.error = False, "The server refused the API key"

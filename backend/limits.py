@@ -2,7 +2,7 @@
 from . import db
 
 DEFAULTS = {"chat": 6, "task": 20, "coding": 80}
-MAX_LIMIT = 500
+MAX_LIMIT = 10000
 
 
 def get() -> dict:

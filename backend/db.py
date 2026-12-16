@@ -84,6 +84,26 @@ CREATE TABLE IF NOT EXISTS code_sessions (
   created REAL NOT NULL, updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS code_sessions_user ON code_sessions(user_id, updated);
+CREATE TABLE IF NOT EXISTS share_settings (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS share_invites (
+  code_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created REAL NOT NULL, expires REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS share_buddies (                 -- people who may borrow this user's GPU
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  peer TEXT NOT NULL, name TEXT NOT NULL, key_hash TEXT UNIQUE NOT NULL, created REAL NOT NULL, last_used REAL,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(user_id, peer)
+);
+CREATE TABLE IF NOT EXISTS share_requests (
+  id INTEGER PRIMARY KEY, buddy_id INTEGER NOT NULL REFERENCES share_buddies(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL,                                     -- pending | approved | denied | expired
+  hours REAL NOT NULL, created REAL NOT NULL, decide_by REAL, decided REAL, decided_by TEXT, expires REAL, token_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS share_requests_buddy ON share_requests(buddy_id, status);
 CREATE TABLE IF NOT EXISTS mcp_servers (
   id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, transport TEXT NOT NULL,   -- stdio | http | sse
   command TEXT, args TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}',
@@ -123,6 +143,7 @@ def init():
             "shared": "INTEGER NOT NULL DEFAULT 0",     # usable by every user; only admins edit it
             "pool": "TEXT NOT NULL DEFAULT ''",         # connections in one pool serve the same models
             "slots": "INTEGER NOT NULL DEFAULT 1",      # requests the server runs at once
+            "buddy_peer": "TEXT NOT NULL DEFAULT ''",   # a buddy's shared GPU, reached through the sharing network
         }.items():
             if name not in columns:
                 c.execute(f"ALTER TABLE model_connections ADD COLUMN {name} {definition}")

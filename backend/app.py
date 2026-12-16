@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, auth, clock, coder, db, devices, imagegen, limits, memory, pool, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, auth, clock, coder, db, devices, imagegen, limits, memory, pool, share, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -177,6 +177,8 @@ def put_settings(data: dict, u=Depends(current_user)):
     clean.update(_default_model_fields(data, u["id"]), onboarded=bool(data.get("onboarded")))
     system = _default_model_fields({"default_connection_id": data.get("system_connection_id"), "default_model": data.get("system_model")}, u["id"])
     clean.update(system_connection_id=system["default_connection_id"], system_model=system["default_model"])
+    helper = _default_model_fields({"default_connection_id": data.get("helper_connection_id"), "default_model": data.get("helper_model")}, u["id"])
+    clean.update(helper_connection_id=helper["default_connection_id"], helper_model=helper["default_model"])
     db.run("INSERT INTO user_settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
            u["id"], clean)
     if (timezone or "") != (previous.get("timezone") or ""):
@@ -319,6 +321,8 @@ def _editable_connection(cid, u):
 def update_model_connection(cid:int,data:ModelConnectionIn,u=Depends(current_user)):
     previous=_editable_connection(cid,u)
     _check_sharing(data, u["id"])
+    if previous.get("buddy_peer") and data.shared:
+        raise HTTPException(400, "A buddy lent their GPU to you, not to everyone here, so it can't be shared")
     db.update("model_connections",cid,**_connection_fields(data,previous),shared=int(data.shared))
     pool.forget(previous)
     return providers.public(db.one("SELECT * FROM model_connections WHERE id=?",cid),u["id"])
@@ -335,7 +339,7 @@ def delete_model_connection(cid:int,u=Depends(current_user)):
 async def connection_models(cid:int,u=Depends(current_user)):
     try:
         connection=providers.get(cid,u["id"],need_model=False)
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with providers.client_for(connection,timeout=15) as client:
             response=await client.get(connection["base_url"]+"/models",headers=providers.headers(connection))
         if response.status_code!=200:raise ValueError(f"Model listing failed (HTTP {response.status_code}). Check the base URL and API key.")
         data=response.json()
@@ -510,7 +514,7 @@ async def health(u=Depends(current_user)):
     running = db.one("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND status IN ('queued','running')", u["id"])["n"]
     mcp_tools = sum(len(c.tools) for c in mcp.conns.values() if c.status == "connected")
     return {"model_control": model_manager.snapshot(), "model": model, "unseen_tasks": unseen, "active_tasks": running, "mcp_tools": mcp_tools,
-            "busy": busy or bool(coder.runs), "code": coder.counts(u["id"])}
+            "busy": busy or bool(coder.runs), "code": coder.counts(u["id"]), "share_pending": share.pending_count(u["id"])}
 
 
 @app.get("/api/about")
@@ -744,6 +748,21 @@ async def chat(s: Send, u=Depends(current_user)):
             await queue.put({"t": "loading", "model": payload})
         elif kind == "loaded":
             await queue.put({"t": "loaded"})
+        elif kind == "context":
+            partial["context"] = payload
+            await queue.put({"t": "context", "v": payload})
+        elif kind == "plan":
+            partial["plan"] = payload
+            await queue.put({"t": "plan", "v": payload})
+
+    async def ask(step):
+        """Wait for the user's answer to an ask_user question (POST /api/chat/answer)."""
+        fut = asyncio.get_running_loop().create_future()
+        chat_questions[step["id"]] = (u["id"], fut)
+        try:
+            return await fut
+        finally:
+            chat_questions.pop(step["id"], None)
 
     async def work():
         try:
@@ -753,7 +772,7 @@ async def chat(s: Send, u=Depends(current_user)):
                                               user_id=None if s.incognito else u["id"], use_memory=not s.incognito and settings.get("memory", True),
                                               usage_kind="incognito" if s.incognito else "chat", reasoning_level=s.reasoning_level, connection=connection,
                                               shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"},
-                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images)
+                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images, ask=ask)
             await queue.put({"t": "done", "message": final})
         except asyncio.CancelledError:
             raise
@@ -779,7 +798,11 @@ async def chat(s: Send, u=Depends(current_user)):
             else:
                 yield _sse({"t": "incognito"})
             while True:
-                ev = await queue.get()
+                try:
+                    ev = await asyncio.wait_for(queue.get(), 15)
+                except TimeoutError:     # e.g. waiting for an answer: keep proxies from closing a quiet stream
+                    yield ": keep-alive\n\n"
+                    continue
                 if ev["t"] == "done":
                     if not any(st.get("type") == "image" and st.get("url") for st in ev["message"].get("steps") or []):
                         ev["message"]["content"] = ev["message"]["content"] or "*(no answer)*"
@@ -795,11 +818,31 @@ async def chat(s: Send, u=Depends(current_user)):
                 await asyncio.gather(job, return_exceptions=True)
                 for st in partial["steps"]:
                     st.pop("pending", None)
+                    if st.get("status") == "waiting":     # an unanswered question
+                        st["status"] = "stopped"
                 save({**partial, "content": partial["content"] or "*(stopped)*"})
             titles.active.discard(active_key)
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"X-Accel-Buffering": "no"})
+
+
+# ask_user questions waiting in open chat streams: step id -> (user id, future for the answer)
+chat_questions: dict[str, tuple[int, asyncio.Future]] = {}
+
+
+class ChatAnswer(BaseModel):
+    step: str = Field(min_length=1, max_length=200)
+    answer: str = Field(min_length=1, max_length=4000)
+
+
+@app.post("/api/chat/answer")
+async def answer_chat_question(d: ChatAnswer, u=Depends(current_user)):
+    owner, fut = chat_questions.get(d.step, (None, None))
+    if owner != u["id"] or fut.done():
+        raise HTTPException(409, "That question was already answered, or the reply stopped")
+    fut.set_result(d.answer.strip())
+    return {"ok": True}
 
 
 @app.post("/api/incognito/chat")
@@ -1172,6 +1215,121 @@ def agent_files(name: str):
     return FileResponse(AGENT_DIR / name, media_type=files[name] + "; charset=utf-8")
 
 
+# ======================================================================= GPU sharing with buddies
+def _share_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except share.ShareError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+
+
+class ShareAway(BaseModel):
+    start: str = Field(max_length=5)
+    end: str = Field(max_length=5)
+    days: list[int] = Field(default_factory=list, max_length=7)
+
+
+class ShareSettingsIn(BaseModel):
+    enabled: bool | None = None
+    name: str | None = Field(default=None, max_length=40)
+    connections: list[int] | None = Field(default=None, max_length=200)
+    away: list[ShareAway] | None = Field(default=None, max_length=share.MAX_WINDOWS)
+    any_time: bool | None = None
+    auto_seconds: int | None = Field(default=None, ge=0, le=share.MAX_WAIT)
+    outside_seconds: int | None = Field(default=None, ge=0, le=share.MAX_WAIT)
+    url: str | None = Field(default=None, max_length=300)
+    watch_device: int | None = Field(default=None, ge=0)          # 0 = don't watch a computer
+    idle_minutes: int | None = Field(default=None, ge=0, le=share.MAX_IDLE_MINUTES)
+    busy_percent: int | None = Field(default=None, ge=0, le=100)
+
+
+class ShareInviteIn(BaseModel):
+    invite: str = Field(min_length=10, max_length=4000)
+
+
+class ShareAskIn(BaseModel):
+    hours: float = Field(default=share.DEFAULT_HOURS, gt=0, le=share.MAX_HOURS)
+
+
+class ShareDecisionIn(BaseModel):
+    approve: bool
+
+
+@app.get("/api/share")
+async def share_overview(u=Depends(current_user)):
+    return await share.overview(u["id"])
+
+
+@app.put("/api/share/settings")
+async def share_settings(data: ShareSettingsIn, u=Depends(current_user)):
+    changes = data.model_dump(exclude_none=True, exclude={"any_time", "away"})
+    if data.any_time:
+        changes["away"] = None
+    elif data.away is not None:
+        changes["away"] = [w.model_dump() for w in data.away]
+    _share_call(share.save, u["id"], changes)
+    return await share.overview(u["id"])
+
+
+@app.post("/api/share/invites")
+async def share_invite(u=Depends(current_user)):
+    return _share_call(share.make_invite, u["id"], await share.address(u["id"]))
+
+
+@app.post("/api/share/pair")
+async def share_pair(data: ShareInviteIn, u=Depends(current_user)):
+    try:
+        row = await share.pair(u["id"], data.invite, await share.address(u["id"]))
+    except share.ShareError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+    return {"connection": providers.public(row, u["id"]), "overview": await share.overview(u["id"])}
+
+
+@app.delete("/api/share/buddies/{peer}")
+async def share_remove(peer: str, u=Depends(current_user)):
+    await share.remove(u["id"], peer)
+    return await share.overview(u["id"])
+
+
+@app.get("/api/share/buddies/{peer}/status")
+async def share_buddy_status(peer: str, u=Depends(current_user)):
+    try:
+        return await share.remote(u["id"], peer, "GET", "/share/v1/status")
+    except share.ShareError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+
+
+@app.post("/api/share/buddies/{peer}/request")
+async def share_ask(peer: str, data: ShareAskIn, u=Depends(current_user)):
+    try:
+        return await share.remote(u["id"], peer, "POST", "/share/v1/requests", {"hours": data.hours})
+    except share.ShareError as exc:
+        raise HTTPException(exc.status, exc.message) from exc
+
+
+@app.get("/api/share/requests")
+def share_pending(u=Depends(current_user)):
+    return share.pending_requests(u["id"])
+
+
+@app.post("/api/share/requests/{rid}/decide")
+def share_decide(rid: int, data: ShareDecisionIn, u=Depends(current_user)):
+    return _share_call(share.decide, u["id"], rid, data.approve)
+
+
+@app.post("/api/share/requests/{rid}/answer")
+def share_answer(rid: int, token: str, approve: bool):
+    """Approve/Deny buttons on a push notification: the one-time token in the link stands in for a login."""
+    req = _share_call(share.decide_with_token, rid, token, approve)
+    return {"ok": True, "status": req["status"]}
+
+
+@app.post("/api/share/leases/{rid}/end")
+def share_end(rid: int, u=Depends(current_user)):
+    share.end_lease(u["id"], rid)
+    return {"ok": True}
+
+
 # ======================================================================= coding agents: sessions
 # Endpoints that start, stop or steer a turn are async: they touch asyncio objects owned by the event loop.
 class CodeOptions(BaseModel):
@@ -1289,6 +1447,19 @@ async def decide_code_step(sid: str, d: CodeDecision, u=Depends(current_user)):
     return {"ok": True}
 
 
+class CodeAnswer(BaseModel):
+    step: str = Field(min_length=1, max_length=200)
+    answer: str = Field(min_length=1, max_length=4000)
+
+
+@app.post("/api/code/sessions/{sid}/answer")
+async def answer_code_question(sid: str, d: CodeAnswer, u=Depends(current_user)):
+    _code_session(sid, u)
+    if not coder.answer(sid, d.step, d.answer):
+        raise HTTPException(409, "That question was already answered, or the agent stopped")
+    return {"ok": True}
+
+
 @app.delete("/api/code/sessions/{sid}")
 async def delete_code_session(sid: str, u=Depends(current_user)):
     _code_session(sid, u)
@@ -1336,4 +1507,22 @@ def main():
     host = os.environ.get("ENCORE_HOST") or os.environ.get("QWEN_HOST", "127.0.0.1")
     port = int(os.environ.get("ENCORE_PORT") or os.environ.get("QWEN_PORT", "8080"))
     print(f"encore running at http://localhost:{port}" + (f"  (also on your network via {host})" if host != "127.0.0.1" else ""), flush=True)
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    share_port = os.environ.get("ENCORE_SHARE_PORT")
+    if not share_port:
+        uvicorn.run(app, host=host, port=port, log_level="warning")
+        return
+    # GPU sharing: buddies reach only this second server, which serves the OpenAI chat API and nothing else.
+    share_host = os.environ.get("ENCORE_SHARE_HOST") or host
+    print(f"GPU sharing gateway on {share_host}:{share_port}", flush=True)
+    servers = [uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning")),
+               uvicorn.Server(uvicorn.Config(share.gateway, host=share_host, port=int(share_port), log_level="warning",
+                                             access_log=False, lifespan="off"))]
+
+    async def serve():
+        # Each server takes the stop signal in turn, so when one stops, stop the other too.
+        running = [asyncio.create_task(server.serve()) for server in servers]
+        _, rest = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+        for server in servers:
+            server.should_exit = True
+        await asyncio.gather(*rest, return_exceptions=True)
+    asyncio.run(serve())
