@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent"))
 import encore_agent  # noqa: E402
-from backend import coder, db, devices, providers  # noqa: E402
+from backend import agent, coder, db, devices, providers  # noqa: E402
 
 
 class AgentToolsTest(unittest.TestCase):
@@ -279,6 +279,100 @@ class BusAndSessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("exact call", results[0])
             self.assertIn("tools are switched off", results[-1])
         bot.cancel()
+
+    async def _scripted(self, replies, prompt="do it", on_round=None):
+        """Run one turn against a fake model that sends `replies` in order (lists of (tool, args), or text)."""
+        did = devices.pair(devices.create_pairing(1)["code"], "d", {"shell": "bash"})["device_id"]
+        device = db.one("SELECT * FROM devices WHERE id=?", did)
+        cid = db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model) VALUES(1,'fake','openai','http://x/v1','m')")
+        rounds = []
+
+        async def fake_stream(client, connection, body, local, **kwargs):
+            rounds.append(body)
+            reply = replies[min(len(rounds), len(replies)) - 1]
+            if isinstance(reply, str):
+                yield {"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}
+                return
+            yield {"choices": [{"delta": {"tool_calls": [{"index": n, "id": f"c{len(rounds)}_{n}", "function": {
+                "name": name, "arguments": json.dumps(args)}} for n, (name, args) in enumerate(reply)]}, "finish_reason": "tool_calls"}]}
+
+        async def agent_loop():
+            while True:
+                for cmd in await devices.poll(device, [], None):
+                    out = {"_context": ("{}", {"context": {"cwd": "/w", "listing": "x"}})}.get(cmd["tool"], ("ok", {"output": "ok", "exit_code": 0, "secs": 0.1}))
+                    devices.deliver_result(device, {"id": cmd["id"], "ok": True, "output": out[0], "display": out[1]})
+
+        bot = asyncio.create_task(agent_loop())
+        await asyncio.sleep(0)
+        try:
+            with patch.object(providers, "stream", fake_stream), patch.object(providers, "loaded_context", return_value=None):
+                s = coder.create(1, did, "/w", "auto", {"connection_id": cid, "model": "m"})
+                run = coder.start_turn(s, prompt)
+                if on_round:
+                    await on_round(s, run)
+                await asyncio.wait_for(run.task, 10)
+        finally:
+            bot.cancel()
+        return s, rounds
+
+    async def test_the_plan_is_a_short_checklist_pinned_under_the_reply(self):
+        long_list = [{"text": f"step {n}", "status": "done" if n == 0 else "in_progress" if n == 1 else "pending"} for n in range(9)]
+        reads = [("read_file", {"path": f"f{n}.py"}) for n in range(agent.PLAN_NUDGE_CALLS)]
+        s, rounds = await self._scripted([[("update_plan", {"items": long_list})], reads, "Done."])
+        names = [t["function"]["name"] for t in rounds[0]["tools"]]
+        self.assertIn("update_plan", names)
+        self.assertIn("ask_user", names)
+        self.assertIn("update_plan", rounds[0]["messages"][0]["content"])      # the system prompt says how to use it
+        msg = s["messages"][-1]
+        self.assertEqual(len(msg["plan"]), agent.PLAN_MAX_ITEMS)               # kept short
+        self.assertEqual([i["status"] for i in msg["plan"][:3]], ["done", "in_progress", "pending"])
+        self.assertFalse([p for p in msg["parts"] if p.get("tool") == "update_plan"])    # the list is shown, not a step
+        results = [m["content"] for m in s["history"] if m["role"] == "tool"]
+        self.assertIn("Only the first 7 items", results[0])
+        # After a while without an update, a tool result reminds the model to tick items off.
+        self.assertNotIn("Checklist", results[-2])
+        self.assertIn("mark them done with update_plan", results[-1])
+        self.assertIn("'step 1' (in progress)", results[-1])
+
+    async def test_an_unfinished_plan_carries_over_to_the_next_turn(self):
+        s, _ = await self._scripted([[("update_plan", {"items": [{"text": "a", "status": "done"}, {"text": "b", "status": "pending"}]})], "Paused."])
+        with patch.object(providers, "stream", lambda *a, **k: self._text("ok")), patch.object(providers, "loaded_context", return_value=None):
+            run = coder.start_turn(s, "continue")
+            await asyncio.wait_for(run.task, 10)
+        self.assertEqual([i["text"] for i in s["messages"][-1]["plan"]], ["a", "b"])
+
+    async def _text(self, text):
+        yield {"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}
+
+    async def test_ask_user_offers_options_with_one_recommended_and_waits_for_the_answer(self):
+        options = [{"label": "Patch it", "description": "Small and quick"}, {"label": "Rewrite it", "recommended": True},
+                   {"label": "Leave it", "recommended": True}, {"label": "A fourth"}]
+
+        async def answer_it(s, run):
+            for _ in range(200):
+                q = next((p for p in (s["messages"][-1:] or [{}])[0].get("parts", []) if p["type"] == "question"), None)
+                if q:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(s["status"], "waiting")
+            self.assertEqual(len(q["options"]), 3)
+            self.assertEqual([o["recommended"] for o in q["options"]], [False, True, False])     # exactly one
+            self.assertFalse(coder.answer(s["id"], "nope", "Patch it"))
+            self.assertTrue(coder.answer(s["id"], q["id"], "Do neither, just add a test"))
+            self.assertFalse(coder.answer(s["id"], q["id"], "again"))
+
+        s, rounds = await self._scripted([[("ask_user", {"question": "How should I fix it?", "options": options})], "OK."],
+                                         on_round=answer_it)
+        q = next(p for p in s["messages"][-1]["parts"] if p["type"] == "question")
+        self.assertEqual((q["status"], q["answer"]), ("answered", "Do neither, just add a test"))
+        result = [m["content"] for m in s["history"] if m["role"] == "tool"][0]
+        self.assertIn("The user answered: Do neither, just add a test", result)
+        self.assertIn("their own words", result.lower())
+
+    async def test_ask_user_needs_two_options(self):
+        s, _ = await self._scripted([[("ask_user", {"question": "Which?", "options": [{"label": "Only one"}]})], "OK."])
+        self.assertIn("needs a question and 2-3 options", [m["content"] for m in s["history"] if m["role"] == "tool"][0])
+        self.assertFalse([p for p in s["messages"][-1]["parts"] if p["type"] == "question"])
 
     def test_rerunning_a_call_whose_result_changed_is_not_a_repeat(self):
         repeats, call = {}, {"function": {"name": "run_command", "arguments": '{"command": "make test"}'}}

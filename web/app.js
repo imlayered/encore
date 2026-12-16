@@ -803,7 +803,7 @@ function stepHtml(s) {
 
 function assistantEl() {
   const wrap = document.createElement("div"); wrap.className = "msg assistant";
-  wrap.innerHTML = `<div class="mem-slot"></div><div class="act-slot"></div><div class="content"></div><div class="img-slot"></div><div class="src-slot"></div><div class="msg-actions"></div>`;
+  wrap.innerHTML = `<div class="mem-slot"></div><div class="act-slot"></div><div class="q-slot"></div><div class="content"></div><div class="img-slot"></div><div class="src-slot"></div><div class="msg-actions"></div>`;
   return wrap;
 }
 
@@ -824,7 +824,13 @@ function fillAssistant(wrap, m, live, opts = {}) {
     wrap.querySelectorAll(".mem-note").forEach(b => b.onclick = () => { modal.classList.add("show"); showTab("memory"); });
 
   const slot = wrap.querySelector(".act-slot");
-  const steps = (m.steps || []).filter(s => s.type !== "memory" && s.type !== "notice");
+  const steps = (m.steps || []).filter(s => s.type !== "memory" && s.type !== "notice" && s.type !== "question");
+  const qSlot = wrap.querySelector(".q-slot"), questions = (m.steps || []).filter(s => s.type === "question");
+  while (qSlot.children.length > questions.length) qSlot.lastElementChild.remove();
+  questions.forEach((q, n) => {
+    const el = qSlot.children[n] || qSlot.appendChild(document.createElement("div"));
+    renderQuestion(el, q, "/api/chat/answer", live && q.status === "waiting");
+  });
   if (m.reasoning || steps.length) {
     const busy = live && !m.content;
     const nS = steps.filter(s => s.type === "search").length;
@@ -1028,7 +1034,7 @@ function homeGreeting() {
 
 
 function renderChat() {
-  renderContext();
+  renderContext(); renderChatPlan();
   const restoreScroll = keepScrollFor("chat:" + S.chatSession);
   const view = $("view");
   view.innerHTML = ""; view.style.height = "";
@@ -1078,6 +1084,12 @@ function renderChat() {
   });
   view.lastElementChild?.classList.add("last");
   restoreScroll();
+}
+
+// The checklist pinned above the message box: the reply being written, else the last reply's unfinished list.
+function renderChatPlan() {
+  const live = S.controller && S.livePlan?.session === S.chatSession;
+  renderPlan($("chatPlan"), live ? S.livePlan.plan : [...(S.chat?.messages || [])].reverse().find(m => m.role === "assistant")?.plan, !!live);
 }
 
 function retryReply() {
@@ -1485,6 +1497,7 @@ async function streamReply(body, applyLocal) {
   S.generationPhase = prefs.think && (!selectedConnection() || selectedConnection().thinking !== false) ? "Thinking it through…" : "Working on it…";
   const ctrl = S.controller = new AbortController(); updateComposer();
   S.liveContext = null;
+  S.livePlan = { session, plan: null }; renderChatPlan();
   let retryRequested = false;
   const retry = document.createElement("button");
   retry.className = "icon-btn retry-reply";
@@ -1528,7 +1541,12 @@ async function streamReply(body, applyLocal) {
         } else if (ev.t === "content") { setGenerationPhase("Writing a reply…"); m.content += ev.d; if (ev.d) stall.text(); }
         else if (ev.t === "content_set") { m.content = ev.v; if (ev.v) stall.text(); }
         else if (ev.t === "reasoning") { m.reasoning += ev.d; if (ev.d) stall.text(); setGenerationPhase("Thinking it through…"); }
-        else if (ev.t === "steps") { m.steps = ev.v; stall.text(); setGenerationPhase("Working with tools…"); }
+        else if (ev.t === "steps") {
+          m.steps = ev.v;
+          if (m.steps.some(st => st.type === "question" && st.status === "waiting")) { stall.stop(); setGenerationPhase("Waiting for your answer…"); }
+          else { stall.text(); setGenerationPhase("Working with tools…"); }
+        }
+        else if (ev.t === "plan") { m.plan = ev.v; S.livePlan = { session, plan: ev.v }; if (session === S.chatSession) renderChatPlan(); }
         else if (ev.t === "context") { if (session === S.chatSession) { S.liveContext = { session, v: ev.v }; renderContext(); } }
         // Model still loading; no "retry" yet.
         else if (ev.t === "loading") { stall.stop(); setGenerationPhase(`Loading ${String(ev.model || "model").split("/").pop()}…`); }
@@ -1548,6 +1566,7 @@ async function streamReply(body, applyLocal) {
     toast("Message was not sent. Your images are ready to retry.");
   }
   if (S.controller === ctrl) S.controller = null;
+  if (S.livePlan?.session === session) S.livePlan = null;
   if (S.liveContext?.session === session) { if (m.context) S.liveContext.v = m.context; }
   updateComposer();
   if (privateMode && S.incognito && session === S.chatSession && S.view === "chat") {
@@ -3120,6 +3139,7 @@ async function showCodeSession(id) {
     <div class="task-bar" id="csBar"></div>
     <div id="csBody" class="cs-body"><div class="empty-note"><span class="spin"></span></div></div>
     <div class="cs-composer" id="csComposer" hidden>
+      <div class="cs-plan" id="csPlan" hidden></div>
       <textarea id="csInput" rows="1" placeholder="Reply, or give the agent a follow-up task"></textarea>
       <div class="comp-row wrap" id="csOptions"></div>
     </div>`;
@@ -3135,14 +3155,15 @@ async function showCodeSession(id) {
 function codeEvent(ev) {
   const c = S.code;
   if (!c) return;
-  if (ev.t === "snapshot") { c.session = ev.session; renderCodeSession(); renderContext(); return; }
+  if (ev.t === "snapshot") { c.session = ev.session; renderCodeSession(); renderContext(); renderCodePlan(); return; }
   const s = c.session;
   if (!s) return;
   if (ev.t === "session") {
     const { t, ...rest } = ev; Object.assign(s, rest);
-    renderCodeHeader(); renderCodeComposer();
+    renderCodeHeader(); renderCodeComposer(); renderCodePlan();
     if (s.messages.length) queueCodeMsg(s.messages.length - 1);
-  } else if (ev.t === "msg") { s.messages[ev.i] = ev.m; queueCodeMsg(ev.i); }
+  } else if (ev.t === "msg") { s.messages[ev.i] = ev.m; queueCodeMsg(ev.i); renderCodePlan(); }
+  else if (ev.t === "plan") { if (s.messages[ev.i]) { s.messages[ev.i].plan = ev.v; renderCodePlan(); } }
   else if (ev.t === "part") { s.messages[ev.i].parts[ev.p] = ev.part; queueCodeMsg(ev.i); }
   else if (ev.t === "delta") { const part = s.messages[ev.i]?.parts[ev.p]; if (part) { part.text += ev.d; queueCodeMsg(ev.i); } }
   else if (ev.t === "context") { if (s.messages[ev.i]) { s.messages[ev.i].context = ev.v; renderContext(); } }
@@ -3229,9 +3250,31 @@ function renderCodeComposer(rebuild = false) {
   btn.className = busy ? "btn danger sm" : "btn sm";
   btn.disabled = !busy && !$("csInput").value.trim();
   const d = s.device;
-  $("csHint").textContent = !d ? "This session's device was removed" : !d.online ? `${d.name} is offline` : busy ? (s.status === "waiting" ? "Waiting for your approval" : "Working…") : "";
+  $("csHint").textContent = !d ? "This session's device was removed" : !d.online ? `${d.name} is offline` : busy ? (s.status === "waiting" ? (waitingQuestion() ? "Waiting for your answer" : "Waiting for your approval") : "Working…") : "";
 }
 const busyNow = () => ["running", "waiting"].includes(S.code?.session?.status);
+const waitingQuestion = () => (S.code?.session?.messages.at(-1)?.parts || []).some(p => p.type === "question" && p.status === "waiting");
+
+// The agent's checklist, pinned above the reply box: shown while it works, and afterwards while items are left.
+function renderPlan(el, plan, busy) {
+  if (!el) return;
+  plan = plan || [];
+  const done = plan.filter(x => x.status === "done").length;
+  const show = plan.length > 0 && (busy || done < plan.length);
+  el.hidden = !show;
+  if (!show) { el._html = null; return; }
+  const open = el.dataset.closed !== "1";
+  const mark = st => st === "done" ? icon("check") : st === "in_progress" ? `<span class="plan-dot now"></span>` : `<span class="plan-dot"></span>`;
+  if (setHTML(el, `<button class="plan-head" aria-expanded="${open}">${icon("chev", "chev")}<span>Plan</span><span class="meta">${done} of ${plan.length} done</span></button>
+    ${open ? `<ol>${plan.map(x => `<li class="${x.status}">${mark(x.status)}<span>${esc(x.text)}</span></li>`).join("")}</ol>` : ""}`)) {
+    el.querySelector(".plan-head").onclick = () => { el.dataset.closed = open ? "1" : ""; el._html = null; renderPlan(el, plan, busy); };
+  }
+}
+function renderCodePlan() {
+  const s = S.code?.session;
+  if (!s) return;
+  renderPlan($("csPlan"), [...s.messages].reverse().find(x => x.role === "assistant")?.plan, busyNow());
+}
 
 function renderCodeMsg(i) {
   const c = S.code, s = c.session, m = s.messages[i], body = $("csBody");
@@ -3259,7 +3302,7 @@ function renderCodeMsg(i) {
   const runningTool = (m.parts || []).some(p => p.type === "tool" && p.status === "running");
   const helpers = (m.parts || []).filter(p => p.tool === "delegate" && p.status === "running").length;
   setHTML(el.querySelector(".cs-working"), live ? `<div class="meta working"><span class="spin"></span><span class="shimmer">${
-    pendingApproval ? "Waiting for your approval" : helpers ? `${helpers} helper${helpers === 1 ? "" : "s"} working…` : runningTool ? "Running on " + esc(s.device?.name || "the device") + "…" : "Thinking…"}</span></div>` : "");
+    pendingApproval ? "Waiting for your approval" : (m.parts || []).some(p => p.type === "question" && p.status === "waiting") ? "Waiting for your answer" : helpers ? `${helpers} helper${helpers === 1 ? "" : "s"} working…` : runningTool ? "Running on " + esc(s.device?.name || "the device") + "…" : "Thinking…"}</span></div>` : "");
   setHTML(el.querySelector(".cs-error"), m.error ? `<div class="reply-error" role="alert">${icon("alert")}<span>${esc(m.error)}</span></div>` :
     m.stopped ? `<div class="meta stopped-note">${icon("stop")} Stopped</div>` : "");
   const actions = el.querySelector(".msg-actions");
@@ -3291,6 +3334,28 @@ function renderCodePart(pe, part, live) {
   }
   if (part.type === "notice") { setHTML(pe, `<div class="mem-note context-note">${icon("info")}<span>${esc(part.text)}</span></div>`); return; }
   if (part.type === "tool") return renderCodeStep(pe, part);
+  if (part.type === "question") return renderQuestion(pe, part, `/api/code/sessions/${S.code.id}/answer`);
+}
+
+// ask_user: 2-3 options (one recommended) and a box for the user's own answer. `url` takes {step, answer}.
+function renderQuestion(pe, q, url, active = q.status === "waiting") {
+  pe.className = `cs-question ${active ? "waiting" : q.status}`;
+  const picked = q.answer != null ? q.options.find(o => o.label === q.answer) : null;
+  const html = `<div class="q-text">${icon("chat")}<span>${esc(q.question)}</span></div>
+    <div class="q-options">${q.options.map((o, n) => `<button class="q-opt${picked === o ? " picked" : ""}" data-n="${n}" ${active ? "" : "disabled"}>
+      <span class="q-label">${esc(o.label)}${o.recommended ? ` <span class="q-rec">Recommended</span>` : ""}</span>
+      ${o.description ? `<span class="q-desc">${esc(o.description)}</span>` : ""}</button>`).join("")}</div>
+    ${active ? `<form class="q-own"><input class="field" placeholder="Or type your own answer" maxlength="4000"><button class="btn sm">Send</button></form>`
+      : q.answer != null && !picked ? `<div class="q-answer meta">You answered: ${esc(q.answer)}</div>` : q.answer == null ? `<div class="q-answer meta">Not answered</div>` : ""}`;
+  if (!setHTML(pe, html) || !active) return;
+  const send = async text => {
+    if (!text.trim()) return;
+    pe.querySelectorAll("button, input").forEach(x => x.disabled = true);
+    try { await api(url, { body: { step: q.id, answer: text.trim() } }); }
+    catch (e) { toast(e.message); pe.querySelectorAll("button, input").forEach(x => x.disabled = false); }
+  };
+  pe.querySelectorAll(".q-opt").forEach(b => b.onclick = () => send(q.options[+b.dataset.n].label));
+  pe.querySelector(".q-own").onsubmit = e => { e.preventDefault(); send(pe.querySelector(".q-own input").value); };
 }
 
 function codeStepLabel(st) {

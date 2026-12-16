@@ -751,6 +751,18 @@ async def chat(s: Send, u=Depends(current_user)):
         elif kind == "context":
             partial["context"] = payload
             await queue.put({"t": "context", "v": payload})
+        elif kind == "plan":
+            partial["plan"] = payload
+            await queue.put({"t": "plan", "v": payload})
+
+    async def ask(step):
+        """Wait for the user's answer to an ask_user question (POST /api/chat/answer)."""
+        fut = asyncio.get_running_loop().create_future()
+        chat_questions[step["id"]] = (u["id"], fut)
+        try:
+            return await fut
+        finally:
+            chat_questions.pop(step["id"], None)
 
     async def work():
         try:
@@ -760,7 +772,7 @@ async def chat(s: Send, u=Depends(current_user)):
                                               user_id=None if s.incognito else u["id"], use_memory=not s.incognito and settings.get("memory", True),
                                               usage_kind="incognito" if s.incognito else "chat", reasoning_level=s.reasoning_level, connection=connection,
                                               shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"},
-                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images)
+                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images, ask=ask)
             await queue.put({"t": "done", "message": final})
         except asyncio.CancelledError:
             raise
@@ -786,7 +798,11 @@ async def chat(s: Send, u=Depends(current_user)):
             else:
                 yield _sse({"t": "incognito"})
             while True:
-                ev = await queue.get()
+                try:
+                    ev = await asyncio.wait_for(queue.get(), 15)
+                except TimeoutError:     # e.g. waiting for an answer: keep proxies from closing a quiet stream
+                    yield ": keep-alive\n\n"
+                    continue
                 if ev["t"] == "done":
                     if not any(st.get("type") == "image" and st.get("url") for st in ev["message"].get("steps") or []):
                         ev["message"]["content"] = ev["message"]["content"] or "*(no answer)*"
@@ -802,11 +818,31 @@ async def chat(s: Send, u=Depends(current_user)):
                 await asyncio.gather(job, return_exceptions=True)
                 for st in partial["steps"]:
                     st.pop("pending", None)
+                    if st.get("status") == "waiting":     # an unanswered question
+                        st["status"] = "stopped"
                 save({**partial, "content": partial["content"] or "*(stopped)*"})
             titles.active.discard(active_key)
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"X-Accel-Buffering": "no"})
+
+
+# ask_user questions waiting in open chat streams: step id -> (user id, future for the answer)
+chat_questions: dict[str, tuple[int, asyncio.Future]] = {}
+
+
+class ChatAnswer(BaseModel):
+    step: str = Field(min_length=1, max_length=200)
+    answer: str = Field(min_length=1, max_length=4000)
+
+
+@app.post("/api/chat/answer")
+async def answer_chat_question(d: ChatAnswer, u=Depends(current_user)):
+    owner, fut = chat_questions.get(d.step, (None, None))
+    if owner != u["id"] or fut.done():
+        raise HTTPException(409, "That question was already answered, or the reply stopped")
+    fut.set_result(d.answer.strip())
+    return {"ok": True}
 
 
 @app.post("/api/incognito/chat")
@@ -1408,6 +1444,19 @@ async def decide_code_step(sid: str, d: CodeDecision, u=Depends(current_user)):
     _code_session(sid, u)
     if not coder.decide(sid, d.step, d.approve, d.always, d.note):
         raise HTTPException(409, "That step is no longer waiting for approval")
+    return {"ok": True}
+
+
+class CodeAnswer(BaseModel):
+    step: str = Field(min_length=1, max_length=200)
+    answer: str = Field(min_length=1, max_length=4000)
+
+
+@app.post("/api/code/sessions/{sid}/answer")
+async def answer_code_question(sid: str, d: CodeAnswer, u=Depends(current_user)):
+    _code_session(sid, u)
+    if not coder.answer(sid, d.step, d.answer):
+        raise HTTPException(409, "That question was already answered, or the agent stopped")
     return {"ok": True}
 
 

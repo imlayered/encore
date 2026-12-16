@@ -99,6 +99,7 @@ class Run:
         self.task: asyncio.Task | None = None
         self.approvals: dict[str, asyncio.Future] = {}
         self.saved_at = 0.0
+        self.plan_calls = 0     # tool calls since the checklist was last updated
 
 
 # ------------------------------------------------------------------ helpers
@@ -107,7 +108,7 @@ def tool_specs(mode: str, web: bool, apps: tuple[list, dict] = ([], {})) -> list
     specs, mapping = apps
     if mode == "read_only":
         specs = [t for t in specs if _app_read_only(mapping.get(t["function"]["name"]))]
-    return tools + (agent.WEB_TOOLS if web else []) + specs + [DELEGATE_TOOL]
+    return tools + (agent.WEB_TOOLS if web else []) + specs + [DELEGATE_TOOL, agent.PLAN_TOOL, agent.ASK_TOOL]
 
 
 def app_tools(opts: dict) -> tuple[list, dict]:
@@ -211,7 +212,7 @@ def init():
         if msgs and msgs[-1].get("role") == "assistant":
             msgs[-1]["error"] = "Interrupted because the encore server restarted."
             for part in msgs[-1].get("parts", []):
-                if part.get("status") in ("running", "approval"):
+                if part.get("status") in ("running", "approval", "waiting"):
                     part["status"] = "error"
         db.update("code_sessions", s["id"], status="idle", messages=msgs)
 
@@ -431,8 +432,14 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
             "global installs, editing files outside the project). Never reveal secrets such as API keys or .env values.\n"
             "- For broad exploration or several independent questions, use delegate: each helper investigates with read-only "
             "tools and reports back, and several delegate calls in one reply run in parallel. Give each a complete task.\n"
-            "- Before a group of tool calls, say in one short sentence what you're about to do. Work autonomously; only ask "
-            "the user when you're truly blocked or a decision is theirs.\n"
+            "- Checklist: when a request takes more than two or three steps (several files, a fix plus tests, anything to "
+            "verify), make update_plan your first call: 3-6 items of a few words each, the first one in_progress. Then, every "
+            "time you finish an item, call update_plan again with it marked done and the next one in_progress, before you "
+            "move on. The user watches this list to see where you are, so keep it current and short. Skip it for quick "
+            "questions and one-step changes.\n"
+            "- Before a group of tool calls, say in one short sentence what you're about to do. Work autonomously; when a "
+            "decision is truly the user's (an approach, an ambiguity you can't settle from the code), call ask_user with 2-3 "
+            "concrete options and mark the one you'd pick as recommended. Don't ask what you can find out yourself.\n"
             "- Finish with a concise summary in Markdown: what you changed (files), how you verified it, and anything left to do.")
     if not (info.get("git")):
         text += "\nGit is not installed on this device."
@@ -480,6 +487,9 @@ async def _turn(run: Run, prompt: str):
     now = time.time()
     user_msg = {"role": "user", "content": prompt, "created": now}
     msg = {"role": "assistant", "parts": [], "created": now}
+    last = next((m for m in reversed(s["messages"]) if m.get("role") == "assistant"), None)
+    if last and any(item["status"] != "done" for item in last.get("plan") or []):
+        msg["plan"] = [dict(item) for item in last["plan"]]     # "continue" picks the unfinished list up again
     s["messages"] += [user_msg, msg]
     idx = len(s["messages"]) - 1
     if s["title"] == "New session":
@@ -526,7 +536,7 @@ async def _turn(run: Run, prompt: str):
         logging.debug("coding turn failed", exc_info=True)
     finally:
         for p, part in enumerate(msg["parts"]):
-            if part.get("status") in ("running", "approval"):
+            if part.get("status") in ("running", "approval", "waiting"):
                 part["status"] = "stopped" if msg.get("stopped") else "error"
                 _emit(sid, {"t": "part", "i": idx, "p": p, "part": part})
         for fut in run.approvals.values():
@@ -670,6 +680,9 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                         result = await _run_call(run, idx, call, names)
                     result = result[:MODEL_RESULT_CHARS]
                     seen = _count_repeat(repeats, call, result)
+                    if call["function"]["name"] != "update_plan":
+                        run.plan_calls += 1
+                        result += _plan_reminder(run, idx)
                     repeated = repeated or seen >= REPEAT_WARN
                     if seen >= REPEAT_STOP:
                         looping = True
@@ -733,6 +746,10 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
             raise ValueError
     except ValueError:
         args = None
+    if name == "update_plan" and args is not None and name in allowed:
+        return _update_plan(run, idx, args)
+    if name == "ask_user" and args is not None and name in allowed:
+        return await _ask_user(run, idx, call["id"], args)
     step = {"type": "tool", "id": call["id"], "tool": name, "args": _display_args(name, args or {}), "status": "running"}
     p = _part(run, idx, step)
     t0 = [time.perf_counter()]
@@ -800,6 +817,62 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
     status, output, shown = await _exec(s, name, args, on_progress if name == "run_command" else None)
     step.pop("live", None)
     return finish(status, output, **shown)
+
+
+def _update_plan(run: Run, idx: int, args: dict) -> str:
+    """Replace the checklist pinned under the reply. It isn't a step of its own: the list is what the user sees."""
+    items, result = agent.clean_plan(args)
+    if items is None:
+        return result
+    run.session["messages"][idx]["plan"] = items
+    run.plan_calls = 0
+    _emit(run.session["id"], {"t": "plan", "i": idx, "v": items})
+    _maybe_save(run)
+    return result
+
+
+def _plan_reminder(run: Run, idx: int) -> str:
+    """A nudge for the end of a tool result when the model has worked a while without updating its list."""
+    text = agent.plan_reminder(run.session["messages"][idx].get("plan"), run.plan_calls)
+    if text:
+        run.plan_calls = 0
+    return text
+
+
+async def _ask_user(run: Run, idx: int, call_id: str, args: dict) -> str:
+    """Show a question with 2-3 options (one recommended) and a box for the user's own answer; wait for it."""
+    s = run.session
+    step = agent.clean_question(args, call_id)
+    if isinstance(step, str):
+        return step
+    p = _part(run, idx, step)
+    _set_status(run, "waiting")
+    fut = asyncio.get_running_loop().create_future()
+    run.approvals[call_id] = fut
+    if not subscribers.get(s["id"]):
+        asyncio.create_task(_notify(s, "The agent has a question", f"{s['title']}\n\n{step['question']}"[:800]))
+    try:
+        reply = await fut
+    finally:
+        run.approvals.pop(call_id, None)
+    step.update(status="answered", answer=reply["answer"])
+    _set_status(run, "running")
+    _update(run, idx, p)
+    return agent.answer_text(step)
+
+
+def answer(sid: str, step_id: str, text: str) -> bool:
+    """The user's answer to an ask_user question: one of its options' labels, or their own words."""
+    run = runs.get(sid)
+    fut = run and run.approvals.get(step_id)
+    text = (text or "").strip()[:4000]
+    if not fut or fut.done() or not text:
+        return False
+    msg = run.session["messages"][-1]
+    if not any(p.get("id") == step_id and p.get("type") == "question" for p in msg.get("parts", [])):
+        return False
+    fut.set_result({"answer": text})
+    return True
 
 
 async def _exec(s: dict, name: str, args: dict, on_progress=None) -> tuple[str, str, dict]:

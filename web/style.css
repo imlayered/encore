@@ -996,3 +996,36 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   .is-incognito #ctxBtn:not([hidden]) { margin-left:auto; }
   .is-incognito #ctxBtn:not([hidden]) + #incognitoToggle { margin-left:0; }
 }
+
+/* Coding agent: the checklist pinned above the reply box */
+.cs-plan { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; margin-bottom: 8px; font-size: 13.5px; max-height: 40vh; overflow: auto; }
+.cs-plan .plan-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 12px; background: none; border: 0; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; text-align: left; }
+.cs-plan .plan-head .meta { font-weight: 400; margin-left: auto; }
+.cs-plan .plan-head .chev { width: 14px; height: 14px; color: var(--muted); transition: transform .15s; }
+.cs-plan .plan-head[aria-expanded="true"] .chev { transform: rotate(90deg); }
+.cs-plan ol { list-style: none; margin: 0; padding: 0 12px 10px; display: grid; gap: 5px; }
+.cs-plan li { display: flex; align-items: center; gap: 9px; color: var(--muted); min-width: 0; }
+.cs-plan li span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-plan li.in_progress { color: var(--text); font-weight: 600; }
+.cs-plan li.done span:last-child { text-decoration: line-through; color: var(--faint); }
+.cs-plan li svg.i { width: 14px; height: 14px; color: var(--green); flex-shrink: 0; }
+.plan-dot { width: 10px; height: 10px; margin: 0 2px; border-radius: 50%; border: 1.5px solid var(--faint); flex-shrink: 0; }
+.plan-dot.now { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
+
+/* Coding agent: a question for the user */
+.cs-question { border: 1px solid var(--border); border-radius: 14px; padding: 12px; display: grid; gap: 10px; background: var(--panel); }
+.cs-question.waiting { border-color: var(--accent); }
+.cs-question .q-text { display: flex; gap: 9px; align-items: flex-start; font-weight: 600; }
+.cs-question .q-text svg.i { width: 16px; height: 16px; margin-top: 2px; color: var(--accent); flex-shrink: 0; }
+.cs-question .q-options { display: grid; gap: 6px; }
+.cs-question .q-opt { display: grid; gap: 2px; text-align: left; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; cursor: pointer; }
+.cs-question .q-opt:hover:not(:disabled) { background: var(--hover); }
+.cs-question .q-opt:disabled { cursor: default; opacity: .6; }
+.cs-question .q-opt.picked { opacity: 1; border-color: var(--accent); }
+.cs-question .q-label { font-weight: 600; }
+.cs-question .q-desc { color: var(--muted); font-size: 13px; }
+.cs-question .q-rec { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; background: var(--accent); color: var(--accent-fg); vertical-align: 1px; }
+.cs-question .q-own { display: flex; gap: 6px; }
+.cs-question .q-own .field { flex: 1; min-width: 0; }
+#chatPlan { max-width: 780px; margin: 0 auto 8px; border-radius: 18px; }
+.q-slot:not(:empty) { display: grid; gap: 10px; margin: 6px 0 10px; }
