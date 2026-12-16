@@ -260,14 +260,25 @@ class BusAndSessionTest(unittest.IsolatedAsyncioTestCase):
             s = coder.create(1, did, "/w", "auto", {"connection_id": cid, "model": "m"})
             run = coder.start_turn(s, "start the app")
             await asyncio.wait_for(run.task, 10)
+            self.assertEqual(len(rounds), coder.REPEAT_STOP + 1)     # four calls, then one round with no tools
+            self.assertNotIn("tools", rounds[-1])
+            results = [m["content"] for m in s["history"] if m["role"] == "tool"]
+            self.assertIn("exact call 2 times", results[1])
+            self.assertNotIn("exact call", results[0])
+            self.assertIn("tools are switched off", results[-1])
+            self.assertTrue(any(p["type"] == "notice" and "repeating" in p["text"] for p in s["messages"][-1]["parts"]))
+            # At the usual low temperature a stuck model repeats itself word for word; after a repeat it gets more room.
+            self.assertEqual([r["temperature"] for r in rounds[:3]], [0.3, 0.3, coder.REPEAT_TEMPERATURE])
+
+            # "continue" doesn't start the count over: the same call is warned about the first time it comes back.
+            rounds.clear()
+            run = coder.start_turn(s, "continue")
+            await asyncio.wait_for(run.task, 10)
+            self.assertEqual(len(rounds), coder.REPEAT_STOP - coder.REPEAT_WARN + 2)
+            results = [m["content"] for m in s["history"] if m["role"] == "tool"][coder.REPEAT_STOP:]
+            self.assertIn("exact call", results[0])
+            self.assertIn("tools are switched off", results[-1])
         bot.cancel()
-        self.assertEqual(len(rounds), coder.REPEAT_STOP + 1)     # five calls, then one round with no tools
-        self.assertNotIn("tools", rounds[-1])
-        results = [m["content"] for m in s["history"] if m["role"] == "tool"]
-        self.assertIn("exact call 3 times", results[2])
-        self.assertNotIn("exact call", results[1])
-        self.assertIn("tools are switched off", results[-1])
-        self.assertTrue(any(p["type"] == "notice" and "repeating" in p["text"] for p in s["messages"][-1]["parts"]))
 
     def test_rerunning_a_call_whose_result_changed_is_not_a_repeat(self):
         repeats, call = {}, {"function": {"name": "run_command", "arguments": '{"command": "make test"}'}}

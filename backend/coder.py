@@ -4,6 +4,7 @@ A session belongs to one device and working folder. Each user prompt starts a tu
 background (closing the dashboard doesn't stop it); the dashboard follows along over Server-Sent Events.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import secrets
@@ -23,8 +24,9 @@ CHARS_PER_TOKEN = 3
 MIN_HISTORY_CHARS = 8_000        # room a session needs besides its system prompt and tools
 KEEP_RECENT_TOOL_RESULTS = 6     # never trim these when the context gets tight
 TRIM_TO = 0.7                    # when the history outgrows the context, trim it to this share of it
-REPEAT_WARN = 3                  # the same call with the same result this often in one request: warn the model
-REPEAT_STOP = 5                  # ...this often: take its tools away so it wraps up instead of looping
+REPEAT_WARN = 2                  # the same call with the same result this often in one request: warn the model
+REPEAT_STOP = 4                  # ...this often: take its tools away so it wraps up instead of looping
+REPEAT_TEMPERATURE = 0.8         # the round after a repeat: at the usual low temperature a stuck model repeats word for word
 DEFAULT_CONTEXT_CHARS = 200_000
 REPLY_RESERVE_TOKENS = 4096
 HELPER_TOOLS = {"list_dir", "read_file", "search", "find_files"}
@@ -87,6 +89,8 @@ MODE_TEXT = {
 # Live state. Subscribers are SSE queues; runs are turns in progress.
 subscribers: dict[str, set] = {}
 runs: dict[str, "Run"] = {}
+# The calls each session repeated in its last request, so "continue" after a loop doesn't start the count over.
+last_repeats: dict[str, dict] = {}
 
 
 class Run:
@@ -556,7 +560,9 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
     calls_used, tokens, gen_s, overflow_retries, shrink = 0, 0, 0.0, 0, 1
     tool_budget = limits.get()["coding"]
     started = time.perf_counter()
-    repeats, looping, sent = {}, False, time.time()
+    # A call the last request already repeated is warned about the first time it comes back.
+    repeats = last_repeats[s["id"]] = {k: min(n, REPEAT_WARN - 1) for k, n in last_repeats.get(s["id"], {}).items() if n >= REPEAT_WARN}
+    looping, repeated, sent = False, False, time.time()
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
         while True:
             apps = app_tools(opts)
@@ -565,7 +571,8 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             # Asked every round (it's cached): some servers only report it once the first request has loaded the model.
             limit = await providers.loaded_context(client, connection) if connection else None
             _trim(s["history"], _budget(limit, shrink, system, tools, connection and connection["model"]))
-            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"], clock.for_user(s["user_id"]), sent), "stream": True, "temperature": 0.3,
+            body = {"messages": agent.with_clock([{"role": "system", "content": system}] + s["history"], clock.for_user(s["user_id"]), sent), "stream": True,
+                    "temperature": REPEAT_TEMPERATURE if repeated else 0.3,
                     "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
             if calls_used < tool_budget:
@@ -648,7 +655,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             s["history"].append({"role": "assistant", "content": round_text, "tool_calls": call_list,
                                  **({"_anthropic_content": native} if native else {})})
             # Helpers start together and run in parallel; the other calls run one by one, in order.
-            helpers = {}
+            helpers, repeated = {}, False
             try:
                 for call in call_list:
                     if call["function"]["name"] == "delegate" and "delegate" in names and len(helpers) < MAX_HELPERS:
@@ -663,6 +670,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                         result = await _run_call(run, idx, call, names)
                     result = result[:MODEL_RESULT_CHARS]
                     seen = _count_repeat(repeats, call, result)
+                    repeated = repeated or seen >= REPEAT_WARN
                     if seen >= REPEAT_STOP:
                         looping = True
                     elif seen == REPEAT_WARN:
@@ -701,7 +709,7 @@ def _count_repeat(repeats: dict, call: dict, result: str) -> int:
         args = json.dumps(json.loads(fn["arguments"] or "{}"), sort_keys=True)
     except ValueError:
         args = fn["arguments"]
-    key = (fn["name"], args, result)
+    key = (fn["name"], args, hashlib.sha1(result.encode()).hexdigest())
     repeats[key] = repeats.get(key, 0) + 1
     return repeats[key]
 
