@@ -12,8 +12,8 @@ GPU to their model connections. If they share too, their invite rides along and 
 Using it: a buddy needs an approved request, which they can ask for at any time. You get a
 notification (ntfy, and in the app) to approve or deny. During your away hours an unanswered request
 is approved by itself after a short wait (30 seconds unless you choose otherwise); outside them it
-waits for you, unless you set a (longer) wait for those too. An approval made in away hours lasts
-the hours asked for, at most until they end.
+waits for you, unless you set a (longer) wait for those too. An approval doesn't run out: it lasts
+until the owner ends that buddy's access (or removes the buddy), and then the buddy asks again.
 
 Away from the computer: the owner can name one of their devices (a computer running the encore agent,
 normally the one with the GPU). encore then asks it, only while a request waits, how long since the
@@ -419,18 +419,11 @@ def _settle(req: dict, data: dict, user_id: int) -> dict:
     return db.one("SELECT * FROM share_requests WHERE id=?", req["id"])
 
 
-def _lease_end(hours: float, data: dict, user_id: int) -> float:
-    end = time.time() + hours * 3600
-    closes = window(data, settings=_settings_tz(user_id))["closes"]
-    return min(end, closes) if closes else end
-
-
 def _decide(req: dict, approve: bool, by: str):
     owner = req["user_id"]
-    if approve:
-        expires = _lease_end(req["hours"], load(owner), owner)
-        db.run("UPDATE share_requests SET status='approved', decided=?, decided_by=?, expires=? WHERE id=? AND status='pending'",
-               time.time(), by, expires, req["id"])
+    if approve:     # no end time: it lasts until the owner ends it (end_lease)
+        db.run("UPDATE share_requests SET status='approved', decided=?, decided_by=?, expires=NULL WHERE id=? AND status='pending'",
+               time.time(), by, req["id"])
     else:
         db.run("UPDATE share_requests SET status='denied', decided=?, decided_by=? WHERE id=? AND status='pending'",
                time.time(), by, req["id"])
@@ -472,8 +465,9 @@ def _current(buddy: dict) -> tuple[dict | None, dict | None]:
         pending = _settle(pending, data, buddy["user_id"])
         if pending["status"] != "pending":
             pending = None
-    lease = db.one("SELECT * FROM share_requests WHERE buddy_id=? AND status='approved' AND expires>? ORDER BY expires DESC LIMIT 1",
-                   buddy["id"], time.time())
+    # expires is NULL for an approval that lasts until the owner ends it; older approvals had an end time.
+    lease = db.one("SELECT * FROM share_requests WHERE buddy_id=? AND status='approved' AND (expires IS NULL OR expires>?) "
+                   "ORDER BY expires IS NULL DESC, expires DESC LIMIT 1", buddy["id"], time.time())
     return lease, pending
 
 
@@ -519,7 +513,7 @@ async def _notify_owner(req: dict, buddy: dict, token: str):
         config = row["data"] if row else {}
         if not config.get("enabled"):
             return
-        body = f"{buddy['name']} wants to use your GPU for {req['hours']:g} h."
+        body = f"{buddy['name']} wants to use your GPU. Once approved, they keep access until you end it."
         data = load(owner)
         if req.get("decide_by"):
             body += f" It's approved by itself at {_hhmm(req['decide_by'], owner)} unless you deny it."

@@ -180,7 +180,25 @@ class ShareTest(unittest.IsolatedAsyncioTestCase):
         status = (await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()
         self.assertIsNone(status["pending"])
         self.assertEqual(status["lease"]["decided_by"], "auto")
-        self.assertAlmostEqual(status["lease"]["expires"], time.time() + 3 * 3600, delta=60)
+        self.assertIsNone(status["lease"]["expires"])                       # it lasts until the owner ends it
+
+    async def test_an_approval_lasts_until_the_owner_ends_it(self):
+        connection = await self.paired(both=False)
+        self.put(A, away=self.hours_from_now(0))                              # approved during away hours...
+        status = (await self.gateway("POST", "/share/v1/requests", connection["api_key"], {"hours": 1})).json()
+        lease = share.decide(A, status["pending"]["id"], True)
+        self.put(A, away=self.hours_from_now(5))                              # ...still works once they're over
+        with patch.object(share.time, "time", return_value=time.time() + 30 * 86400):     # and a month later
+            status = (await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()
+        self.assertEqual(status["lease"]["id"], lease["id"])
+        share.end_lease(A, lease["id"])                                       # until the owner ends it
+        status = (await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()
+        self.assertIsNone(status["lease"])
+        # Approvals from before this change still end at their time.
+        db.run("UPDATE share_requests SET expires=? WHERE id=?", time.time() + 60, lease["id"])
+        self.assertEqual((await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()["lease"]["id"], lease["id"])
+        db.run("UPDATE share_requests SET expires=? WHERE id=?", time.time() - 1, lease["id"])
+        self.assertIsNone((await self.gateway("GET", "/share/v1/status", connection["api_key"])).json()["lease"])
 
     async def test_notification_buttons_answer_with_their_one_time_token(self):
         connection = await self.paired(both=False)
@@ -253,7 +271,7 @@ class ShareTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(status["auto_seconds"])
         self.assertIsNone(status["pending"]["decide_by"])                          # no auto-approval
         req = share.decide(A, status["pending"]["id"], True)
-        self.assertAlmostEqual(req["expires"], time.time() + 5 * 3600, delta=60)  # not cut short: there are no away hours to end
+        self.assertIsNone(req["expires"])                                          # lasts until the owner ends it
         self.put(A, enabled=False)
         r = await self.gateway("POST", "/share/v1/requests", connection["api_key"], {})
         self.assertEqual((r.status_code, "paused" in r.json()["detail"]), (503, True))

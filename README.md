@@ -18,8 +18,8 @@ encore can lend your model servers to friends who also run encore, and borrow th
 **Settings → Sharing**, turn it on, pick the connections to share, and set your away hours. buddies can
 ask for your GPU at any time, and you get a notification to approve or deny. during your away hours an
 unanswered request is approved by itself after 30 seconds (you can change that, or turn it off). outside
-them it waits for you, unless you give those a wait of their own. an approval made during away hours ends
-when they do.
+them it waits for you, unless you give those a wait of their own. an approval doesn't run out: the buddy
+keeps access until you press **End access** (or remove them), and then they ask again.
 
 encore can also tell when you've stepped away: pick a computer running the encore agent under **Away from
 your computer**. while a request waits, encore asks it how long since the last keyboard or mouse input (the
