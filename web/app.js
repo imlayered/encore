@@ -540,9 +540,11 @@ async function route() {
   if ((m = h.match(/^c\/(.+)$/))) return openChat(m[1]);
   return openChat(null);
 }
+function setPageTitle(title) { document.title = title ? `${title} · encore` : "encore"; }
 function setView(v) {
   if (v !== "chat" && S.incognito) discardIncognito();
   S.view = v;
+  setPageTitle(null);   // each view sets its own title once loaded; never carry the previous view's over
   $("composerWrap").prepend(toBottomBtn); toBottomBtn.classList.remove("show");   // out of the page about to be replaced
   $("view").classList.remove("cs-view");
   $("composerWrap").hidden = v !== "chat" || modelUnavailable();
@@ -591,6 +593,8 @@ function renderSidebar() {
         if (ok && inp.value.trim() && inp.value.trim() !== c.title) {
           c.title = inp.value.trim();
           await api(`/api/chats/${c.id}`, { method: "PATCH", body: { title: c.title } }).catch(e => toast(e.message));
+          if (S.chatId === c.id && S.chat) S.chat.title = c.title;
+          if (S.view === "chat") setPageTitle(S.chat?.title);
         }
         S.renamingId = null; renderSidebar();
       };
@@ -1034,6 +1038,7 @@ function homeGreeting() {
 
 
 function renderChat() {
+  setPageTitle(S.chat?.title);
   renderContext(); renderChatPlan();
   const restoreScroll = keepScrollFor("chat:" + S.chatSession);
   const view = $("view");
@@ -3196,7 +3201,7 @@ function renderCodeSession() {
 
 function renderCodeHeader() {
   const s = S.code.session, d = s.device;
-  document.title = `${s.title} · encore`;
+  setPageTitle(s.title);
   $("csStatus").innerHTML = codePill(s.status);
   $("csTitle").textContent = s.title;
   setHTML($("csMeta"), `${d ? `${statusMark(d.online ? (d.busy ? "wait" : "ok") : "bad")}${esc(d.name)}${d.online ? "" : " (offline)"}` : "Device removed"} · <span class="mono">${esc(s.cwd)}</span>`);
