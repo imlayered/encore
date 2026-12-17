@@ -811,6 +811,11 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                                            "write your final answer now using what you found.]")
 
     msg["content"] = BOX_MARKERS.sub("", TOOL_CALL_TEXT.sub("", msg["content"])).strip()
+    plan = msg.get("plan")
+    if plan and any(i["status"] != "done" for i in plan):
+        # The reply is finished, so the checklist is too: close it out instead of leaving items stuck in progress.
+        msg["plan"] = [{**i, "status": "done"} for i in plan]
+        await emit("plan", msg["plan"])
     if context:
         msg["context"] = with_reply(context, msg["content"])
     if tokens and gen_s:

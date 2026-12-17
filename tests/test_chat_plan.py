@@ -63,13 +63,25 @@ class ChatPlanTest(unittest.IsolatedAsyncioTestCase):
             return "x"
         msg, rounds = await run([[("update_plan", {"items": items})], searches, "Done."], ask=ask, events=events, budget=3, web=True)
         self.assertEqual(len(msg["plan"]), agent.PLAN_MAX_ITEMS)
-        self.assertEqual([v for k, v in events if k == "plan"][0], msg["plan"])
+        self.assertEqual([v for k, v in events if k == "plan"][-1], msg["plan"])   # the reply closed the checklist
+        self.assertTrue(all(i["status"] == "done" for i in msg["plan"]))
         results = [m["content"] for m in rounds[-1]["messages"] if m["role"] == "tool"]
         self.assertTrue(results[0].startswith("Plan updated: 0 of 7 done."))
         self.assertTrue(all(r.startswith("results") for r in results[1:]))      # the budget of 3 covered the searches
         self.assertIn("mark them done with update_plan", results[-1])            # the reminder after a few calls
         self.assertNotIn("Checklist", results[-2])
         self.assertFalse([s for s in msg["steps"] if s.get("type") == "question"])
+
+    async def test_a_leftover_plan_is_closed_when_the_reply_finishes(self):
+        # A simple question: the model makes a one-item checklist, answers, and never ticks it off. The reply
+        # finishing closes the list instead of leaving it stuck at "0 of 1 done, 1 in progress".
+        events = []
+
+        async def ask(step):
+            return "x"
+        msg, _ = await run([[("update_plan", {"items": [{"text": "answer", "status": "in_progress"}]})], "Done."], ask=ask, events=events)
+        self.assertEqual([i["status"] for i in msg["plan"]], ["done"])
+        self.assertEqual([v for k, v in events if k == "plan"][-1], msg["plan"])
 
     async def test_ask_user_waits_for_the_answer(self):
         asked = []
