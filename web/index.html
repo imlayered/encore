@@ -49,7 +49,7 @@
   <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></symbol>
   <symbol id="i-usage" viewBox="0 0 24 24"><path d="M4 3v17h17M8 16v-5M13 16V7M18 16V4"/></symbol>
   <symbol id="i-pin" viewBox="0 0 24 24"><path d="m16 3 5 5-4 2-3 6-3-3-6 6M11 13l-3-3 6-3 2-4"/></symbol>
-  <symbol id="i-plus"viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5"/><path d="m16 7 5 5-5 5"/><path d="m14 4-4 16"/></symbol>
   <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
@@ -149,11 +149,13 @@
         <div class="composer-progress" id="composerProgress" hidden><span class="kaomoji" aria-hidden="true">(=｀ω´=)</span><span id="generationLabel" role="status">Working on it…</span></div>
         <div id="attachments" class="attachments" hidden></div>
         <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <input id="docInput" type="file" accept=".pdf,.txt,.md,.markdown,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.log,.py,.js,.ts,.java,.c,.cpp,.rs,.go,.rb,.sh,.sql,.toml,text/plain,text/markdown,text/csv,application/pdf" multiple hidden>
         <div class="composer-input-row"><textarea id="input" rows="1" placeholder="Ask anything"></textarea><button class="model-selector" id="modelSelector" title="Choose model" aria-label="Choose model" aria-haspopup="menu" aria-expanded="false" aria-controls="modelSelectMenu"><span>Choose model</span><svg class="i"><use href="#i-chev"/></svg></button></div>
         <div class="comp-row">
           <button class="icon-btn composer-plus" id="composerPlus" title="Add images and tools" aria-label="Add images and tools" aria-haspopup="true" aria-expanded="false" aria-controls="composerMenu"><svg class="i"><use href="#i-plus"/></svg></button>
           <div id="composerMenu" class="composer-menu" popover="auto" aria-label="Images and tools">
             <button id="attachImage"><svg class="i"><use href="#i-plus"/></svg><span>Upload images</span></button>
+            <button id="attachDoc"><svg class="i"><use href="#i-page"/></svg><span>Attach documents</span></button>
             <div class="composer-menu-divider"></div>
             <button id="webToggle" aria-pressed="false"><svg class="i"><use href="#i-globe"/></svg><span>Search the web</span></button>
             <button id="mcpToggle" aria-pressed="false" hidden><svg class="i"><use href="#i-plug"/></svg><span>Connected apps</span></button>

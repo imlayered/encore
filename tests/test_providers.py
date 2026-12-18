@@ -162,7 +162,7 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(agent.httpx,'AsyncClient',Client),patch.object(agent,'_run_tool',AsyncMock(return_value='Tool result')):
             result=await agent.run_agent(history,settings={},web=True,think=True,use_mcp=False,budget=2,user_id=1,connection=connection,reasoning_level='high')
         self.assertEqual(result['content'],'Done');self.assertEqual(result['reasoning'],'Check the tool')
-        self.assertEqual(calls[0]['json']['messages'][0]['content'][1]['source']['type'],'base64')
+        self.assertEqual(calls[0]['json']['messages'][0]['content'][2]['source']['type'],'base64')
         self.assertEqual(calls[1]['json']['messages'][1]['content'][0]['signature'],'signed-thinking')
         self.assertEqual(calls[1]['json']['messages'][2]['content'][0]['type'],'tool_result')
         self.assertEqual(calls[0]['headers']['anthropic-version'],'2023-06-01')

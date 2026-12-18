@@ -8,13 +8,17 @@ const icon = (n, extra = "") => `<svg class="i ${extra}"><use href="#i-${n}"/></
 
 const S = {
   connections: [], connectionId: null, apiFailed: false, incognito: false, incognitoPersonalization: false, chatSession: 0, generationPhase: "Working on it…", suggestions: [], user: null, chats: [], view: "chat", chatId: null, chat: null, taskId: null,
-  images: [], readingImages: false, controller: null, editingIndex: -1, renamingId: null, settings: { custom: "", temp: 0.7 },
+  images: [], documents: [], readingImages: false, readingDocs: false, controller: null, editingIndex: -1, renamingId: null, settings: { custom: "", temp: 0.7 },
   health: {}, unseen: null, pollTimer: null, schedEditing: null, showTaskForm: false,
 };
 const prefs = Object.assign({ theme: "system", web: true, think: false, mcp: true, bg: false, showTokenSpeed: false },
   JSON.parse(localStorage.getItem("qprefs") || "{}"));
 const REASONING_LEVELS = ["off", "low", "high", "xhigh"];
 const REASONING_NAMES = ["Off", "Low", "High", "Extra High"];
+const MAX_DOCS = 8;
+const MAX_DOC_BYTES = 1024 * 1024;        // text files read in the browser
+const MAX_PDF_BYTES = 10 * 1024 * 1024;   // PDFs, text extracted by the server
+const TEXT_EXT = /\.(txt|md|markdown|csv|tsv|json|ya?ml|xml|html?|log|py|js|jsx|ts|tsx|java|c|cc|cpp|rs|go|rb|sh|sql|toml|ini|cfg)$/i;
 prefs.reasoning_level = REASONING_LEVELS.includes(prefs.reasoning_level) ? prefs.reasoning_level : prefs.think ? "high" : "off";
 prefs.think = prefs.reasoning_level !== "off";
 const savePrefs = () => localStorage.setItem("qprefs", JSON.stringify(prefs));
@@ -932,6 +936,11 @@ function userEl(content, opts = {}) {
     if (!/^data:image\/(png|jpeg|webp|gif);base64,/.test(src)) continue;
     const img = document.createElement("img"); img.src = src; img.alt = "Attached image"; img.className = "message-image"; bubble.appendChild(img);
   }
+  for (const d of opts.documents || []) {
+    const chip = document.createElement("div"); chip.className = "message-doc";
+    chip.innerHTML = `${icon("page")}<span>${esc(d.name)}</span>`;
+    bubble.appendChild(chip);
+  }
   const [cp, ed] = wrap.querySelectorAll(".msg-actions button");
   cp.onclick = () => copyCommand(cp, content);
   if (ed) ed.onclick = opts.onEdit;
@@ -1079,8 +1088,8 @@ function renderChat() {
       view.appendChild(userEl(m.content, idx === S.editingIndex ? {
         editing: true,
         onCancel: () => { S.editingIndex = -1; renderChat(); },
-        onSave: (t) => { S.editingIndex = -1; streamReply({ chat_id: S.chatId, edit_index: idx, content: t, images: m.images || [] }, () => { S.chat.messages = S.chat.messages.slice(0, idx).concat({ role: "user", content: t, images: m.images }); }); },
-      } : { images: m.images, onEdit: () => { if (!S.controller) { S.editingIndex = idx; renderChat(); } } }));
+        onSave: (t) => { S.editingIndex = -1; streamReply({ chat_id: S.chatId, edit_index: idx, content: t, images: m.images || [] }, () => { S.chat.messages = S.chat.messages.slice(0, idx).concat({ role: "user", content: t, images: m.images, documents: m.documents }); }); },
+      } : { images: m.images, documents: m.documents, onEdit: () => { if (!S.controller) { S.editingIndex = idx; renderChat(); } } }));
     } else {
       const w = assistantEl();
       fillAssistant(w, m, false);
@@ -1105,13 +1114,21 @@ function retryReply() {
 }
 
 function renderAttachments() {
-  const el = $("attachments"); el.replaceChildren(); el.hidden = !S.images.length;
+  const el = $("attachments"); el.replaceChildren(); el.hidden = !S.images.length && !S.documents.length;
   S.images.forEach((src, i) => {
     const card = document.createElement("div"); card.className = "attachment";
     const img = document.createElement("img"); img.src = src; img.alt = `Attachment ${i + 1}`;
     const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "×"; remove.setAttribute("aria-label", `Remove image ${i + 1}`);
     remove.onclick = () => { if (S.controller) return; S.images.splice(i, 1); renderAttachments(); updateComposer(); };
     card.append(img, remove); el.appendChild(card);
+  });
+  S.documents.forEach((d, i) => {
+    const card = document.createElement("div"); card.className = "attachment doc";
+    const label = document.createElement("span"); label.className = "doc-name"; label.textContent = d.name;
+    const size = document.createElement("small"); size.textContent = d.data ? "PDF" : `${Math.max(1, Math.round(d.text.length / 1024))} KB`;
+    const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "×"; remove.setAttribute("aria-label", `Remove ${d.name}`);
+    remove.onclick = () => { if (S.controller) return; S.documents.splice(i, 1); renderAttachments(); updateComposer(); };
+    card.append(label, size, remove); el.appendChild(card);
   });
 }
 function positionComposerMenu() {
@@ -1314,6 +1331,32 @@ async function addImages(files) {
   finally { $("imageInput").value = ""; S.readingImages = false; renderAttachments(); updateComposer(); }
 }
 $("imageInput").onchange = () => addImages(Array.from($("imageInput").files));
+$("attachDoc").onclick = () => { $("composerMenu").hidePopover(); $("docInput").click(); };
+async function addDocuments(files) {
+  if (S.controller || S.readingDocs) return;
+  S.readingDocs = true; updateComposer();
+  try {
+    for (const file of files) {
+      if (S.documents.length >= MAX_DOCS) { toast(`Attach up to ${MAX_DOCS} documents per message.`); break; }
+      const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+      const isText = file.type.startsWith("text/") || TEXT_EXT.test(file.name);
+      if (!isPdf && !isText) { toast("Attach text files or PDFs."); continue; }
+      if (isPdf) {
+        if (file.size > MAX_PDF_BYTES) { toast("PDFs must be 10 MB or smaller."); continue; }
+        const buf = new Uint8Array(await file.arrayBuffer());
+        let bin = "";
+        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        S.documents.push({ name: file.name, data: btoa(bin) });
+      } else {
+        if (file.size > MAX_DOC_BYTES) { toast("Text files must be 1 MB or smaller."); continue; }
+        S.documents.push({ name: file.name, text: await file.text() });
+      }
+      prefs.bg = false; savePrefs();
+    }
+  } catch (e) { toast(e.message); }
+  finally { $("docInput").value = ""; S.readingDocs = false; renderAttachments(); updateComposer(); }
+}
+$("docInput").onchange = () => addDocuments(Array.from($("docInput").files));
 $("input").addEventListener("paste", (event) => {
   const files = Array.from(event.clipboardData?.items || [])
     .filter(item => item.kind === "file" && item.type.startsWith("image/"))
@@ -1384,12 +1427,13 @@ function updateComposer() {
   $("modelSelector").disabled = busy;
   updateStatus();
   $("send").innerHTML = busy ? '<span class="stopsq"></span>' : icon("up");
-  $("send").disabled = !busy && (modelUnavailable() || S.readingImages || (!$("input").value.trim() && !S.images.length));
+  $("send").disabled = !busy && (modelUnavailable() || S.readingImages || S.readingDocs || (!$("input").value.trim() && !S.images.length && !S.documents.length));
   $("send").title = busy ? "Stop generating" : prefs.bg ? "Start background task" : "Send";
   $("attachImage").disabled = busy || S.readingImages;
+  $("attachDoc").disabled = busy || S.readingDocs;
   for (const [id, value] of [["webToggle", prefs.web], ["mcpToggle", prefs.mcp && !S.incognito], ["thinkToggle", prefs.think && supportsReasoning], ["bgToggle", prefs.bg]])
     $(id).setAttribute("aria-pressed", String(!!value));
-  $("bgToggle").disabled = S.incognito || busy || S.images.length > 0;
+  $("bgToggle").disabled = S.incognito || busy || S.images.length > 0 || S.documents.length > 0;
   $("bgTooltip").textContent = S.incognito ? "Background tasks are unavailable while using Incognito" : "Run as a background task";
   $("bgTooltipAnchor").tabIndex = $("bgToggle").disabled ? 0 : -1;
   $("mcpToggle").disabled = S.incognito;
@@ -1454,7 +1498,7 @@ async function send() {
   if (modelUnavailable()) { toast("An admin must load encore before sending a message."); return; }
   if (!await ensureModelPicked()) { toast("This connection didn't list any models. Check it in Settings → API models."); return; }
   const text = $("input").value.trim();
-  if ((!text && !S.images.length) || S.controller || S.readingImages) return;
+  if ((!text && !S.images.length && !S.documents.length) || S.controller || S.readingImages || S.readingDocs) return;
   if (prefs.bg) {
     try {
       const { id } = await api("/api/tasks", { body: { prompt: text, web: prefs.web, think: prefs.think, reasoning_level: prefs.reasoning_level, mcp: prefs.mcp, connection_id: S.connectionId, model: currentModel() } });
@@ -1466,10 +1510,12 @@ async function send() {
     return;
   }
   $("input").value = ""; autosize();
-  const images = S.images; S.images = []; renderAttachments();
-  streamReply({ chat_id: S.chatId, content: text, images }, () => {
+  const images = S.images; S.images = [];
+  const documents = S.documents; S.documents = [];
+  renderAttachments();
+  streamReply({ chat_id: S.chatId, content: text, images, documents }, () => {
     S.chat ??= { id: null, title: S.incognito ? "Incognito" : text, messages: [] };
-    S.chat.messages.push({ role: "user", content: text, images });
+    S.chat.messages.push({ role: "user", content: text, images, documents });
   });
 }
 
@@ -1488,6 +1534,7 @@ async function streamReply(body, applyLocal) {
   S.apiFailed = false;
   applyLocal();
   const privateHistory = privateMode ? S.chat.messages.map(message => ({ role: message.role, content: message.content || "", images: message.role === "user" ? message.images || [] : [],
+    documents: message.role === "user" ? message.documents || [] : [],
     image_prompts: message.role === "assistant" ? (message.steps || []).filter(s => s.type === "image" && s.url).map(s => s.prompt || "").slice(0, 4) : [] })) : [];
   renderChat();
   const view = $("view");
@@ -1565,10 +1612,10 @@ async function streamReply(body, applyLocal) {
     if (err.name !== "AbortError") { if (connectionId) S.apiFailed = true; m.error = err.message; }
   }
   stall.stop(); retry.remove();
-  if (!accepted && body.images?.length && !retryRequested && session === S.chatSession) {
-    S.images = body.images; $("input").value = body.content || "";
+  if (!accepted && (body.images?.length || body.documents?.length) && !retryRequested && session === S.chatSession) {
+    S.images = body.images || []; S.documents = body.documents || []; $("input").value = body.content || "";
     renderAttachments(); autosize();
-    toast("Message was not sent. Your images are ready to retry.");
+    toast("Message was not sent. Your attachments are ready to retry.");
   }
   if (S.controller === ctrl) S.controller = null;
   if (S.livePlan?.session === session) S.livePlan = null;
@@ -2054,6 +2101,8 @@ function renderShare(p, o) {
     <div class="sec"><span class="lbl">Approve unanswered requests</span><div class="sub">You get a notification for each request. If you don't answer in time, it's approved.</div>
       <div class="line preference-line"><label for="shareAuto" style="font-weight:400">${st.away ? "During away hours, after" : "After"}</label><select class="field preference-select" id="shareAuto">${waitOptions([0, 10, 30, 60, 120, 300, 600, 1800], st.auto_seconds, "Never")}</select></div>
       ${st.away ? `<div class="line preference-line"><label for="shareOutside" style="font-weight:400">Outside away hours, after</label><select class="field preference-select" id="shareOutside">${waitOptions([0, 300, 900, 1800, 3600, 7200], st.outside_seconds, "Never: wait for me")}</select></div>` : ""}</div>
+    <div class="sec"><span class="lbl">Token limit</span><div class="sub">Stop lending your GPU to a buddy once they've used this many tokens in total. 0 = no limit.</div>
+      <div class="line preference-line"><label for="shareQuota" style="font-weight:400">Limit each buddy to</label><input class="field" type="number" id="shareQuota" min="0" step="1000" value="${st.quota_tokens || 0}"><span class="faint">tokens</span></div></div>
     <div class="sec"><span class="lbl">Away from your computer</span><div class="sub">While a request waits, encore can ask one of your computers how long it's been since you last used its keyboard or mouse, and how busy it is. It reads the system's idle timer and load, never what you type or do, and only checks while a request waits or this page is open. ${st.away ? "No input for a while counts like away hours." : "With no away hours set, requests then approve themselves only while you're away from it."} The computer needs the encore agent (Coding agents → Add a device).</div>
       <div class="line preference-line"><label for="shareWatch" style="font-weight:400">Computer</label><select class="field preference-select" id="shareWatch"><option value="0">Don't check</option>${(o.devices || []).map(d => `<option value="${d.id}" ${d.id === st.watch_device ? "selected" : ""}>${esc(d.name)}${d.online ? "" : " (offline)"}${shareAgentOld(d.version) ? " (update agent)" : ""}</option>`).join("")}</select></div>
       ${st.watch_device ? `<div class="line preference-line"><label for="shareIdle" style="font-weight:400">Away after no input for</label><select class="field preference-select" id="shareIdle">${[...new Set([0, 5, 10, 15, 30, 60, st.idle_minutes])].sort((a, b) => (a || Infinity) - (b || Infinity)).map(v => `<option value="${v}" ${v === st.idle_minutes ? "selected" : ""}>${v ? `${v} min` : "Don't use"}</option>`).join("")}</select></div>
@@ -2082,6 +2131,7 @@ function renderShare(p, o) {
   $("shareAddHours").onclick = () => save({ away: [...awayNow(), { start: "12:00", end: "20:00", days: [5, 6] }] });
   $("shareAuto").onchange = () => save({ auto_seconds: Number($("shareAuto").value) });
   if ($("shareOutside")) $("shareOutside").onchange = () => save({ outside_seconds: Number($("shareOutside").value) });
+  $("shareQuota").onchange = () => save({ quota_tokens: Number($("shareQuota").value) });
   $("shareWatch").onchange = () => save({ watch_device: Number($("shareWatch").value) });
   if ($("shareIdle")) $("shareIdle").onchange = () => save({ idle_minutes: Number($("shareIdle").value) });
   if ($("shareBusy")) $("shareBusy").onchange = () => save({ busy_percent: Number($("shareBusy").value) });
@@ -2118,7 +2168,7 @@ function renderShare(p, o) {
     const el = document.createElement("div"); el.className = "card share-buddy";
     const mine = b.theirs_on_mine, theirs = b.mine_on_theirs;
     el.innerHTML = `<div class="line"><strong>${esc(b.name)}</strong><button class="icon-btn" data-remove title="Remove buddy" aria-label="Remove buddy">${icon("trash")}</button></div>
-      ${mine ? `<div class="line share-dir"><div><div>Uses your GPU</div><div class="meta">${esc(shareLeaseText(mine.lease, mine.pending))}${mine.tokens ? ` · ${mine.tokens.toLocaleString()} tokens so far` : ""}${mine.last_used ? ` · last ${shareWhen(mine.last_used)}` : ""}</div></div>${mine.lease ? `<button class="pill" data-end="${mine.lease.id}">End access</button>` : ""}</div>` : ""}
+      ${mine ? `<div class="line share-dir"><div><div>Uses your GPU</div><div class="meta">${esc(shareLeaseText(mine.lease, mine.pending))}${mine.tokens ? ` · ${mine.tokens.toLocaleString()}${st.quota_tokens ? ` / ${st.quota_tokens.toLocaleString()}` : ""} tokens so far` : ""}${mine.last_used ? ` · last ${shareWhen(mine.last_used)}` : ""}</div></div>${mine.lease ? `<button class="pill" data-end="${mine.lease.id}">End access</button>` : ""}</div>` : ""}
       ${theirs ? `<div class="line share-dir"><div><div>You can use their GPU <span class="meta">(${esc(theirs.name)} in your model picker)</span></div><div class="meta" data-their-status><span class="spin"></span></div></div><button class="pill" data-ask hidden>Ask for 2 h</button></div>` : `<div class="meta share-dir">They haven't shared their GPU with you.</div>`}`;
     list.appendChild(el);
     el.querySelector("[data-remove]").onclick = async () => {
@@ -2337,15 +2387,24 @@ async function aboutTab(panel) {
 
 async function memoryTab(p) {
   const on = S.settings.memory !== false;
+  const auto = S.settings.auto_memory !== false;
   p.innerHTML = `
     <div class="sec"><div class="line"><div><span class="lbl">Memory</span>
       <div class="sub" style="margin:0">Save facts and preferences across conversations.</div></div>
-      <button class="switch ${on ? "on" : ""}" id="memSwitch" title="${on ? "Turn memory off" : "Turn memory on"}"></button></div></div>
+      <button class="switch ${on ? "on" : ""}" id="memSwitch" title="${on ? "Turn memory off" : "Turn memory on"}"></button></div>
+      <div class="line" style="margin-top:10px"><div><span class="lbl">Save automatically</span>
+      <div class="sub" style="margin:0">Let the model add useful things it notices on its own, without being asked.</div></div>
+      <button class="switch ${auto && on ? "on" : ""}" id="memAutoSwitch" title="${auto ? "Turn automatic saving off" : "Turn automatic saving on"}" ${on ? "" : "disabled"}></button></div></div>
     <div class="sec"><div class="row" style="gap:8px"><input class="field" id="memNew" placeholder="Add a memory, e.g. Lives in Ashburn, Virginia" maxlength="500">
       <button class="btn sm" id="memAdd">Add</button></div><div class="err" id="memErr"></div>
       <div id="memList"><div class="empty-note"><span class="spin"></span></div></div></div>`;
   $("memSwitch").onclick = async () => {
     S.settings.memory = !on;
+    S.settings = await api("/api/settings", { method: "PUT", body: S.settings }).catch(e => { toast(e.message); return S.settings; });
+    memoryTab(p);
+  };
+  $("memAutoSwitch").onclick = async () => {
+    S.settings.auto_memory = !auto;
     S.settings = await api("/api/settings", { method: "PUT", body: S.settings }).catch(e => { toast(e.message); return S.settings; });
     memoryTab(p);
   };
@@ -2698,6 +2757,7 @@ async function accountTab(p) {
       <input class="field" type="password" id="pwNew" placeholder="New password (8+ characters)" autocomplete="new-password">
       <input class="field" type="password" id="pwNew2" placeholder="Confirm new password" autocomplete="new-password">
       <div><button class="btn sm" id="pwSave">Update password</button></div><div class="err" id="pwErr"></div></div></div>
+    <div class="sec"><span class="lbl">Recent activity</span><div class="sub">Sign-ins, device pairing and GPU-sharing decisions.</div><div id="auditList" class="audit-list"><span class="spin"></span></div></div>
     ${admin ? `<div class="sec"><span class="lbl">Users</span><div class="sub">Chats are private; connectors are shared.</div>
       <div id="userList"></div>
       <form class="add-user-form" id="addUserForm">
@@ -2726,6 +2786,10 @@ async function accountTab(p) {
       $("pwErr").textContent = ""; ["pwOld", "pwNew", "pwNew2"].forEach(i => $(i).value = ""); toast("Password updated. Other devices were logged out.");
     } catch (e) { $("pwErr").textContent = e.message; }
   };
+  api("/api/audit").then(events => {
+    const el = $("auditList");
+    el.innerHTML = events.length ? events.map(e => `<div class="audit-row"><span class="audit-action">${esc(e.action)}</span>${e.detail ? `<span class="audit-detail">${esc(e.detail)}</span>` : ""}<span class="audit-when">${new Date(e.created * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span></div>`).join("") : `<div class="sub">Nothing yet.</div>`;
+  }).catch(() => { const el = $("auditList"); if (el) el.textContent = "Couldn't load activity."; });
   if (!admin) return;
   const limitFields = { chat: "tlChat", task: "tlTask", coding: "tlCoding" };
   let limitDefaults = {};

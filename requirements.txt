@@ -5,3 +5,4 @@ mcp
 ddgs
 psutil
 cryptography
+pypdf

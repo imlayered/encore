@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, auth, clock, coder, db, devices, imagegen, limits, memory, pool, share, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, audit, auth, clock, coder, db, devices, imagegen, limits, memory, pool, share, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -82,6 +82,7 @@ def login(c: Creds, request: Request, response: Response):
         auth.record_fail(ip)
         raise HTTPException(401, "Wrong username or password")
     auth.set_cookie(response, auth.create_session(u["id"]))
+    audit.log(u["id"], "Signed in", f"from {ip}")
     return {"ok": True}
 
 
@@ -106,7 +107,13 @@ def change_password(p: PwChange, request: Request, u=Depends(current_user)):
     auth.validate_new(u["username"], p.new)
     db.update("users", u["id"], pw_hash=auth.hash_password(p.new))
     db.run("DELETE FROM sessions WHERE user_id=? AND token<>?", u["id"], request.cookies.get(auth.COOKIE))
+    audit.log(u["id"], "Password changed", "")
     return {"ok": True}
+
+
+@app.get("/api/audit")
+def list_audit(u=Depends(current_user)):
+    return audit.list_for(u["id"])
 
 
 # ---- user management (admin)
@@ -148,7 +155,7 @@ def put_settings(data: dict, u=Depends(current_user)):
     previous = tasks.user_settings(u["id"])
     data = {**previous, **data}
     clean = {"custom": str(data.get("custom", ""))[:4000], "temp": max(0.0, min(1.5, float(data.get("temp", 0.7)))),
-             "memory": bool(data.get("memory", True))}
+             "memory": bool(data.get("memory", True)), "auto_memory": bool(data.get("auto_memory", True))}
     reasoning = data.get("default_reasoning", "off")
     time_format = data.get("time_format", "system")
     if reasoning not in ("off", "low", "high", "xhigh"):
@@ -621,10 +628,17 @@ def delete_all_chats(u=Depends(current_user)):
     return {"ok": True}
 
 
+class Document(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    text: str | None = Field(default=None, max_length=1_500_000)     # a text file, read by the browser
+    data: str | None = Field(default=None, max_length=15_000_000)    # a PDF, base64; the server extracts its text
+
+
 class IncognitoMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(default="", max_length=80000)
     images: list[str] = Field(default_factory=list, max_length=4)
+    documents: list[Document] = Field(default_factory=list, max_length=8)
     image_prompts: list[str] = Field(default_factory=list, max_length=4)   # what an assistant reply's images were
 
 
@@ -637,6 +651,7 @@ class Send(BaseModel):
     chat_id: str | None = None
     content: str | None = None       # new user message
     images: list[str] = Field(default_factory=list, max_length=4)
+    documents: list[Document] = Field(default_factory=list, max_length=8)
     edit_index: int | None = None    # replace the user message at this index (drops everything after)
     regenerate: bool = False         # drop the last assistant reply and answer again
     web: bool = True
@@ -647,6 +662,62 @@ class Send(BaseModel):
 
 def _sse(obj) -> str:
     return f"data: {json.dumps(obj)}\n\n"
+
+
+MAX_DOCS = 8
+MAX_DOC_TEXT = 50_000          # characters of text kept per document
+MAX_DOC_TOTAL = 200_000        # characters of text kept across all documents
+MAX_PDF_BYTES = 10 * 1024 * 1024
+
+
+def _pdf_text(raw: bytes) -> str:
+    try:
+        import io
+        from pypdf import PdfReader
+    except ImportError:
+        raise HTTPException(400, "PDF attachments need the pypdf package on the server")
+    try:
+        reader = PdfReader(io.BytesIO(raw))
+        return "\n".join((page.extract_text() or "") for page in reader.pages)
+    except Exception as exc:  # noqa: BLE001 - a corrupt or encrypted PDF
+        raise HTTPException(400, f"Could not read the PDF: {str(exc)[:200]}") from exc
+
+
+def _prepare_documents(docs) -> list[dict]:
+    """Validate document attachments and return [{name, text}] with the text capped."""
+    if not isinstance(docs, list):
+        raise HTTPException(400, "Documents must be a list")
+    if len(docs) > MAX_DOCS:
+        raise HTTPException(400, f"Attach up to {MAX_DOCS} documents per message")
+    out, total = [], 0
+    for d in docs:
+        if not isinstance(d, dict):
+            raise HTTPException(400, "Each document needs a name")
+        name = " ".join(str(d.get("name") or "").split())[:200]
+        if not name:
+            raise HTTPException(400, "Each document needs a name")
+        text, data = d.get("text"), d.get("data")
+        if data:
+            import base64, binascii
+            try:
+                raw = base64.b64decode(data, validate=True)
+            except (ValueError, binascii.Error):
+                raise HTTPException(400, f"{name} is not a valid file")
+            if len(raw) > MAX_PDF_BYTES:
+                raise HTTPException(400, f"{name} must be 10 MB or smaller")
+            text = _pdf_text(raw)
+        text = str(text or "")
+        if not text.strip():
+            raise HTTPException(400, f"{name} is empty or couldn't be read as text")
+        text = text[:MAX_DOC_TEXT]
+        if total >= MAX_DOC_TOTAL:
+            text = ""
+        else:
+            text = text[:MAX_DOC_TOTAL - total]
+        total += len(text)
+        if text.strip():
+            out.append({"name": name, "text": text})
+    return out
 
 
 @app.post("/api/chat")
@@ -677,6 +748,10 @@ async def chat(s: Send, u=Depends(current_user)):
             raise HTTPException(400, "Invalid image attachment")
         if len(raw) > 5 * 1024 * 1024:
             raise HTTPException(400, "Each image must be 5 MB or smaller")
+    documents = _prepare_documents([d.model_dump() for d in s.documents])
+    for message in private_messages:
+        if message.get("documents"):
+            message["documents"] = _prepare_documents(message["documents"])
     if s.incognito:
         c = {"id": None, "title": "Incognito"}
         messages = private_messages
@@ -684,7 +759,7 @@ async def chat(s: Send, u=Depends(current_user)):
         c = _chat(s.chat_id, u)
         messages = c["messages"]
     else:
-        if not s.content and not s.images:
+        if not s.content and not s.images and not documents:
             raise HTTPException(400, "Empty message")
         c = {"id": secrets.token_urlsafe(9), "title": "New conversation"}
         messages = []
@@ -697,11 +772,14 @@ async def chat(s: Send, u=Depends(current_user)):
         elif s.edit_index is not None:
             if not (0 <= s.edit_index < len(messages)) or messages[s.edit_index]["role"] != "user" or not s.content:
                 raise HTTPException(400, "Bad edit")
-            messages = messages[: s.edit_index] + [{"role": "user", "content": s.content or "", "images": s.images}]
+            old_docs = messages[s.edit_index].get("documents")
+            messages = messages[: s.edit_index] + [{"role": "user", "content": s.content or "", "images": s.images,
+                                                   **({"documents": old_docs} if old_docs else {})}]
         else:
-            if not s.content and not s.images:
+            if not s.content and not s.images and not documents:
                 raise HTTPException(400, "Empty message")
-            messages.append({"role": "user", "content": s.content or "", "images": s.images})
+            messages.append({"role": "user", "content": s.content or "", "images": s.images,
+                             **({"documents": documents} if documents else {})})
     if not messages or messages[-1]["role"] != "user":
         raise HTTPException(400, "Nothing to answer")
     if not s.incognito:
@@ -721,6 +799,9 @@ async def chat(s: Send, u=Depends(current_user)):
                                                                   images=bool(images))}]
     for m in messages:
         content = m["content"]
+        if m.get("documents"):
+            docs = "\n\n".join(f"--- Attached document: {d['name']} ---\n{d['text']}" for d in m["documents"])
+            content = f"{docs}\n\n{content}" if content else docs
         if m.get("images"):
             content = [{"type": "text", "text": content or "Describe this image."}] + [
                 {"type": "image_url", "image_url": {"url": image}} for image in m["images"]]
@@ -1144,10 +1225,11 @@ def rename_device(did: int, p: DevicePatch, u=Depends(current_user)):
 
 @app.delete("/api/devices/{did}")
 async def delete_device(did: int, u=Depends(current_user)):
-    devices.get_for(u["id"], did)
+    device = devices.get_for(u["id"], did)
     for sid in [s["id"] for s in coder.list_for(u["id"], did)]:
         coder.stop(sid)
     devices.remove(did)
+    audit.log(u["id"], "Device removed", device["name"] if device else str(did))
     return {"ok": True}
 
 
@@ -1175,7 +1257,11 @@ def agent_pair(p: PairIn, request: Request):
     ip = request.client.host if request.client else "?"
     auth.check_rate(ip)
     try:
-        return devices.pair(p.code, p.name, p.info)
+        result = devices.pair(p.code, p.name, p.info)
+        dev = db.one("SELECT user_id, name FROM devices WHERE id=?", result["device_id"])
+        if dev:
+            audit.log(dev["user_id"], "Device paired", dev["name"])
+        return result
     except ValueError as exc:
         auth.record_fail(ip)
         raise HTTPException(401, str(exc)) from exc
@@ -1287,7 +1373,9 @@ async def share_pair(data: ShareInviteIn, u=Depends(current_user)):
 
 @app.delete("/api/share/buddies/{peer}")
 async def share_remove(peer: str, u=Depends(current_user)):
+    buddy = db.one("SELECT name FROM share_buddies WHERE user_id=? AND peer=?", u["id"], peer)
     await share.remove(u["id"], peer)
+    audit.log(u["id"], "Buddy removed", buddy["name"] if buddy else peer)
     return await share.overview(u["id"])
 
 

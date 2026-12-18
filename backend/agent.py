@@ -298,7 +298,7 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
     if settings.get("display_name"):
         s += "\nThe user’s preferred display name is " + json.dumps(settings["display_name"]) + "."
     if memories is not None:
-        s += memory.prompt_block(memories)
+        s += memory.prompt_block(memories, auto=settings.get("auto_memory", True))
     if settings.get("custom", "").strip():
         s += "\n\nThe user's custom instructions:\n" + settings["custom"].strip()
     return s

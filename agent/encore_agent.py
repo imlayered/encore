@@ -42,6 +42,7 @@ INSTRUCTION_FILES = ("AGENTS.md", "ENCORE.md", "CLAUDE.md", ".github/copilot-ins
 READ_LIMIT_LINES = 2000
 MAX_FILE_BYTES = 8 * 1024 * 1024
 OUTPUT_HEAD, OUTPUT_TAIL = 12_000, 18_000          # command output kept for the model
+MAX_OUTPUT_CHARS = 200_000                         # command output kept in memory (head); the tail is kept too
 COMMAND_ENV = {"CI": "1", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat", "GIT_PAGER": "cat", "NO_COLOR": "1",
                "TERM": "dumb", "DEBIAN_FRONTEND": "noninteractive", "PYTHONUNBUFFERED": "1",
                "npm_config_yes": "true", "PIP_NO_INPUT": "1"}
@@ -530,14 +531,22 @@ class Tools:
         proc = _popen(command, workdir, subprocess.PIPE, self.shell_argv)
         if cancel is not None:
             cancel.append(lambda: _kill_tree(proc))
-        chunks, pending, lock = [], [], threading.Lock()
+        chunks, tail, pending, lock = [], [], [], threading.Lock()
+        kept, dropped = [0], [0]          # characters read so far / discarded by the memory cap
 
         def reader():
             for raw in iter(lambda: proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096), b""):
                 text = raw.decode("utf-8", "replace")
                 with lock:
-                    chunks.append(text)
                     pending.append(text)
+                    kept[0] += len(text)
+                    if kept[0] <= MAX_OUTPUT_CHARS:
+                        chunks.append(text)
+                    else:
+                        dropped[0] += len(text)
+                        tail.append(text)
+                        while sum(map(len, tail)) > MAX_OUTPUT_CHARS // 4:
+                            tail.pop(0)
 
         t = threading.Thread(target=reader, daemon=True)
         t.start()
@@ -557,7 +566,10 @@ class Tools:
         self._flush(pending, lock, progress)
         code = proc.poll()
         secs = round(time.monotonic() - started, 1)
-        output = _clip("".join(chunks)).rstrip()
+        output = "".join(chunks)
+        if dropped[0]:
+            output += f"\n\n… [{dropped[0]:,} characters omitted] …\n\n" + "".join(tail)
+        output = _clip(output).rstrip()
         status = f"[timed out after {int(timeout)}s; process killed]" if timed_out else f"[exit code {code} · {secs}s]"
         return (f"{output}\n{status}" if output else status,
                 {"exit_code": code, "secs": secs, "timed_out": timed_out, "cwd": workdir, "output": _clip(output, 6000, 10000)})
