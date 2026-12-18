@@ -339,6 +339,71 @@ async def _note(msg, emit, text, shown_notices):
     await emit("steps", msg)
 
 
+# (server root, model) -> when we last learned it can't count tokens exactly; asked again after a while
+_no_exact: dict[tuple, float] = {}
+
+
+async def exact_prompt_tokens(client, connection, body) -> int | None:
+    """The exact number of prompt tokens the server will evaluate for this request, or None.
+
+    llama.cpp-family servers (llama.cpp, Strata, LM Studio's llama-server) render the messages through
+    their chat template (/apply-template) and count the rendered prompt's tokens (/tokenize) without
+    running inference, so the count matches what the request really costs. Tried for llama.cpp-kind
+    connections and for OpenAI-kind ones on the local network (Strata is often added that way); cloud
+    APIs and shared buddies are skipped. None when the server doesn't have those endpoints, so callers
+    fall back to their estimate.
+    """
+    if connection is None:
+        root, hdrs, model = LLAMA, {}, ""
+    elif providers.via_share(connection):
+        return None
+    elif connection.get("kind") == "llama" or (connection.get("kind") == "openai" and providers._own_network(connection.get("base_url") or "")):
+        root = connection["base_url"].removesuffix("/v1")
+        hdrs = providers.headers(connection)
+        model = connection.get("model") or ""
+    else:
+        return None
+    key = (root, model)
+    if time.monotonic() - _no_exact.get(key, 0) < 300:
+        return None    # learned recently that this server can't count; don't ask again yet
+    payload = {"messages": [{k: v for k, v in m.items() if not k.startswith("_")} for m in body["messages"]],
+               "chat_template_kwargs": body.get("chat_template_kwargs") or {}}
+    if body.get("tools"):
+        payload["tools"] = body["tools"]
+    try:
+        rendered = await client.post(root + "/apply-template", json=payload, headers=hdrs, timeout=15)
+    except httpx.HTTPError:
+        return None    # transient; don't mark the server as unable
+    if rendered.status_code != 200:
+        if rendered.status_code in (404, 405, 501):
+            _no_exact[key] = time.monotonic()
+        return None
+    try:
+        data = rendered.json()
+    except ValueError:
+        return None
+    tokens = data.get("tokens")
+    if isinstance(tokens, list):
+        return len(tokens)
+    prompt = data.get("prompt")
+    if not isinstance(prompt, str):
+        _no_exact[key] = time.monotonic()
+        return None
+    try:
+        counted = await client.post(root + "/tokenize", json={"content": prompt}, headers=hdrs, timeout=15)
+    except httpx.HTTPError:
+        return None
+    if counted.status_code != 200:
+        if counted.status_code in (404, 405, 501):
+            _no_exact[key] = time.monotonic()
+        return None
+    try:
+        tokens = counted.json().get("tokens")
+    except ValueError:
+        return None
+    return len(tokens) if isinstance(tokens, list) else None
+
+
 def estimate_tokens(history: list, tools: list | None) -> int:
     """Rough prompt size in tokens; images count as a flat amount."""
     chars = len(json.dumps(tools or [])) * CHARS_PER_TOKEN / TOOL_CHARS_PER_TOKEN
@@ -358,11 +423,13 @@ def estimate_tokens(history: list, tools: list | None) -> int:
 IMAGE_TOKENS = 1000      # a flat guess per image; servers differ a lot
 
 
-def context_breakdown(messages: list, tools: list | None, limit: int | None, usage: dict | None = None) -> dict:
+def context_breakdown(messages: list, tools: list | None, limit: int | None, usage: dict | None = None, exact: int | None = None) -> dict:
     """What fills the model's context, for the context menu in the header.
 
     The parts are estimated from their length; when the server reported how many prompt tokens it
-    really read (`usage`), they are scaled to add up to that.
+    really read (`usage`), or counted them exactly beforehand (`exact`), they are scaled to add up to
+    that number instead. `source` says where the total came from: "server" (its reported count),
+    "tokenizer" (counted exactly before sending), or "estimate".
     """
     chars = {"system": 0, "tools": len(json.dumps(tools)) * CHARS_PER_TOKEN / TOOL_CHARS_PER_TOKEN if tools else 0,
              "user": 0, "assistant": 0, "tool": 0}
@@ -383,13 +450,16 @@ def context_breakdown(messages: list, tools: list | None, limit: int | None, usa
             chars["assistant"] += len(json.dumps(m["tool_calls"]))
     tokens = {k: v / CHARS_PER_TOKEN for k, v in chars.items()}
     tokens["images"] = images * IMAGE_TOKENS
-    prompt = (usage or {}).get("prompt_tokens")
-    measured = isinstance(prompt, int) and prompt > 0
+    reported = (usage or {}).get("prompt_tokens")
+    reported = reported if isinstance(reported, int) and reported > 0 else None
+    prompt = reported if reported else (exact if isinstance(exact, int) and exact > 0 else None)
+    measured = prompt is not None
     estimate = sum(tokens.values())
     if measured and estimate:
         tokens = {k: v * prompt / estimate for k, v in tokens.items()}
     parts = [{"key": k, "tokens": round(v)} for k, v in tokens.items() if round(v) > 0]
-    return {"used": sum(p["tokens"] for p in parts), "limit": limit or None, "parts": parts, "measured": measured}
+    source = "server" if reported else ("tokenizer" if measured else "estimate")
+    return {"used": sum(p["tokens"] for p in parts), "limit": limit or None, "parts": parts, "measured": measured, "source": source}
 
 
 def with_reply(context: dict | None, reply: str) -> dict | None:
@@ -409,13 +479,17 @@ def with_reply(context: dict | None, reply: str) -> dict | None:
 async def _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices=frozenset()):
     """Drop tools until the request fits the loaded context; raise if it still can't.
 
-    Returns the tools to use and the context size (None when the server doesn't say)."""
+    Returns the tools to use, the context size (None when the server doesn't say), and the exact prompt
+    token count when the server can count (None otherwise, so callers fall back to their estimate)."""
     limit = await providers.loaded_context(client, connection)
     if not limit:
-        return tools, None
+        return tools, None, None
     room = limit - CONTEXT_MARGIN
+
+    exact = await exact_prompt_tokens(client, connection, body)
+    count = exact if exact else estimate_tokens(history, body.get("tools"))
     for label, keep in (("Apps were", lambda t: t["function"]["name"] not in mcp_map), ("Tools were", lambda t: False)):
-        if estimate_tokens(history, body.get("tools")) <= room or not body.get("tools"):
+        if count <= room or not body.get("tools"):
             break
         smaller = [t for t in tools if keep(t)]
         if len(smaller) == len(tools):
@@ -424,12 +498,13 @@ async def _fit_context(client, connection, history, body, tools, mcp_map, msg, e
         if tools:body["tools"] = tools
         else:body.pop("tools", None)
         await _note(msg, emit, f"{label} left out to fit {connection['model']}'s {limit:,}-token context. Raise its context length on the model server to use them.", shown_notices)
-    need = estimate_tokens(history, body.get("tools"))
-    if need > room:
-        raise RuntimeError(f"{connection['model']} is loaded with a {limit:,}-token context, but this conversation needs about {need:,} tokens. "
+        exact = await exact_prompt_tokens(client, connection, body)
+        count = exact if exact else estimate_tokens(history, body.get("tools"))
+    if count > room:
+        raise RuntimeError(f"{connection['model']} is loaded with a {limit:,}-token context, but this conversation needs about {count:,} tokens. "
                            "Raise the model's context length on the model server (in LM Studio: My Models → model settings → Context Length; "
                            "in Ollama: set OLLAMA_CONTEXT_LENGTH, e.g. 32768, and restart it), reload it, and try again.")
-    return tools, limit
+    return tools, limit, exact
 
 
 def _trim_context(history: list):
@@ -605,7 +680,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
     started, sent = time.perf_counter(), time.time()
-    limit, context = None, None
+    limit, context, exact = None, None, None
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10)) as client:
         # On-demand servers (LM Studio) load the model on first request; show that until output arrives.
@@ -625,10 +700,10 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             if offer_tools:
                 body["tools"] = tools
             if connection is not None:
-                tools, limit = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
+                tools, limit, exact = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
                 allowed_tool_names = {tool["function"]["name"] for tool in tools}
             # An estimate now, so the header shows the request while it runs; the server's count replaces it after.
-            await emit("context", context_breakdown(body["messages"], body.get("tools"), limit))
+            await emit("context", context_breakdown(body["messages"], body.get("tools"), limit, exact=exact))
             round_text, calls, finish = "", {}, None
             t0 = time.perf_counter()
             native_content = None
@@ -692,7 +767,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                 await _note(msg, emit, f"{label} left out because the prompt was too long for {model}'s context. Raise its context length on the model server to use them.", shown_notices)
                 continue
             gen_s += time.perf_counter() - t0
-            context = context_breakdown(body["messages"], body.get("tools"), limit, round_usage)
+            context = context_breakdown(body["messages"], body.get("tools"), limit, round_usage, exact=exact)
             await emit("context", context)
 
             if not calls or finish == "length":

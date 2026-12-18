@@ -610,7 +610,8 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
                     "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
             if calls_used < tool_budget:
                 body["tools"] = tools
-            _emit(s["id"], {"t": "context", "i": idx, "v": agent.context_breakdown(body["messages"], body.get("tools"), limit)})
+            exact = await agent.exact_prompt_tokens(client, connection, body) if connection else None
+            _emit(s["id"], {"t": "context", "i": idx, "v": agent.context_breakdown(body["messages"], body.get("tools"), limit, exact=exact)})
             calls, finish, native, round_text, round_thinking = {}, None, None, "", ""
             text_p = think_p = None
             streamed = False
@@ -673,7 +674,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
             if text_p is not None:
                 part = msg["parts"][text_p]
                 part["text"] = _clean_text(part["text"])
-            context = agent.context_breakdown(body["messages"], body.get("tools"), limit, round_usage)
+            context = agent.context_breakdown(body["messages"], body.get("tools"), limit, round_usage, exact=exact)
             if not calls:
                 context = agent.with_reply(context, round_text)
             msg["context"] = context

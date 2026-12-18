@@ -104,7 +104,7 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
         for limit,expect in ((None,['web_search','open_url','app_tool']),(100000,['web_search','open_url','app_tool']),(8192,['web_search','open_url'])):
             tools=agent.WEB_TOOLS+[app_tool];body={'tools':tools};msg={'steps':[]}
             with patch.object(providers,'loaded_context',AsyncMock(return_value=limit)):
-                kept,size=await agent._fit_context(None,connection,history,body,tools,{'app_tool':None},msg,emit)
+                kept,size,_=await agent._fit_context(None,connection,history,body,tools,{'app_tool':None},msg,emit)
             self.assertEqual(size,limit)
             self.assertEqual([t['function']['name'] for t in kept],expect)
             self.assertEqual(bool(msg['steps']),limit==8192)
@@ -112,7 +112,7 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
         # The same notice isn't repeated once an earlier reply in the chat showed it.
         tools=agent.WEB_TOOLS+[app_tool];body={'tools':tools};quiet={'steps':[]}
         with patch.object(providers,'loaded_context',AsyncMock(return_value=8192)):
-            kept,_=await agent._fit_context(None,connection,history,body,tools,{'app_tool':None},quiet,emit,{msg['steps'][0]['text']})
+            kept,_,_=await agent._fit_context(None,connection,history,body,tools,{'app_tool':None},quiet,emit,{msg['steps'][0]['text']})
         self.assertEqual([t['function']['name'] for t in kept],['web_search','open_url']);self.assertEqual(quiet['steps'],[])
         with patch.object(providers,'loaded_context',AsyncMock(return_value=1024)),self.assertRaisesRegex(RuntimeError,'Raise the model'):
             await agent._fit_context(None,connection,[{'role':'user','content':'y'*20000}],{},[],{},{'steps':[]},emit)

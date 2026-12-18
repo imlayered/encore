@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 from fastapi.testclient import TestClient
-from backend import db, memory, share, audit
+from backend import agent, audit, db, memory, providers, share
 from backend import app as mod
 from backend.auth import current_user
 
@@ -11,6 +11,81 @@ from backend.auth import current_user
 @asynccontextmanager
 async def noop_lease(connection, *, scheduled=False):
     yield
+
+
+class FakeResponse:
+    def __init__(self, status, body):
+        self.status_code = status
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class FakeClient:
+    """A minimal httpx.AsyncClient stand-in: records calls, returns canned responses by URL."""
+
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    async def post(self, url, json=None, headers=None, timeout=None):
+        self.calls.append(url)
+        status, body = self.responses.get(url, (404, {}))
+        return FakeResponse(status, body)
+
+
+class ExactContextTest(unittest.IsolatedAsyncioTestCase):
+    LLAMA_CONN = {"kind": "llama", "model": "m", "base_url": "http://localhost:8080/v1", "api_key": ""}
+    MSGS = {"messages": [{"role": "user", "content": "hi"}]}
+
+    def setUp(self):
+        agent._no_exact.clear()
+
+    async def test_counts_tokens_from_apply_template_tokens_field(self):
+        client = FakeClient({"http://localhost:8080/apply-template": (200, {"prompt": "x", "tokens": [1, 2, 3]})})
+        self.assertEqual(await agent.exact_prompt_tokens(client, self.LLAMA_CONN, self.MSGS), 3)
+
+    async def test_counts_tokens_via_tokenize_when_template_returns_prompt(self):
+        client = FakeClient({
+            "http://localhost:8080/apply-template": (200, {"prompt": "hello"}),
+            "http://localhost:8080/tokenize": (200, {"tokens": [1, 2, 3, 4, 5]}),
+        })
+        self.assertEqual(await agent.exact_prompt_tokens(client, self.LLAMA_CONN, self.MSGS), 5)
+
+    async def test_missing_endpoints_return_none_and_are_remembered(self):
+        client = FakeClient({"http://localhost:8080/apply-template": (404, {})})
+        self.assertIsNone(await agent.exact_prompt_tokens(client, self.LLAMA_CONN, self.MSGS))
+        self.assertIn(("http://localhost:8080", "m"), agent._no_exact)
+        # remembered: a second call doesn't even hit the server
+        self.assertEqual(len(client.calls), 1)
+        self.assertIsNone(await agent.exact_prompt_tokens(client, self.LLAMA_CONN, self.MSGS))
+        self.assertEqual(len(client.calls), 1)
+
+    async def test_cloud_connection_is_skipped_without_http(self):
+        conn = {"kind": "openai", "model": "m", "base_url": "https://api.openai.com/v1", "api_key": ""}
+        client = FakeClient({})
+        self.assertIsNone(await agent.exact_prompt_tokens(client, conn, self.MSGS))
+        self.assertEqual(client.calls, [])
+
+    async def test_shared_buddy_is_skipped(self):
+        conn = dict(self.LLAMA_CONN, buddy_peer="peer")
+        client = FakeClient({})
+        self.assertIsNone(await agent.exact_prompt_tokens(client, conn, self.MSGS))
+        self.assertEqual(client.calls, [])
+
+    async def test_builtin_server_uses_local_llama_root(self):
+        client = FakeClient({"http://127.0.0.1:8081/apply-template": (200, {"tokens": [1, 2]})})
+        self.assertEqual(await agent.exact_prompt_tokens(client, None, self.MSGS), 2)
+
+    def test_breakdown_source_is_reported(self):
+        msgs = [{"role": "user", "content": "x" * 360}]
+        self.assertEqual(agent.context_breakdown(msgs, None, 1000)["source"], "estimate")
+        self.assertEqual(agent.context_breakdown(msgs, None, 1000, exact=123)["source"], "tokenizer")
+        self.assertEqual(agent.context_breakdown(msgs, None, 1000, exact=123)["used"], 123)
+        ctx = agent.context_breakdown(msgs, None, 1000, {"prompt_tokens": 500})
+        self.assertEqual(ctx["source"], "server")
+        self.assertEqual(ctx["used"], 500)
 
 
 class NewFeaturesTest(unittest.TestCase):

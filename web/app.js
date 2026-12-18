@@ -506,8 +506,10 @@ function fillContextMenu(ctx) {
   const bar = parts.map(p => `<i class="ctx-${esc(p.key)}" style="width:${share(p.tokens).toFixed(2)}%" title="${esc(labels[p.key] || p.key)}"></i>`).join("");
   const rows = parts.map(p => `<span class="ctx-dot ctx-${esc(p.key)}"></span><span class="lbl">${esc(labels[p.key] || p.key)}</span><span class="num">${ctxNum(p.tokens)}</span><span class="pct">${pctText(p.tokens)}</span>`).join("")
     + (free != null ? `<span class="ctx-dot ctx-free"></span><span class="lbl free">Free space</span><span class="num">${ctxNum(free)}</span><span class="pct">${pctText(free)}</span>` : "");
-  const note = (ctx.measured ? "Total as counted by the model server at the last request; the split is estimated from text length."
-    : "Estimated from text length; the model server didn't report a count.")
+  const sourceNote = ctx.source === "tokenizer" ? "Counted exactly by the model server's tokenizer before sending; the split is estimated from text length."
+    : ctx.source === "server" ? "Total as counted by the model server at the last request; the split is estimated from text length."
+    : "Estimated from text length; the model server didn't report a count.";
+  const note = sourceNote
     + (ctx.limit ? "" : " The server didn't report its context size either.")
     + (S.view === "chat" && ctx.limit && ctx.used / ctx.limit >= 0.75 ? " Older tool output is trimmed as the chat grows; a new chat starts fresh." : "");
   setHTML($("ctxMenu"), `<div class="ctx-head"><strong>Context</strong><span>${ctx.limit ? `${pctText(ctx.used)} used` : ""}</span></div>
