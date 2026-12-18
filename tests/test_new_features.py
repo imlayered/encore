@@ -1,0 +1,100 @@
+import tempfile, unittest
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from backend import db, memory, share, audit
+from backend import app as mod
+from backend.auth import current_user
+
+
+@asynccontextmanager
+async def noop_lease(connection, *, scheduled=False):
+    yield
+
+
+class NewFeaturesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dbpatch = patch.object(db, "DB_PATH", Path(self.tmp.name) / "test.db")
+        self.dbpatch.start()
+        db.init()
+        db.run("INSERT INTO users(id,username,pw_hash,is_admin,created) VALUES(?,?,?,?,0)", 1, "herberto", "unused", 0)
+        mod.app.dependency_overrides[current_user] = lambda: {"id": 1, "username": "herberto", "is_admin": 0}
+        self.client = TestClient(mod.app)
+
+    def tearDown(self):
+        mod.app.dependency_overrides.clear()
+        self.dbpatch.stop()
+        self.tmp.cleanup()
+
+    def test_prepare_documents_text_and_limits(self):
+        docs = mod._prepare_documents([{"name": "notes.txt", "text": "line one\nline two"}])
+        self.assertEqual(docs, [{"name": "notes.txt", "text": "line one\nline two"}])
+        # empty doc rejected
+        with self.assertRaises(Exception):
+            mod._prepare_documents([{"name": "empty.txt", "text": "   "}])
+        # too many docs rejected
+        with self.assertRaises(Exception):
+            mod._prepare_documents([{"name": f"d{i}.txt", "text": "x"} for i in range(mod.MAX_DOCS + 1)])
+
+    def test_prepare_documents_pdf_invalid(self):
+        # invalid base64 -> 400
+        with self.assertRaises(Exception):
+            mod._prepare_documents([{"name": "bad.pdf", "data": "not!valid!base64"}])
+
+    def test_chat_with_document_prepends_text_and_saves(self):
+        seen = {}
+        async def fake_run_agent(history, **kwargs):
+            seen["history"] = history
+            return {"role": "assistant", "content": "Got it", "reasoning": "", "steps": []}
+        with patch.object(mod.agent, "run_agent", fake_run_agent), patch.object(mod.model_manager, "desired_loaded", True), \
+             patch.object(mod.providers, "model_lease", noop_lease):
+            r = self.client.post("/api/chat", json={
+                "content": "Summarize this.",
+                "documents": [{"name": "report.txt", "text": "Quarterly revenue rose 12%."}],
+            })
+        self.assertEqual(r.status_code, 200, r.text)
+        # the document text should be in the user message sent to the model
+        user_msgs = [m for m in seen["history"] if m["role"] == "user"]
+        self.assertTrue(any("Quarterly revenue rose 12%" in str(m["content"]) for m in user_msgs))
+        # and saved on the chat
+        chat = db.one("SELECT messages FROM chats ORDER BY id DESC LIMIT 1")
+        self.assertEqual(chat["messages"][0]["documents"][0]["name"], "report.txt")
+
+    def test_audit_log_roundtrip(self):
+        audit.log(1, "Signed in", "from 1.2.3.4")
+        audit.log(1, "Device paired", "My laptop")
+        events = audit.list_for(1)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["action"], "Device paired")  # newest first
+        r = self.client.get("/api/audit")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(r.json()), 2)
+
+    def test_memory_prompt_block_auto(self):
+        block_on = memory.prompt_block([], auto=True)
+        block_off = memory.prompt_block([], auto=False)
+        self.assertIn("own initiative", block_on)
+        self.assertNotIn("own initiative", block_off)
+
+    def test_share_quota_blocks_when_exceeded(self):
+        buddy = {"id": 1, "user_id": 1, "name": "Alice", "prompt_tokens": 100, "completion_tokens": 50}
+        data = {"quota_tokens": 0}
+        share._check_quota(buddy, data)  # no limit -> ok
+        data = {"quota_tokens": 100}
+        with self.assertRaises(share.ShareError):
+            share._check_quota(buddy, data)  # 150 >= 100 -> blocked
+        data = {"quota_tokens": 1000}
+        share._check_quota(buddy, data)  # 150 < 1000 -> ok
+
+    def test_settings_auto_memory_roundtrip(self):
+        r = self.client.put("/api/settings", json={"auto_memory": False})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["auto_memory"])
+        r = self.client.put("/api/settings", json={"auto_memory": True})
+        self.assertTrue(r.json()["auto_memory"])
+
+
+if __name__ == "__main__":
+    unittest.main()
