@@ -660,13 +660,10 @@ button,a,input,textarea,select { -webkit-tap-highlight-color:transparent; }
 .reasoning-selection { position:absolute; top:4px; bottom:4px; left:4px; width:calc((100% - 8px)/4); border-radius:10px; background:var(--panel); box-shadow:0 0 0 1px var(--border),0 2px 4px rgba(0,0,0,.08); transform:translateX(calc(var(--effort-index,0)*100%)); transition:transform .16s ease; }
 .effort-bars { display:flex; align-items:flex-end; justify-content:center; gap:3px; height:17px; }
 .effort-bars i { width:3px; border-radius:2px; background:var(--border); }.effort-bars .lit { background:currentColor; }
-.reasoning-menu #reasoningSlider { position:absolute; inset:4px; appearance:none; width:calc(100% - 8px); height:calc(100% - 8px); min-height:0; margin:0; padding:0; opacity:0; cursor:pointer; }
-.reasoning-menu #reasoningSlider::-webkit-slider-thumb { -webkit-appearance:none; width:1px; height:1px; }
-.reasoning-menu #reasoningSlider::-moz-range-thumb { width:1px; height:1px; border:0; }
-.reasoning-rail:has(#reasoningSlider:focus-visible) { outline:2px solid var(--link); outline-offset:3px; }
-
-
-.reasoning-menu #reasoningSlider { touch-action:none; }
+.reasoning-menu .reasoning-slider { position:absolute; inset:4px; appearance:none; width:calc(100% - 8px); height:calc(100% - 8px); min-height:0; margin:0; padding:0; opacity:0; cursor:pointer; touch-action:none; }
+.reasoning-menu .reasoning-slider::-webkit-slider-thumb { -webkit-appearance:none; width:1px; height:1px; }
+.reasoning-menu .reasoning-slider::-moz-range-thumb { width:1px; height:1px; border:0; }
+.reasoning-rail:has(.reasoning-slider:focus-visible) { outline:2px solid var(--link); outline-offset:3px; }
 
 .usage-page .usage-cards > div { background:var(--bg); }
 .usage-page .usage-cards strong { line-height:1.25; }
@@ -889,7 +886,8 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   .cs-composer .comp-row { gap: 6px; padding: 6px 8px 8px; }
   .cs-composer .comp-row > .toggle[data-o="web"] { padding: 6px 9px; }
   .cs-composer .comp-row > .toggle[data-o="web"] .lbl { display: none; }
-  .cs-composer .comp-row > .form-model-select { flex: 1 1 70px; min-width: 0; font-size: 16px; padding: 6px 8px; }
+  .cs-composer .comp-row > .model-selector { flex: 1 1 70px; min-width: 0; font-size: 13px; padding: 6px 8px; }
+  .cs-composer .comp-row > .model-selector > span { max-width: none; }
   .cs-composer .comp-row > .mode-pick { flex: 1 1 90px; min-width: 0; gap: 4px; }
   .cs-composer .comp-row > .mode-pick select { width: 100%; min-width: 0; padding: 6px 8px; }
   .cs-composer .comp-row > .grow, .cs-composer .comp-row > #csHint:empty { display: none; }

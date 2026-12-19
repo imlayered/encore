@@ -1249,30 +1249,127 @@ function pickerConnections() {
   const seen = new Set();
   return S.connections.filter(c => { const k = poolKey(c); if (seen.has(k)) return false; seen.add(k); return true; });
 }
-function renderModelMenu() {
+// Menu content for a model picker, given the current selection {connectionId, model} (connectionId null = the local model).
+function modelMenuContent(sel) {
   const option = (connection, model, label, selected, note = "", tip = "") => `<button ${connection === "local" ? 'id="defaultModelOption"' : ""} data-connection="${connection}" ${model ? `data-model="${esc(model)}"` : ""} role="menuitemradio" aria-checked="${selected}" title="${esc(tip || label + (note ? " · " + note : ""))}"><span>${esc(label)}</span>${note ? `<small class="faint">${esc(note)}</small>` : ""}${selected ? icon("check") : ""}</button>`;
-  const active = currentModel();
+  const active = sel.model;
   const shown = pickerConnections();
-  const selectedKey = selectedConnection() && poolKey(selectedConnection());
-  $("modelSelectMenu").innerHTML = (localAvailable() ? option("local", null, "Qwen4-35B-A3B", S.connectionId === null) : "") + shown.map(c => {
+  const picked = sel.connectionId != null ? S.connections.find(c => c.id === sel.connectionId) : null;
+  const selectedKey = picked ? poolKey(picked) : null;
+  return (localAvailable() ? option("local", null, "Qwen4-35B-A3B", sel.connectionId === null) : "") + shown.map(c => {
     // A pooled pick shows under its pool's entry, whichever member was saved.
-    const connection = selectedKey && poolKey(c) === selectedKey ? selectedConnection() : c;
+    const connection = selectedKey && poolKey(c) === selectedKey ? picked : c;
     const members = poolMembers(connection);
     const states = members.map(m => S.connectionModels[m.id]?.status);
-    const models = modelsFor(connection, connection.id === S.connectionId ? active : null);
+    const models = modelsFor(connection, connection.id === sel.connectionId ? active : null);
     const note = !models.length && states.includes("loading") ? "Loading models…" : states.every(x => x === "error") ? "Couldn't list models" : states.every(x => x === "ok") && !models.length ? "No models found" : "";
     const st = S.connStatus[connection.id];
     const servers = members.length > 1 ? `${members.length} servers` : "";
     return `<div class="model-menu-group" role="presentation">${st ? `<span class="conn-dot ${esc(st.status)}" title="${esc(connStatusText(st))}"></span>` : ""}${esc(poolLabel(connection))}${[servers, note || (st && st.status !== "ready" ? connStatusText(st) : "")].filter(Boolean).map(t => ` <small>· ${esc(t)}</small>`).join("")}</div>` +
       models.map(model => { const n = members.length > 1 ? serversWith(connection, model) : 0;
-        return option(connection.id, model, model, connection.id === S.connectionId && model === active, n ? `on ${n} of ${members.length}` : "", n ? poolModelTip(connection, model) : ""); }).join("");
+        return option(connection.id, model, model, connection.id === sel.connectionId && model === active, n ? `on ${n} of ${members.length}` : "", n ? poolModelTip(connection, model) : ""); }).join("");
   }).join("");
-  const connection = selectedConnection();
-  const label = connection ? active || "Choose model" : S.connectionId ? "Unavailable" : localAvailable() ? "Qwen4" : "Choose model";
-  $("modelSelector").querySelector("span").textContent = label;
-  $("modelSelector").title = connection ? `${label} · ${poolLabel(connection)}` : "Choose model";
-  $("modelSelector").dataset.status = (connection && S.connStatus[connection.id]?.status) || "";
-  $("modelSelector").setAttribute("aria-label", connection ? `Choose model: ${label}` : "Choose model");
+}
+function modelPickerLabel(sel) {
+  const connection = sel.connectionId != null ? S.connections.find(c => c.id === sel.connectionId) : null;
+  return connection ? sel.model || "Choose model" : sel.connectionId ? "Unavailable" : localAvailable() ? "Qwen4" : "Choose model";
+}
+function updateModelAnchor(anchor, sel) {
+  const label = modelPickerLabel(sel);
+  const connection = sel.connectionId != null ? S.connections.find(c => c.id === sel.connectionId) : null;
+  anchor.querySelector("span").textContent = label;
+  anchor.title = connection ? `${label} · ${poolLabel(connection)}` : "Choose model";
+  anchor.dataset.status = (connection && S.connStatus[connection.id]?.status) || "";
+  anchor.setAttribute("aria-label", connection ? `Choose model: ${label}` : "Choose model");
+}
+function renderModelMenuFor(menu, sel, anchor) {
+  menu.innerHTML = modelMenuContent(sel);
+  updateModelAnchor(anchor, sel);
+}
+function renderModelMenu() {
+  renderModelMenuFor($("modelSelectMenu"), { connectionId: S.connectionId, model: currentModel() }, $("modelSelector"));
+}
+
+// A model picker: a button that opens a popover menu listing connections and models. Shared by the chat
+// composer and the coding-agent composer; `getSel`/`setSel` read and write the picker's selection.
+function wireModelPicker(anchorId, menuId, getSel, setSel) {
+  const anchor = $(anchorId), menu = $(menuId);
+  if (!anchor || !menu) return;
+  anchor.onclick = () => {
+    const bounds = anchor.getBoundingClientRect();
+    menu.style.left = Math.max(10, Math.min(bounds.right - 250, innerWidth - 260)) + "px";
+    menu.style.bottom = Math.max(10, innerHeight - bounds.top + 10) + "px";
+    menu.togglePopover();
+    if (menu.matches(":popover-open")) {
+      renderModelMenuFor(menu, getSel(), anchor);
+      ensureConnectionModels().then(() => { if (menu.matches(":popover-open")) renderModelMenuFor(menu, getSel(), anchor); });
+    }
+  };
+  menu.addEventListener("toggle", e => anchor.setAttribute("aria-expanded", String(e.newState === "open")));
+  menu.onclick = e => {
+    const button = e.target.closest("[data-connection]"); if (!button) return;
+    setSel(button.dataset.connection === "local" ? null : Number(button.dataset.connection), button.dataset.model || null);
+    menu.hidePopover();
+  };
+  menu.addEventListener("keydown", e => e.stopPropagation());
+}
+// The reasoning slider rail, shared by every reasoning picker.
+function reasoningRailHtml() {
+  return `<div class="reasoning-selection" aria-hidden="true"></div>
+    <div class="reasoning-options" aria-hidden="true">
+      <span class="reasoning-option" data-effort="0">${icon("power")}<span>Off</span></span>
+      <span class="reasoning-option" data-effort="1"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="" style="height:9px"></i><i class="" style="height:12px"></i><i class="" style="height:15px"></i></span><span>Low</span></span>
+      <span class="reasoning-option" data-effort="2"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="lit" style="height:9px"></i><i class="lit" style="height:12px"></i><i class="" style="height:15px"></i></span><span>High</span></span>
+      <span class="reasoning-option" data-effort="3"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="lit" style="height:9px"></i><i class="lit" style="height:12px"></i><i class="lit" style="height:15px"></i></span><span>Extra High</span></span>
+    </div>
+    <input class="reasoning-slider" type="range" min="0" max="3" step="1" value="0" aria-label="Reasoning level" aria-valuetext="Off">`;
+}
+function reasoningMenuHtml(menuId) {
+  return `<div id="${menuId}" class="reasoning-menu" popover="auto">
+    <div class="reasoning-header"><span>${icon("bulb")}Reasoning</span><button class="icon-btn" data-close-reasoning aria-label="Close reasoning">${icon("x")}</button></div>
+    <div class="reasoning-rail">${reasoningRailHtml()}</div>
+  </div>`;
+}
+function modelMenuPopover(menuId) {
+  return `<div id="${menuId}" class="composer-menu model-select-menu" popover="auto" role="menu" aria-label="Model"></div>`;
+}
+// A reasoning picker: a toggle button that opens a popover with the effort slider. `setLevel` writes the level.
+function wireReasoningPicker(anchorId, menuId, setLevel) {
+  const anchor = $(anchorId), menu = $(menuId);
+  if (!anchor || !menu) return;
+  const slider = menu.querySelector(".reasoning-slider");
+  anchor.onclick = () => {
+    const bounds = anchor.getBoundingClientRect();
+    menu.style.left = Math.max(10, Math.min(bounds.right - 280, innerWidth - 290)) + "px";
+    menu.style.bottom = Math.max(10, innerHeight - bounds.top + 10) + "px";
+    menu.togglePopover();
+  };
+  menu.addEventListener("toggle", e => anchor.setAttribute("aria-expanded", String(e.newState === "open")));
+  menu.addEventListener("keydown", e => e.stopPropagation());
+  const selectAt = clientX => {
+    const bounds = slider.getBoundingClientRect();
+    setLevel(REASONING_LEVELS[Math.max(0, Math.min(3, Math.floor((clientX - bounds.left) / bounds.width * 4)))]);
+  };
+  slider.addEventListener("pointerdown", e => { if (e.button !== 0) return; e.preventDefault(); slider.focus(); slider.setPointerCapture(e.pointerId); selectAt(e.clientX); });
+  slider.addEventListener("pointermove", e => { if (slider.hasPointerCapture(e.pointerId)) selectAt(e.clientX); });
+  slider.addEventListener("pointerup", e => { if (slider.hasPointerCapture(e.pointerId)) slider.releasePointerCapture(e.pointerId); });
+  menu.querySelector("[data-close-reasoning]").onclick = () => { menu.hidePopover(); anchor.focus(); };
+}
+// Paint a reasoning picker's toggle label and slider for the current level.
+function renderReasoningPicker(anchorId, menuId, level, supportsReasoning) {
+  const anchor = $(anchorId), menu = $(menuId);
+  if (!anchor || !menu) return;
+  const slider = menu.querySelector(".reasoning-slider"), rail = menu.querySelector(".reasoning-rail");
+  const index = REASONING_LEVELS.indexOf(level);
+  slider.value = index;
+  slider.setAttribute("aria-valuetext", REASONING_NAMES[index]);
+  rail.style.setProperty("--effort-index", index);
+  menu.querySelectorAll("[data-effort]").forEach((o, i) => o.classList.toggle("selected", i === index));
+  anchor.querySelector("span").textContent = supportsReasoning && level !== "off" ? REASONING_NAMES[index] : "Think";
+  anchor.classList.toggle("on", supportsReasoning && level !== "off");
+  anchor.title = supportsReasoning ? `Reasoning: ${REASONING_NAMES[index]}` : "The server decides how much this model thinks. To choose here, set Reasoning controls to Automatic in Settings → Models.";
+  anchor.disabled = !supportsReasoning;
+  slider.disabled = !supportsReasoning;
 }
 function selectConnection(id, model = null) {
   if (S.controller) return;
@@ -3130,12 +3227,11 @@ async function copyText(text) {
 }
 
 // ---------------------------------------------------------------- new session
-function codeOptionsHtml(o) {
+function codeOptionsHtml(o, prefix = "cs") {
   return `<button type="button" class="toggle ${o.web ? "on" : ""}" data-o="web" title="Let the agent search the web and read docs" aria-label="Web">${icon("globe")}<span class="lbl">Web</span></button>
     <button type="button" class="toggle ${o.mcp ? "on" : ""}" data-o="mcp" title="Let the agent use your connected apps (MCP servers)" aria-label="Apps">${icon("plug")}<span class="lbl">Apps</span></button>
-    <select class="field form-model-select" data-model-connection aria-label="Model">${modelSelectOptions(o)}</select>
-    <label class="mode-pick" title="Thinking">${icon("bulb")}<select class="field" data-reasoning-select aria-label="Thinking">${REASONING_LEVELS.map((level, i) =>
-      `<option value="${level}" ${level === (o.reasoning_level || "off") ? "selected" : ""}>${REASONING_NAMES[i]}</option>`).join("")}</select></label>`;
+    <button type="button" class="model-selector" id="${prefix}ModelSelector" title="Choose model" aria-label="Choose model" aria-haspopup="menu" aria-expanded="false" aria-controls="${prefix}ModelMenu"><span>Choose model</span>${icon("chev")}</button>
+    <button type="button" class="toggle" id="${prefix}ThinkToggle" title="Reasoning level" aria-haspopup="true" aria-expanded="false" aria-controls="${prefix}ReasoningMenu">${icon("bulb")}<span>Think</span></button>`;
 }
 // The thinking level a new coding session starts with: the last one picked here, else the chat default.
 function codeReasoningDefault() {
@@ -3158,13 +3254,20 @@ function openNewSession(d) {
   el.innerHTML = `<div class="form-grid">
     <div><label for="nsCwd">Working folder</label><div class="cmd-row"><input class="field mono" id="nsCwd" value="${esc(cwd)}" spellcheck="false" autocomplete="off"><button class="btn ghost sm" id="nsBrowse" type="button">${icon("folder")} Browse</button></div><div id="nsBrowser"></div></div>
     <div><label for="nsPrompt">Task</label><textarea class="field" id="nsPrompt" rows="4" placeholder="e.g. Add a --json flag to the CLI, update the README, and make sure the tests pass."></textarea></div>
-    <div class="comp-row wrap"><label class="mode-pick">${icon("term")}<select class="field" id="nsMode" aria-label="Permissions">${modeOptions(mode)}</select></label>${codeOptionsHtml(o)}
+    <div class="comp-row wrap"><label class="mode-pick">${icon("term")}<select class="field" id="nsMode" aria-label="Permissions">${modeOptions(mode)}</select></label>${codeOptionsHtml(o, "ns")}
       <button class="btn sm" id="nsStart" style="margin-left:auto">${icon("play")} Start</button></div>
     <div class="meta" id="nsModeHint">${esc(modeHint(mode))}</div>
-    <div class="err" id="nsErr"></div></div>`;
+    <div class="err" id="nsErr"></div></div>
+    ${modelMenuPopover("nsModelMenu")}
+    ${reasoningMenuHtml("nsReasoningMenu")}`;
   S.newSession = { id: d.id, el };
   renderDevices();
   wireToggles(el, o);
+  wireModelPicker("nsModelSelector", "nsModelMenu",
+    () => ({ connectionId: o.connection_id, model: o.model }),
+    (cid, model) => { o.connection_id = cid; o.model = model; paintCodePickers(o, "ns"); });
+  wireReasoningPicker("nsThinkToggle", "nsReasoningMenu", level => { o.reasoning_level = level; paintCodePickers(o, "ns"); });
+  paintCodePickers(o, "ns");
   $("nsMode").onchange = () => { mode = $("nsMode").value; $("nsModeHint").textContent = modeHint(mode); };
   $("nsBrowse").onclick = () => browseFolder(d, $("nsCwd").value);
   $("nsPrompt").focus();
@@ -3213,7 +3316,9 @@ async function showCodeSession(id) {
       <div class="cs-plan" id="csPlan" hidden></div>
       <textarea id="csInput" rows="1" placeholder="Reply, or give the agent a follow-up task"></textarea>
       <div class="comp-row wrap" id="csOptions"></div>
-    </div>`;
+    </div>
+    ${modelMenuPopover("csModelMenu")}
+    ${reasoningMenuHtml("csReasoningMenu")}`;
   const es = S.codeES = new EventSource(`/api/code/sessions/${encodeURIComponent(id)}/events`);
   es.onmessage = e => { if (S.codeES === es) codeEvent(JSON.parse(e.data)); };
   es.onerror = async () => {
@@ -3295,14 +3400,35 @@ function renderCodeHeader() {
   });
 }
 
+// Whether the session's connection lets the user pick a thinking level (false = the server decides).
+function codeSupportsReasoning(o) {
+  const connection = o.connection_id != null ? S.connections.find(c => c.id === o.connection_id) : null;
+  return !connection || connection.thinking !== false;
+}
+// Paint a coding composer's model and thinking pickers from the current options.
+function paintCodePickers(o, prefix = "cs") {
+  const anchor = $(prefix + "ModelSelector");
+  if (!anchor) return;
+  updateModelAnchor(anchor, { connectionId: o.connection_id, model: o.model });
+  renderReasoningPicker(prefix + "ThinkToggle", prefix + "ReasoningMenu", o.reasoning_level || "off", codeSupportsReasoning(o));
+}
+function refreshCodePickers() {
+  const c = S.code;
+  if (c?.o) paintCodePickers(c.o, "cs");
+}
+
 function renderCodeComposer(rebuild = false) {
   const c = S.code, s = c.session;
   const wrap = $("csComposer"); wrap.hidden = false;
   const busy = s.status === "running" || s.status === "waiting";
   if (rebuild || !c.o) {
     c.o = { connection_id: s.options.connection_id ?? null, model: s.options.model ?? null, reasoning_level: s.options.reasoning_level || "off", web: !!s.options.web, mcp: !!s.options.mcp };
-    $("csOptions").innerHTML = `${codeOptionsHtml(c.o)}<span class="grow"></span><span class="meta" id="csHint"></span><button class="btn sm" id="csSend"></button>`;
+    $("csOptions").innerHTML = `${codeOptionsHtml(c.o, "cs")}<span class="grow"></span><span class="meta" id="csHint"></span><button class="btn sm" id="csSend"></button>`;
     wireToggles($("csOptions"), c.o);
+    wireModelPicker("csModelSelector", "csModelMenu",
+      () => ({ connectionId: c.o.connection_id, model: c.o.model }),
+      (cid, model) => { c.o.connection_id = cid; c.o.model = model; refreshCodePickers(); });
+    wireReasoningPicker("csThinkToggle", "csReasoningMenu", level => { c.o.reasoning_level = level; refreshCodePickers(); });
     const input = $("csInput");
     input.oninput = () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 260) + "px"; renderCodeComposer(); };
     input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("csSend").disabled && !busyNow()) $("csSend").click(); } };
@@ -3316,6 +3442,7 @@ function renderCodeComposer(rebuild = false) {
       btn.disabled = false; renderCodeComposer();
     };
   }
+  refreshCodePickers();
   const btn = $("csSend");
   btn.innerHTML = busy ? `${icon("stop")} Stop` : `${icon("up")} Send`;
   btn.className = busy ? "btn danger sm" : "btn sm";
