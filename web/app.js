@@ -3227,11 +3227,18 @@ async function copyText(text) {
 }
 
 // ---------------------------------------------------------------- new session
-function codeOptionsHtml(o, prefix = "cs") {
+// The web / apps toggles, matching the chat composer's pill buttons.
+function codeOptionsHtml(o) {
   return `<button type="button" class="toggle ${o.web ? "on" : ""}" data-o="web" title="Let the agent search the web and read docs" aria-label="Web">${icon("globe")}<span class="lbl">Web</span></button>
-    <button type="button" class="toggle ${o.mcp ? "on" : ""}" data-o="mcp" title="Let the agent use your connected apps (MCP servers)" aria-label="Apps">${icon("plug")}<span class="lbl">Apps</span></button>
-    <button type="button" class="model-selector" id="${prefix}ModelSelector" title="Choose model" aria-label="Choose model" aria-haspopup="menu" aria-expanded="false" aria-controls="${prefix}ModelMenu"><span>Choose model</span>${icon("chev")}</button>
-    <button type="button" class="toggle" id="${prefix}ThinkToggle" title="Reasoning level" aria-haspopup="true" aria-expanded="false" aria-controls="${prefix}ReasoningMenu">${icon("bulb")}<span>Think</span></button>`;
+    <button type="button" class="toggle ${o.mcp ? "on" : ""}" data-o="mcp" title="Let the agent use your connected apps (MCP servers)" aria-label="Apps">${icon("plug")}<span class="lbl">Apps</span></button>`;
+}
+// The thinking toggle, same style as the chat's; sits on the right next to send.
+function codeThinkToggleHtml(prefix) {
+  return `<button type="button" class="toggle" id="${prefix}ThinkToggle" title="Reasoning level" aria-haspopup="true" aria-expanded="false" aria-controls="${prefix}ReasoningMenu">${icon("bulb")}<span>Think</span></button>`;
+}
+// The model picker button, same style as the chat's; placed in the input row next to the textarea.
+function codeModelSelectorHtml(prefix) {
+  return `<button type="button" class="model-selector" id="${prefix}ModelSelector" title="Choose model" aria-label="Choose model" aria-haspopup="menu" aria-expanded="false" aria-controls="${prefix}ModelMenu"><span>Choose model</span>${icon("chev")}</button>`;
 }
 // The thinking level a new coding session starts with: the last one picked here, else the chat default.
 function codeReasoningDefault() {
@@ -3254,7 +3261,7 @@ function openNewSession(d) {
   el.innerHTML = `<div class="form-grid">
     <div><label for="nsCwd">Working folder</label><div class="cmd-row"><input class="field mono" id="nsCwd" value="${esc(cwd)}" spellcheck="false" autocomplete="off"><button class="btn ghost sm" id="nsBrowse" type="button">${icon("folder")} Browse</button></div><div id="nsBrowser"></div></div>
     <div><label for="nsPrompt">Task</label><textarea class="field" id="nsPrompt" rows="4" placeholder="e.g. Add a --json flag to the CLI, update the README, and make sure the tests pass."></textarea></div>
-    <div class="comp-row wrap"><label class="mode-pick">${icon("term")}<select class="field" id="nsMode" aria-label="Permissions">${modeOptions(mode)}</select></label>${codeOptionsHtml(o, "ns")}
+    <div class="comp-row wrap"><label class="mode-pick">${icon("term")}<select class="field" id="nsMode" aria-label="Permissions">${modeOptions(mode)}</select></label>${codeOptionsHtml(o)}${codeModelSelectorHtml("ns")}${codeThinkToggleHtml("ns")}
       <button class="btn sm" id="nsStart" style="margin-left:auto">${icon("play")} Start</button></div>
     <div class="meta" id="nsModeHint">${esc(modeHint(mode))}</div>
     <div class="err" id="nsErr"></div></div>
@@ -3314,8 +3321,11 @@ async function showCodeSession(id) {
     <div id="csBody" class="cs-body"><div class="empty-note"><span class="spin"></span></div></div>
     <div class="cs-composer" id="csComposer" hidden>
       <div class="cs-plan" id="csPlan" hidden></div>
-      <textarea id="csInput" rows="1" placeholder="Reply, or give the agent a follow-up task"></textarea>
-      <div class="comp-row wrap" id="csOptions"></div>
+      <div class="composer-input-row">
+        <textarea id="csInput" rows="1" placeholder="Reply, or give the agent a follow-up task"></textarea>
+        ${codeModelSelectorHtml("cs")}
+      </div>
+      <div class="comp-row" id="csOptions"></div>
     </div>
     ${modelMenuPopover("csModelMenu")}
     ${reasoningMenuHtml("csReasoningMenu")}`;
@@ -3423,7 +3433,7 @@ function renderCodeComposer(rebuild = false) {
   const busy = s.status === "running" || s.status === "waiting";
   if (rebuild || !c.o) {
     c.o = { connection_id: s.options.connection_id ?? null, model: s.options.model ?? null, reasoning_level: s.options.reasoning_level || "off", web: !!s.options.web, mcp: !!s.options.mcp };
-    $("csOptions").innerHTML = `${codeOptionsHtml(c.o, "cs")}<span class="grow"></span><span class="meta" id="csHint"></span><button class="btn sm" id="csSend"></button>`;
+    $("csOptions").innerHTML = `${codeOptionsHtml(c.o)}<span class="meta" id="csHint"></span><div class="composer-spacer"></div>${codeThinkToggleHtml("cs")}<button class="send" id="csSend" title="Send"></button>`;
     wireToggles($("csOptions"), c.o);
     wireModelPicker("csModelSelector", "csModelMenu",
       () => ({ connectionId: c.o.connection_id, model: c.o.model }),
@@ -3444,8 +3454,8 @@ function renderCodeComposer(rebuild = false) {
   }
   refreshCodePickers();
   const btn = $("csSend");
-  btn.innerHTML = busy ? `${icon("stop")} Stop` : `${icon("up")} Send`;
-  btn.className = busy ? "btn danger sm" : "btn sm";
+  btn.innerHTML = busy ? '<span class="stopsq"></span>' : icon("up");
+  btn.title = busy ? "Stop" : "Send";
   btn.disabled = !busy && !$("csInput").value.trim();
   const d = s.device;
   $("csHint").textContent = !d ? "This session's device was removed" : !d.online ? `${d.name} is offline` : busy ? (s.status === "waiting" ? (waitingQuestion() ? "Waiting for your answer" : "Waiting for your approval") : "Working…") : "";

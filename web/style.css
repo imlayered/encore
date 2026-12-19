@@ -860,10 +860,10 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .approve-bar strong { font-weight: 500; }
 .approve-bar .field { flex: 1; min-width: 160px; padding: 6px 10px; border-radius: 10px; font-size: 13.5px; }
 .cs-composer { position: sticky; bottom: 0; background: var(--bg); padding: 8px 0 16px; margin-top: 8px; }
-.cs-composer textarea { width: 100%; resize: none; border: 1px solid var(--border); border-radius: 18px 18px 0 0; border-bottom: 0; background: var(--panel);
-  padding: 14px 16px 8px; outline: 0; max-height: 260px; display: block; font-size: 15px; }
+/* Input row: textarea + model picker, styled as the top half of the chat composer's panel. */
+.cs-composer .composer-input-row { background: var(--panel); border: 1px solid var(--border); border-radius: 18px 18px 0 0; border-bottom: 0; padding: 14px 16px 8px; align-items: flex-start; }
+.cs-composer .composer-input-row textarea { border: 0; background: transparent; padding: 0; border-radius: 0; max-height: 260px; font-size: 15px; }
 .cs-composer .comp-row { background: var(--panel); border: 1px solid var(--border); border-top: 0; border-radius: 0 0 18px 18px; padding: 6px 10px 10px; }
-.cs-composer .grow { flex: 1; }
 .cs-composer .btn svg.i { width: 15px; height: 15px; }
 @media(max-width:600px) {
   /* Device card: details take the whole first line next to the icon; the buttons wrap underneath.
@@ -883,16 +883,13 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   .cs-title { font-size: 19px; margin-top: 10px; }
   /* Composer: controls share rows instead of one per line. */
   .cs-composer { padding-bottom: 10px; }
+  .cs-composer .composer-input-row { padding: 10px 12px 6px; }
+  .cs-composer .composer-input-row .model-selector { min-height: 38px; padding: 6px 8px; }
   .cs-composer .comp-row { gap: 6px; padding: 6px 8px 8px; }
   .cs-composer .comp-row > .toggle[data-o="web"] { padding: 6px 9px; }
   .cs-composer .comp-row > .toggle[data-o="web"] .lbl { display: none; }
-  .cs-composer .comp-row > .model-selector { flex: 1 1 70px; min-width: 0; font-size: 13px; padding: 6px 8px; }
-  .cs-composer .comp-row > .model-selector > span { max-width: none; }
-  .cs-composer .comp-row > .mode-pick { flex: 1 1 90px; min-width: 0; gap: 4px; }
-  .cs-composer .comp-row > .mode-pick select { width: 100%; min-width: 0; padding: 6px 8px; }
-  .cs-composer .comp-row > .grow, .cs-composer .comp-row > #csHint:empty { display: none; }
-  .cs-composer .comp-row > #csHint { order: 8; flex: 1 1 auto; min-width: 0; font-size: 12.5px; }
-  .cs-composer .comp-row > #csSend { order: 9; margin-left: auto; }
+  .cs-composer .comp-row > #csHint:empty { display: none; }
+  .cs-composer .comp-row > #csHint { flex: 0 1 auto; min-width: 0; font-size: 12.5px; }
   /* iOS zooms the whole page into any text field or dropdown under 16px, and stays zoomed. */
   .cs-composer textarea, .mode-pick .field, .approve-bar .field, .new-session .field { font-size: 16px; }
   .approve-bar .field { flex: 1 1 100%; order: 1; }
