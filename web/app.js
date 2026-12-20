@@ -1233,7 +1233,10 @@ S.connStatus = {}; S.connPolicy = { admins_only: false, can_add: true };
 async function loadConnStatus() {
   if (!S.connections.length) return;
   try { S.connStatus = await api("/api/model-connections/status"); } catch { return; }
-  paintConnStatus();
+  // A failed reply marks the connection unavailable until its server answers the status check again.
+  const live = S.connStatus[S.connectionId];
+  if (S.apiFailed && live && live.status !== "offline" && live.status !== "unknown" && !S.controller) S.apiFailed = false;
+  paintConnStatus(); updateStatus();
 }
 const STATUS_LABEL = { ready: "Ready", busy: "Busy", offline: "Offline", unknown: "Checking" };
 function connStatusText(st) {
@@ -1517,7 +1520,7 @@ function setGenerationPhase(phase) {
 function updateStatus() {
   const control = S.health.model_control;
   const remote = S.connectionId !== null;
-  const st = $("status"), unavailable = remote ? S.apiFailed || !selectedConnection() : control?.state !== "loading" && (control?.desired_loaded === false || control?.state === "error" || S.health.model === "offline");
+  const st = $("status"), unavailable = remote ? S.apiFailed || !selectedConnection() || S.connStatus[S.connectionId]?.status === "offline" : control?.state !== "loading" && (control?.desired_loaded === false || control?.state === "error" || S.health.model === "offline");
   const busy = remote ? !!S.controller : !!S.controller || S.health.busy || S.health.active_tasks > 0 || S.health.model !== "ready";
   st.className = "status " + (unavailable ? "bad" : busy ? "wait" : "ok");
   const label = unavailable ? "Unavailable" : busy ? "Busy" : "Ready";
