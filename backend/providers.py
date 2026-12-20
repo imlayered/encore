@@ -3,6 +3,7 @@ import asyncio
 import copy
 import ipaddress
 import json
+import logging
 import os
 import re
 import time
@@ -198,6 +199,43 @@ def system_connection(user_id, fallback_connection_id):
     if fallback_connection_id is None:
         return None
     return get(fallback_connection_id, user_id, background_model(fallback_connection_id, user_id))
+
+
+def system_connections(user_id, fallback_connection_id):
+    """The models to try for a background job, in order: the System model setting, then the user's default model,
+    then the chat's own connection. A failure on one moves on to the next. [None] means the built-in model."""
+    row = db.one("SELECT data FROM user_settings WHERE user_id=?", user_id)
+    data = row["data"] if row else {}
+    out, seen = [], set()
+
+    def add(cid, model):
+        if cid is None or (cid, model or None) in seen:
+            return
+        try:
+            connection = get(cid, user_id, model or background_model(cid, user_id))
+        except ValueError:
+            return     # removed, or no model chosen
+        seen.add((cid, model or None))
+        out.append(connection)
+    if data.get("system_model"):
+        add(data.get("system_connection_id"), data.get("system_model"))
+    if data.get("default_model"):
+        add(data.get("default_connection_id"), data.get("default_model"))
+    add(fallback_connection_id, None)
+    return out or [None]
+
+
+async def with_fallback(user_id, fallback_connection_id, job, what="background job"):
+    """Runs `await job(connection)` on each of system_connections in turn until one works; raises the last error."""
+    error = None
+    for connection in system_connections(user_id, fallback_connection_id):
+        try:
+            return await job(connection)
+        except Exception as exc:  # noqa: BLE001 - try the next model
+            error = exc
+            name = connection["model"] if connection else "the built-in model"
+            logging.warning("%s failed on %s (%s); trying the next model", what, name, exc)
+    raise error
 
 
 def helper_connection(user_id):
