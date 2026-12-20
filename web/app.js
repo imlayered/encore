@@ -506,8 +506,9 @@ function fillContextMenu(ctx) {
   const bar = parts.map(p => `<i class="ctx-${esc(p.key)}" style="width:${share(p.tokens).toFixed(2)}%" title="${esc(labels[p.key] || p.key)}"></i>`).join("");
   const rows = parts.map(p => `<span class="ctx-dot ctx-${esc(p.key)}"></span><span class="lbl">${esc(labels[p.key] || p.key)}</span><span class="num">${ctxNum(p.tokens)}</span><span class="pct">${pctText(p.tokens)}</span>`).join("")
     + (free != null ? `<span class="ctx-dot ctx-free"></span><span class="lbl free">Free space</span><span class="num">${ctxNum(free)}</span><span class="pct">${pctText(free)}</span>` : "");
-  const sourceNote = ctx.source === "tokenizer" ? "Counted exactly by the model server's tokenizer before sending; the split is estimated from text length."
-    : ctx.source === "server" ? "Total as counted by the model server at the last request; the split is estimated from text length."
+  const split = ctx.split_exact ? "each part counted by its tokenizer too." : "the split is estimated from text length.";
+  const sourceNote = ctx.source === "tokenizer" ? `Counted exactly by the model server's tokenizer before sending; ${split}`
+    : ctx.source === "server" ? `Total as counted by the model server at the last request; ${split}`
     : "Estimated from text length; the model server didn't report a count.";
   const note = sourceNote
     + (ctx.limit ? "" : " The server didn't report its context size either.")
@@ -2114,7 +2115,7 @@ async function refreshCheckins() {
   const st = data.settings;
   const times = st.times.map(t => fmtClock(t)).join(", ");
   const days = st.days.length === 7 ? "every day" : st.days.length === 5 && st.days.every(d => d < 5) ? "on weekdays" : "on " + st.days.map(d => CI_DAYS[d]).join(", ");
-  $("ciSchedule").innerHTML = st.enabled ? `Checks in at ${esc(times)} ${esc(days)}${data.next_run ? ` · next ${esc(fmtTime(data.next_run))}` : ""}.`
+  $("ciSchedule").innerHTML = st.enabled ? `Runs at ${esc(times)} ${esc(days)}${data.next_run ? ` · next ${esc(fmtTime(data.next_run))}` : ""}.`
     : `The agent isn't on a schedule. <a href="#" id="ciTurnOn">Set one up</a> or run it now.`;
   if ($("ciTurnOn")) $("ciTurnOn").onclick = e => { e.preventDefault(); $("ciSettings").hidden = false; renderCheckinSettings(); };
   $("ciRun").disabled = data.running;
@@ -2130,7 +2131,7 @@ async function refreshCheckins() {
   const closed = data.closed.map(i => `<div class="ci-closed"><span>${esc(i.title)}</span><small>${i.status === "done" ? "done" : "dismissed"} ${esc(ago(i.updated))}</small><button class="btn ghost sm" data-ci-act="open" data-ci-id="${i.id}">Reopen</button></div>`).join("");
   const earlier = data.checkins.slice(1).filter(c => c.status !== "running").map(c => `<details class="ci-earlier"><summary>${esc(fmtTime(c.created))}${c.status === "error" ? " · failed" : ""}</summary>${c.status === "error" ? `<p class="err">${esc(c.error || "")}</p>` : `<div class="ci-summary content">${markdown(c.summary || "")}</div>`}</details>`).join("");
   $("ciBody").innerHTML = `${head}
-    <section class="reminder-section"><h2>Needs your attention</h2>${items || '<p class="sub">Nothing open. 🎉</p>'}</section>
+    <section class="reminder-section"><h2>Needs your attention</h2>${items || '<p class="sub">Nothing open.</p>'}</section>
     ${earlier ? `<section class="reminder-section"><h2>Earlier runs</h2>${earlier}</section>` : ""}
     ${closed ? `<section class="reminder-section"><details><summary class="ci-closed-head">Closed in the last 30 days (${data.closed.length})</summary>${closed}</details></section>` : ""}`;
   $("ciBody").querySelectorAll("[data-ci-act]").forEach(b => b.onclick = () => ciAct(b.dataset.ciAct, Number(b.dataset.ciId)));
@@ -2176,33 +2177,40 @@ async function renderCheckinSettings() {
   const panel = $("ciSettings"), st = S.checkins?.settings;
   if (!st) return;
   const devices = await api("/api/devices").catch(() => []);
-  const chk = (id, on, label, hint = "") => `<label class="ci-check"><input type="checkbox" id="${id}" ${on ? "checked" : ""}> ${label}${hint ? `<small>${hint}</small>` : ""}</label>`;
-  const calRow = (c, n) => `<div class="ci-cal" data-keep="${c.keep ?? ""}"><input class="field ci-cal-name" value="${esc(c.name)}" placeholder="Name" aria-label="Calendar name"><input class="field ci-cal-url" placeholder="${c.site ? `Saved link (${esc(c.site)}): paste a new one to replace it` : "https://… or webcal://… (.ics)"}" aria-label="Calendar link"><button class="icon-btn ci-cal-x" title="Remove" type="button">${icon("x")}</button></div>`;
   const mail = st.email || {};
+  // A row with a switch; a switch with data-reveal shows that block only while it's on.
+  const sw = (id, on, label, hint = "", reveal = "") => `<div class="ci-row"><div><span id="${id}L">${label}</span>${hint ? `<small>${hint}</small>` : ""}</div><button type="button" class="switch ${on ? "on" : ""}" id="${id}" role="switch" aria-checked="${!!on}" aria-labelledby="${id}L" ${reveal ? `data-reveal="${reveal}"` : ""}></button></div>`;
+  const more = (id, on, html) => `<div class="ci-more" id="${id}" ${on ? "" : "hidden"}>${html}</div>`;
+  const calRow = c => `<div class="ci-cal" data-keep="${c.keep ?? ""}"><input class="field ci-cal-name" value="${esc(c.name)}" placeholder="Name" aria-label="Calendar name"><input class="field ci-cal-url" placeholder="${c.site ? `Saved (${esc(c.site)}), paste to replace` : "iCal link (https:// or webcal://)"}" aria-label="Calendar link"><button class="icon-btn ci-cal-x" title="Remove" type="button">${icon("x")}</button></div>`;
   panel.innerHTML = `<div class="card ci-settings">
     <h3>When</h3>
-    ${chk("ciEnabled", st.enabled, "Run on a schedule")}
-    <div class="ci-grid"><label>Times<input class="field" id="ciTimes" value="${esc(st.times.join(", "))}" placeholder="09:00, 17:00"></label>
-      <div><span class="ci-label">Days</span><div class="ci-days">${CI_DAYS.map((d, n) => `<label><input type="checkbox" value="${n}" ${st.days.includes(n) ? "checked" : ""}>${d}</label>`).join("")}</div></div></div>
-    ${chk("ciNotify", st.notify, "Notify my phone & laptop when there's something new", S.checkins.notifications ? "" : "Turn on Phone & laptop notifications in Settings first")}
+    ${sw("ciEnabled", st.enabled, "Run on a schedule", "", "ciWhen")}
+    ${more("ciWhen", st.enabled, `<div class="ci-fields"><label>Times<input class="field" id="ciTimes" value="${esc(st.times.join(", "))}" placeholder="09:00, 17:00"></label></div>
+      <div class="seg ci-days">${CI_DAYS.map((d, n) => `<button type="button" data-day="${n}" class="${st.days.includes(n) ? "on" : ""}" aria-pressed="${st.days.includes(n)}">${d}</button>`).join("")}</div>`)}
+    ${sw("ciNotify", st.notify, "Notify me when there's something new", S.checkins.notifications ? "" : "Turn on phone & laptop notifications in Settings first")}
     <h3>What it looks at</h3>
-    <div class="ci-checks">${chk("ciChats", st.chats, "Recent chats")}${chk("ciCode", st.code, "Coding sessions")}${chk("ciTasks", st.tasks, "Tasks & reminders")}${chk("ciWeb", st.web, "Web search")}${chk("ciApps", st.apps, "Connected apps")}</div>
-    <h3>Files on a computer <small>read-only</small></h3>
-    <div class="ci-grid"><label>Computer<select class="field" id="ciDevice"><option value="">None</option>${devices.map(d => `<option value="${d.id}" ${d.id === st.device ? "selected" : ""}>${esc(d.name)}${d.online ? "" : " (offline)"}</option>`).join("")}</select></label>
-      <label>Folders, one per line<textarea class="field mono" id="ciFolders" rows="2" placeholder="${esc((devices.find(d => d.id === st.device)?.info?.roots || ["~/projects"])[0])}">${esc(st.folders.join("\n"))}</textarea></label></div>
-    <h3>Email <small>read-only, over IMAP</small></h3>
-    <div class="ci-grid"><label>Server<input class="field" id="ciMailHost" value="${esc(mail.host || "")}" placeholder="imap.gmail.com"></label>
-      <label>Port<input class="field" id="ciMailPort" type="number" value="${esc(mail.port || 993)}"></label>
+    ${sw("ciChats", st.chats, "Recent chats")}${sw("ciCode", st.code, "Coding sessions")}${sw("ciTasks", st.tasks, "Tasks & reminders")}${sw("ciWeb", st.web, "Web search")}${sw("ciApps", st.apps, "Connected apps")}
+    ${sw("ciFiles", !!st.device, "Files on a computer", "Read-only", "ciFilesMore")}
+    ${more("ciFilesMore", !!st.device, `<div class="ci-fields"><label>Computer<select class="field" id="ciDevice">${devices.map(d => `<option value="${d.id}" ${d.id === st.device ? "selected" : ""}>${esc(d.name)}${d.online ? "" : " (offline)"}</option>`).join("") || `<option value="">No computers paired</option>`}</select></label>
+      <label>Folders, one per line<textarea class="field mono" id="ciFolders" rows="2" placeholder="${esc((devices.find(d => d.id === st.device)?.info?.roots || ["~/projects"])[0])}">${esc(st.folders.join("\n"))}</textarea></label></div>`)}
+    ${sw("ciMail", !!st.email, "Email", "Read-only, over IMAP. Usually needs an app password.", "ciMailMore")}
+    ${more("ciMailMore", !!st.email, `<div class="ci-fields"><label>Server<input class="field" id="ciMailHost" value="${esc(mail.host || "")}" placeholder="imap.gmail.com"></label>
       <label>Username<input class="field" id="ciMailUser" value="${esc(mail.username || "")}" placeholder="you@example.com" autocomplete="off"></label>
-      <label>Password<input class="field" id="ciMailPass" type="password" autocomplete="new-password" placeholder="${mail.has_password ? "Saved: type to replace" : "An app password"}"></label>
-      <label>Folder<input class="field" id="ciMailFolder" value="${esc(mail.folder || "INBOX")}"></label></div>
-    <p class="sub">Gmail: imap.gmail.com, Outlook: outlook.office365.com, iCloud: imap.mail.me.com, Fastmail: imap.fastmail.com. Most need an app password from your account's security settings. encore opens the inbox read-only: nothing is marked read, and it can't send.</p>
-    <h3>Calendars</h3>
-    <div id="ciCals">${st.calendars.map((c, n) => calRow({ ...c, keep: n }, n)).join("")}</div>
-    <button class="btn ghost sm" id="ciAddCal" type="button">${icon("plus")} Add a calendar</button>
-    <p class="sub">Paste a calendar's secret iCal link: Google Calendar → Settings → your calendar → "Secret address in iCal format"; Outlook → Settings → Shared calendars → Publish; iCloud → share as public calendar.</p>
-    <div class="power-actions"><span id="ciMsg" class="sub" role="status"></span>${st.email || st.calendars.length ? `<button class="btn ghost sm" id="ciTest" type="button">Test email & calendars</button>` : ""}<button class="btn" id="ciSave">Save</button></div>
+      <label>Password<input class="field" id="ciMailPass" type="password" autocomplete="new-password" placeholder="${mail.has_password ? "Saved, type to replace" : "App password"}"></label></div>
+      <input type="hidden" id="ciMailPort" value="${esc(mail.port || 993)}"><input type="hidden" id="ciMailFolder" value="${esc(mail.folder || "INBOX")}">`)}
+    ${sw("ciCal", st.calendars.length > 0, "Calendars", "Paste each calendar's secret iCal link", "ciCalMore")}
+    ${more("ciCalMore", st.calendars.length > 0, `<div id="ciCals">${st.calendars.map((c, n) => calRow({ ...c, keep: n })).join("")}</div>
+      <button class="btn ghost sm" id="ciAddCal" type="button">${icon("plus")} Add a calendar</button>`)}
+    <div class="power-actions"><span id="ciMsg" class="sub" role="status"></span>${st.email || st.calendars.length ? `<button class="btn ghost sm" id="ciTest" type="button">Test</button>` : ""}<button class="btn" id="ciSave">Save</button></div>
   </div>`;
+  const on = id => $(id).classList.contains("on");
+  panel.querySelectorAll(".switch").forEach(b => b.onclick = () => {
+    const v = !b.classList.contains("on");
+    b.classList.toggle("on", v); b.setAttribute("aria-checked", v);
+    if (b.dataset.reveal) $(b.dataset.reveal).hidden = !v;
+    if (b.id === "ciCal" && v && !$("ciCals").children.length) $("ciAddCal").click();
+  });
+  panel.querySelectorAll(".ci-days button").forEach(b => b.onclick = () => { b.classList.toggle("on"); b.setAttribute("aria-pressed", b.classList.contains("on")); });
   const wireCal = row => { row.querySelector(".ci-cal-x").onclick = () => row.remove(); };
   panel.querySelectorAll(".ci-cal").forEach(wireCal);
   $("ciAddCal").onclick = () => { $("ciCals").insertAdjacentHTML("beforeend", calRow({ name: "Calendar" })); wireCal($("ciCals").lastElementChild); };
@@ -2217,18 +2225,18 @@ async function renderCheckinSettings() {
   $("ciSave").onclick = async () => {
     const host = $("ciMailHost").value.trim();
     const body = {
-      enabled: $("ciEnabled").checked, notify: $("ciNotify").checked,
+      enabled: on("ciEnabled"), notify: on("ciNotify"),
       times: $("ciTimes").value.split(/[,\s]+/).filter(Boolean).map(t => t.length === 4 ? "0" + t : t),
-      days: [...panel.querySelectorAll(".ci-days input:checked")].map(i => Number(i.value)),
-      chats: $("ciChats").checked, code: $("ciCode").checked, tasks: $("ciTasks").checked, web: $("ciWeb").checked, apps: $("ciApps").checked,
-      device: $("ciDevice").value ? Number($("ciDevice").value) : null,
+      days: [...panel.querySelectorAll(".ci-days button.on")].map(b => Number(b.dataset.day)),
+      chats: on("ciChats"), code: on("ciCode"), tasks: on("ciTasks"), web: on("ciWeb"), apps: on("ciApps"),
+      device: on("ciFiles") && $("ciDevice").value ? Number($("ciDevice").value) : null,
       folders: $("ciFolders").value.split("\n").map(f => f.trim()).filter(Boolean),
-      email: host ? { host, port: Number($("ciMailPort").value) || 993, username: $("ciMailUser").value.trim(), folder: $("ciMailFolder").value.trim() || "INBOX",
+      email: on("ciMail") && host ? { host, port: Number($("ciMailPort").value) || 993, username: $("ciMailUser").value.trim(), folder: $("ciMailFolder").value || "INBOX",
         ...($("ciMailPass").value ? { password: $("ciMailPass").value } : {}) } : null,
-      calendars: [...panel.querySelectorAll(".ci-cal")].map(r => {
+      calendars: on("ciCal") ? [...panel.querySelectorAll(".ci-cal")].map(r => {
         const url = r.querySelector(".ci-cal-url").value.trim(), keep = r.dataset.keep;
         return { name: r.querySelector(".ci-cal-name").value.trim() || "Calendar", ...(url ? { url } : keep !== "" ? { keep: Number(keep) } : {}) };
-      }).filter(c => c.url || c.keep !== undefined),
+      }).filter(c => c.url || c.keep !== undefined) : [],
     };
     $("ciSave").disabled = true; $("ciMsg").textContent = "";
     try {

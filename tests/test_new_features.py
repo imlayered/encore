@@ -41,6 +41,7 @@ class ExactContextTest(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         agent._no_exact.clear()
+        agent._count_via.clear()
 
     async def test_counts_tokens_from_apply_template_tokens_field(self):
         client = FakeClient({"http://localhost:8080/apply-template": (200, {"prompt": "x", "tokens": [1, 2, 3]})})
@@ -57,10 +58,39 @@ class ExactContextTest(unittest.IsolatedAsyncioTestCase):
         client = FakeClient({"http://localhost:8080/apply-template": (404, {})})
         self.assertIsNone(await agent.exact_prompt_tokens(client, self.LLAMA_CONN, self.MSGS))
         self.assertIn(("http://localhost:8080", "m"), agent._no_exact)
-        # remembered: a second call doesn't even hit the server
-        self.assertEqual(len(client.calls), 1)
+        # it tried both ways of counting (llama.cpp's and Anthropic's), and remembers: a second call doesn't hit the server
+        self.assertEqual(client.calls, ["http://localhost:8080/apply-template", "http://localhost:8080/v1/messages/count_tokens"])
         self.assertIsNone(await agent.exact_prompt_tokens(client, self.LLAMA_CONN, self.MSGS))
-        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(len(client.calls), 2)
+
+    async def test_counts_through_anthropic_count_tokens_and_splits_exactly(self):
+        """Strata has no /apply-template but counts Anthropic-style; each part is the drop when it's emptied."""
+        class Counting(FakeClient):
+            async def post(self, url, json=None, headers=None, timeout=None):
+                self.calls.append(url)
+                if not url.endswith("/count_tokens"):
+                    return FakeResponse(404, {})
+                n = 3 + len(json.get("system") or "")           # 3: the template's own tokens
+                for m in json["messages"]:
+                    n += 2                                         # role markers
+                    for part in m["content"]:
+                        n += len(part.get("text") or "") + len(str(part.get("content") or "")) + len(str(part.get("input") or "")) - 2 * (part.get("input") == {})
+                n += 50 * len(json.get("tools") or [])
+                return FakeResponse(200, {"input_tokens": n})
+        conn = {"kind": "openai", "model": "m", "base_url": "http://localhost:11502/v1", "api_key": "k"}
+        body = {"messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hello"},
+                             {"role": "assistant", "content": "ok", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "f", "arguments": '{"a": 1}'}}]},
+                             {"role": "tool", "tool_call_id": "1", "content": "result!"}],
+                "tools": [{"type": "function", "function": {"name": "f", "description": "", "parameters": {}}}]}
+        client = Counting({})
+        self.assertEqual(await agent.exact_prompt_tokens(client, conn, body), client_total := await agent.count_tokens(client, conn, body["messages"], body["tools"]))
+        parts = await agent.exact_parts(client, conn, body)
+        self.assertEqual(parts["tools"], 50)
+        self.assertEqual(round(sum(parts.values())), client_total)
+        self.assertGreater(parts["tool"], parts["user"])          # "result!" is longer than "hello"
+        ctx = agent.context_breakdown(body["messages"], body["tools"], 1000, {"prompt_tokens": client_total}, split=parts)
+        self.assertTrue(ctx["split_exact"])
+        self.assertEqual({p["key"]: p["tokens"] for p in ctx["parts"]}["tools"], 50)
 
     async def test_cloud_connection_is_skipped_without_http(self):
         conn = {"kind": "openai", "model": "m", "base_url": "https://api.openai.com/v1", "api_key": ""}

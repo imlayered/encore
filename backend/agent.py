@@ -348,67 +348,161 @@ async def _note(msg, emit, text, shown_notices):
 
 # (server root, model) -> when we last learned it can't count tokens exactly; asked again after a while
 _no_exact: dict[tuple, float] = {}
+_count_via: dict[tuple, str] = {}     # which counting endpoint a server has: "template" or "anthropic"
 
 
-async def exact_prompt_tokens(client, connection, body) -> int | None:
-    """The exact number of prompt tokens the server will evaluate for this request, or None.
-
-    llama.cpp-family servers (llama.cpp, Strata, LM Studio's llama-server) render the messages through
-    their chat template (/apply-template) and count the rendered prompt's tokens (/tokenize) without
-    running inference, so the count matches what the request really costs. Tried for llama.cpp-kind
-    connections and for OpenAI-kind ones on the local network (Strata is often added that way); cloud
-    APIs and shared buddies are skipped. None when the server doesn't have those endpoints, so callers
-    fall back to their estimate.
-    """
+def _counter(connection):
+    """Where to count this connection's prompts: (root, headers, model), or None when it can't be asked."""
     if connection is None:
-        root, hdrs, model = LLAMA, {}, ""
-    elif providers.via_share(connection):
+        return LLAMA, {}, ""
+    if providers.via_share(connection):
         return None
-    elif connection.get("kind") == "llama" or (connection.get("kind") == "openai" and providers._own_network(connection.get("base_url") or "")):
-        root = connection["base_url"].removesuffix("/v1")
-        hdrs = providers.headers(connection)
-        model = connection.get("model") or ""
-    else:
-        return None
-    key = (root, model)
-    if time.monotonic() - _no_exact.get(key, 0) < 300:
-        return None    # learned recently that this server can't count; don't ask again yet
-    payload = {"messages": [{k: v for k, v in m.items() if not k.startswith("_")} for m in body["messages"]],
-               "chat_template_kwargs": body.get("chat_template_kwargs") or {}}
-    if body.get("tools"):
-        payload["tools"] = body["tools"]
-    try:
-        rendered = await client.post(root + "/apply-template", json=payload, headers=hdrs, timeout=15)
-    except httpx.HTTPError:
-        return None    # transient; don't mark the server as unable
+    if connection.get("kind") == "llama" or (connection.get("kind") == "openai" and providers._own_network(connection.get("base_url") or "")):
+        return connection["base_url"].removesuffix("/v1"), providers.headers(connection), connection.get("model") or ""
+    return None
+
+
+async def _count_template(client, root, hdrs, messages, tools, kwargs):
+    """llama.cpp: render through the chat template (/apply-template), then /tokenize. "missing" when it can't."""
+    payload = {"messages": messages, "chat_template_kwargs": kwargs or {}}
+    if tools:
+        payload["tools"] = tools
+    rendered = await client.post(root + "/apply-template", json=payload, headers=hdrs, timeout=15)
+    if rendered.status_code in (404, 405, 501):
+        return "missing"
     if rendered.status_code != 200:
-        if rendered.status_code in (404, 405, 501):
-            _no_exact[key] = time.monotonic()
         return None
     try:
         data = rendered.json()
     except ValueError:
         return None
-    tokens = data.get("tokens")
-    if isinstance(tokens, list):
-        return len(tokens)
-    prompt = data.get("prompt")
-    if not isinstance(prompt, str):
-        _no_exact[key] = time.monotonic()
-        return None
-    try:
-        counted = await client.post(root + "/tokenize", json={"content": prompt}, headers=hdrs, timeout=15)
-    except httpx.HTTPError:
-        return None
+    if isinstance(data.get("tokens"), list):
+        return len(data["tokens"])
+    if not isinstance(data.get("prompt"), str):
+        return "missing"
+    counted = await client.post(root + "/tokenize", json={"content": data["prompt"]}, headers=hdrs, timeout=15)
+    if counted.status_code in (404, 405, 501):
+        return "missing"
     if counted.status_code != 200:
-        if counted.status_code in (404, 405, 501):
-            _no_exact[key] = time.monotonic()
         return None
     try:
         tokens = counted.json().get("tokens")
     except ValueError:
         return None
     return len(tokens) if isinstance(tokens, list) else None
+
+
+async def _count_anthropic(client, root, hdrs, model, messages, tools):
+    """Strata (and other servers with Anthropic's /v1/messages/count_tokens): renders and tokenizes, no inference."""
+    conn = {"model": model, "max_tokens": 1, "reasoning_mode": "none"}
+    body = providers.anthropic_body(conn, messages, tools, "off")
+    body.pop("stream", None)
+    response = await client.post(root + "/v1/messages/count_tokens", json=body, headers=hdrs, timeout=15)
+    if response.status_code in (404, 405, 501):
+        return "missing"
+    if response.status_code != 200:
+        return None
+    try:
+        n = response.json().get("input_tokens")
+    except ValueError:
+        return None
+    return n if isinstance(n, int) else None
+
+
+async def count_tokens(client, connection, messages, tools=None, kwargs=None) -> int | None:
+    """The exact number of tokens the server would read for these messages and tools, or None.
+
+    llama.cpp-family servers count through /apply-template and /tokenize; Strata through Anthropic's
+    /v1/messages/count_tokens. Neither runs the model. Tried for llama.cpp-kind connections and for
+    OpenAI-kind ones on the local network (Strata is often added that way); cloud APIs and shared
+    buddies are skipped. Which endpoint works is remembered, and so is a server that has neither."""
+    where = _counter(connection)
+    if not where:
+        return None
+    root, hdrs, model = where
+    key = (root, model)
+    if time.monotonic() - _no_exact.get(key, 0) < 300:
+        return None    # learned recently that this server can't count; don't ask again yet
+    messages = [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
+    for way in [_count_via[key]] if key in _count_via else ["template", "anthropic"]:
+        try:
+            n = await (_count_template(client, root, hdrs, messages, tools, kwargs) if way == "template"
+                       else _count_anthropic(client, root, hdrs, model, messages, tools))
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            return None    # transient, or a message it can't convert; don't mark the server as unable
+        if n == "missing":
+            continue
+        if n is not None:
+            _count_via[key] = way
+        return n
+    _count_via.pop(key, None)
+    _no_exact[key] = time.monotonic()
+    return None
+
+
+async def exact_prompt_tokens(client, connection, body) -> int | None:
+    """The exact number of prompt tokens the server will evaluate for this request, or None (see count_tokens)."""
+    if _counter(connection) is None:
+        return None
+    return await count_tokens(client, connection, body["messages"], body.get("tools"), body.get("chat_template_kwargs"))
+
+
+def _blank(messages: list, role: str) -> list:
+    """The messages with one role's text (and, for replies, tool-call arguments) emptied, so the difference in
+    token count is exactly what that role's content costs."""
+    out = []
+    for m in messages:
+        if m.get("role") != role:
+            out.append(m)
+            continue
+        m = {**m, "content": " "}      # not "": an empty message would be dropped, taking its role markers with it
+        if m.get("tool_calls"):
+            m["tool_calls"] = [{**c, "function": {**c["function"], "arguments": "{}"}} for c in m["tool_calls"]]
+        out.append(m)
+    return out
+
+
+async def exact_parts(client, connection, body) -> dict | None:
+    """What each part of the prompt costs, counted by the server: tools, system prompt, the user's messages, replies
+    and tool calls, tool results. Each is the drop in the count when that part is taken out; the template's own
+    markers between messages are shared out over the messages. None when the server can't count."""
+    if _counter(connection) is None:
+        return None
+    messages, tools, kw = body["messages"], body.get("tools"), body.get("chat_template_kwargs")
+    roles = [r for r in ("user", "assistant", "tool") if any(m.get("role") == r for m in messages)]
+    system = [m for m in messages if m.get("role") == "system"]
+    jobs = [count_tokens(client, connection, messages, tools, kw), count_tokens(client, connection, messages, None, kw),
+            count_tokens(client, connection, system, None, kw) if system else asyncio.sleep(0, 0)]
+    jobs += [count_tokens(client, connection, _blank(messages, r), None, kw) for r in roles]
+    counts = await asyncio.gather(*jobs, return_exceptions=True)
+    if any(not isinstance(c, int) for c in counts):
+        return None
+    full, base, system_n, *without = counts
+    parts = {"tools": max(0, full - base), "system": system_n}
+    for r, n in zip(roles, without):
+        parts[r] = max(0, base - n)
+    images = sum(1 for m in messages if m.get("role") == "user" and isinstance(m.get("content"), list)
+                 for p in m["content"] if p.get("type") == "image_url")
+    if images and parts.get("user"):
+        parts["images"] = min(parts["user"], images * IMAGE_TOKENS)
+        parts["user"] -= parts["images"]
+    # The role markers around each message: share them out over the messages in proportion.
+    content = sum(parts.get(r, 0) for r in roles)
+    overhead = base - system_n - content - parts.get("images", 0)
+    if content > 0 and overhead:
+        for r in roles:
+            parts[r] = max(0, parts[r] + overhead * parts[r] / content)
+    elif roles and overhead > 0:
+        parts["system"] += overhead
+    return parts
+
+
+async def safe_parts(client, connection, body) -> dict | None:
+    """exact_parts that never raises: it runs beside the request, and a failure only means the split is estimated."""
+    try:
+        return await exact_parts(client, connection, body)
+    except Exception:
+        return None
 
 
 def estimate_tokens(history: list, tools: list | None) -> int:
@@ -430,13 +524,15 @@ def estimate_tokens(history: list, tools: list | None) -> int:
 IMAGE_TOKENS = 1000      # a flat guess per image; servers differ a lot
 
 
-def context_breakdown(messages: list, tools: list | None, limit: int | None, usage: dict | None = None, exact: int | None = None) -> dict:
+def context_breakdown(messages: list, tools: list | None, limit: int | None, usage: dict | None = None, exact: int | None = None,
+                      split: dict | None = None) -> dict:
     """What fills the model's context, for the context menu in the header.
 
-    The parts are estimated from their length; when the server reported how many prompt tokens it
-    really read (`usage`), or counted them exactly beforehand (`exact`), they are scaled to add up to
-    that number instead. `source` says where the total came from: "server" (its reported count),
-    "tokenizer" (counted exactly before sending), or "estimate".
+    The parts come from `split` when the server counted each one (exact_parts), and are otherwise
+    estimated from their length. When the server reported how many prompt tokens it really read
+    (`usage`), or counted them exactly beforehand (`exact`), they are scaled to add up to that number.
+    `source` says where the total came from: "server" (its reported count), "tokenizer" (counted
+    exactly before sending), or "estimate"; `split_exact` whether the parts were counted.
     """
     chars = {"system": 0, "tools": len(json.dumps(tools)) * CHARS_PER_TOKEN / TOOL_CHARS_PER_TOKEN if tools else 0,
              "user": 0, "assistant": 0, "tool": 0}
@@ -457,6 +553,8 @@ def context_breakdown(messages: list, tools: list | None, limit: int | None, usa
             chars["assistant"] += len(json.dumps(m["tool_calls"]))
     tokens = {k: v / CHARS_PER_TOKEN for k, v in chars.items()}
     tokens["images"] = images * IMAGE_TOKENS
+    if split:
+        tokens = {k: float(split.get(k, 0)) for k in tokens}
     reported = (usage or {}).get("prompt_tokens")
     reported = reported if isinstance(reported, int) and reported > 0 else None
     prompt = reported if reported else (exact if isinstance(exact, int) and exact > 0 else None)
@@ -466,7 +564,8 @@ def context_breakdown(messages: list, tools: list | None, limit: int | None, usa
         tokens = {k: v * prompt / estimate for k, v in tokens.items()}
     parts = [{"key": k, "tokens": round(v)} for k, v in tokens.items() if round(v) > 0]
     source = "server" if reported else ("tokenizer" if measured else "estimate")
-    return {"used": sum(p["tokens"] for p in parts), "limit": limit or None, "parts": parts, "measured": measured, "source": source}
+    return {"used": sum(p["tokens"] for p in parts), "limit": limit or None, "parts": parts, "measured": measured, "source": source,
+            "split_exact": bool(split)}
 
 
 def with_reply(context: dict | None, reply: str) -> dict | None:
@@ -754,6 +853,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                 return await warm_cache(client, connection, body, affinity, user_id)
             # An estimate now, so the header shows the request while it runs; the server's count replaces it after.
             await emit("context", context_breakdown(body["messages"], body.get("tools"), limit, exact=exact))
+            # Each part's exact size, counted by the server beside the request (no inference, a few ms each).
+            split_task = asyncio.create_task(safe_parts(client, connection, body))
             round_text, calls, finish = "", {}, None
             t0 = time.perf_counter()
             native_content = None
@@ -817,7 +918,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                 await _note(msg, emit, f"{label} left out because the prompt was too long for {model}'s context. Raise its context length on the model server to use them.", shown_notices)
                 continue
             gen_s += time.perf_counter() - t0
-            context = context_breakdown(body["messages"], body.get("tools"), limit, round_usage, exact=exact)
+            context = context_breakdown(body["messages"], body.get("tools"), limit, round_usage, exact=exact, split=await split_task)
             await emit("context", context)
 
             if not calls or finish == "length":
