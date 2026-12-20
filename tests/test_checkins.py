@@ -175,6 +175,31 @@ class RunTest(_Db):
         self.assertEqual(checkins.unseen(1), 1)
 
 
+    async def test_items_after_the_budget_and_items_written_as_text(self):
+        """Reading uses up the budget, but adding items doesn't, and stays on offer; items the model writes out as
+        text instead of calling are still saved, and taken out of its message. The user's instructions reach it."""
+        checkins.update(1, {"instructions": "Watch VaultLedger closely."})
+        rounds = []
+        reads = [[("search_chats", {"query": f"q{n}"})] for n in range(checkins.TOOL_BUDGET)]
+        replies = reads + [[("add_item", {"title": "Called after the budget", "detail": "d", "kind": "fyi"})],
+                           "Two things.\n\n<add_item>\n  <title>VaultLedger analytics still showing $0.00</title>\n"
+                           "  <detail>Revenue reads zero.</detail>\n  <kind>follow_up</kind>\n</add_item>\n\nThat's all."]
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def lease(connection, **kwargs):
+            yield
+        with patch.object(agent.providers, "stream", scripted(replies, rounds)), patch.object(checkins.providers, "model_lease", lease):
+            cid = checkins.start(1, "manual")
+            await checkins._running[1]
+        self.assertIn("Watch VaultLedger closely.", rounds[0]["messages"][0]["content"])
+        after = rounds[checkins.TOOL_BUDGET]
+        self.assertEqual({t["function"]["name"] for t in after["tools"]}, {"add_item", "update_item"})
+        titles = [i["title"] for i in db.all("SELECT title FROM checkin_items ORDER BY id")]
+        self.assertEqual(titles, ["Called after the budget", "VaultLedger analytics still showing $0.00"])
+        self.assertEqual(db.one("SELECT summary FROM checkins WHERE id=?", cid)["summary"], "Two things.\n\nThat's all.")
+
+
 
 class FakeImap:
     """Just enough of an IMAP server: two messages, and a record of how the folder was opened."""

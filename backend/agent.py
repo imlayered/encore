@@ -786,7 +786,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                     extra_tools: dict | None = None) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
 
-    extra_tools: {name: (spec, handler)} the caller adds; `await handler(args, step)` returns the result text.
+    extra_tools: {name: (spec, handler[, free])} the caller adds; `await handler(args, step)` returns the result text.
+    A free tool doesn't count against the budget and stays on offer once the budget is used up.
 
     warm: build the first request exactly as a reply would, but only have the server read it (see warm_cache), so
     the reply to the message the user is typing starts from a processed prompt. Returns warm_cache's result.
@@ -822,7 +823,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     if ask is not None and not is_helper:
         tools += [PLAN_TOOL, ASK_TOOL]
     extra_tools = extra_tools or {}
-    tools += [spec for spec, _ in extra_tools.values()]
+    tools += [v[0] for v in extra_tools.values()]
+    free_tools = {n for n, v in extra_tools.items() if len(v) > 2 and v[2]}
     plan_calls, browser_calls = 0, 0
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
@@ -846,6 +848,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                 body["cache_prompt"] = False
             if offer_tools:
                 body["tools"] = tools
+            elif tools and free_tools:
+                body["tools"] = [t for t in tools if t["function"]["name"] in free_tools]
             if connection is not None:
                 tools, limit, exact = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
                 allowed_tool_names = {tool["function"]["name"] for tool in tools}
@@ -1000,13 +1004,13 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         history.append({"role": "tool", "tool_call_id": call["id"], "content":
                                         "Skipped: you've used all your browser actions for this reply. Tell the user where you got to."})
                         continue
-                    if calls_used >= budget and not is_memory and not is_browser:
+                    if calls_used >= budget and not is_memory and not is_browser and name not in free_tools:
                         history.append({"role": "tool", "tool_call_id": call["id"],
                                         "content": "Skipped: tool budget used up."})
                         continue
                     if is_browser:
                         browser_calls += 1
-                    elif not is_memory:          # memory tools don't count against the budget
+                    elif not is_memory and name not in free_tools:   # memory and free tools don't count against the budget
                         calls_used += 1
                     try:
                         args = json.loads(call["function"]["arguments"] or "{}")
@@ -1049,8 +1053,9 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                     await emit("content_set", msg["content"])
                 break
             if calls_used >= budget:
-                history[-1]["content"] += ("\n\n[You have used all your tool calls. Do not call any more tools — "
-                                           "write your final answer now using what you found.]")
+                history[-1]["content"] += ("\n\n[You have used all your tool calls. Do not call any more tools"
+                                           + (f" except {', '.join(sorted(free_tools))}" if free_tools else "")
+                                           + " — write your final answer now using what you found.]")
 
     msg["content"] = BOX_MARKERS.sub("", TOOL_CALL_TEXT.sub("", msg["content"])).strip()
     plan = msg.get("plan")

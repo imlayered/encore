@@ -1119,6 +1119,7 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
 .ci-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 0; font-size:14px; }
 .ci-row small { display:block; color:var(--muted); font-size:12.5px; }
 .ci-more { padding:2px 0 10px; }
+#ciInstructions { width:100%; resize:vertical; margin:4px 0 6px; }
 .ci-fields { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:10px 14px; margin-bottom:10px; }
 .ci-fields label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
 .ci-days { flex-wrap:wrap; }
