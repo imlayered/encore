@@ -19,7 +19,7 @@ def user_settings(user_id: int) -> dict:
     return {"onboarded": onboarded, "default_connection_id": None, "default_model": "",
             "system_connection_id": None, "system_model": "",
             "helper_connection_id": None, "helper_model": "",   # coding agents' helpers; None = the session's model
-            "custom": "", "temp": 0.7, "memory": True, "display_name": "", "default_reasoning": "off",
+            "custom": "", "temp": 0.7, "memory": True, "auto_memory": True, "display_name": "", "default_reasoning": "off",
             "default_web": True, "default_apps": True, "auto_scroll": True, "suggestions_enabled": True, "show_metrics": True,
             "system_tasks": True,   # chat titles and suggestions written by the System model
             "time_format": "system", "timezone": None, "comfyui_url": "", "image_workflow": None, "image_workflow_name": "",   # IANA name; "" = the server's zone; None = not chosen yet (the app sets the device's)
@@ -61,7 +61,8 @@ async def _run(tid: int):
     history = [
         {"role": "system", "content": agent.system_prompt(settings, web=opts["web"], mcp_on=opts["mcp"],
                                                            task_mode=True, budget=tool_budget,
-                                                           memories=memories_for(t["user_id"], settings))},
+                                                           memories=memories_for(t["user_id"], settings),
+                                                           use_browser=agent.browser_offered(opts["web"], t["user_id"], "task"))},
         {"role": "user", "content": t["prompt"]},
     ]
     msg = live[tid] = {"role": "assistant", "content": "", "reasoning": "", "steps": []}
@@ -84,7 +85,7 @@ async def _run(tid: int):
     try:
         connection = providers.get(opts.get("connection_id"),t["user_id"],opts.get("model"))
         if connection:
-            history[0]["content"] = agent.system_prompt(settings,web=opts["web"],mcp_on=opts["mcp"],task_mode=True,budget=tool_budget,memories=memories_for(t["user_id"],settings),model_name=connection["model"],images=agent.image_tools(settings,t["user_id"]))
+            history[0]["content"] = agent.system_prompt(settings,web=opts["web"],mcp_on=opts["mcp"],task_mode=True,budget=tool_budget,memories=memories_for(t["user_id"],settings),model_name=connection["model"],images=agent.image_tools(settings,t["user_id"]),use_browser=agent.browser_offered(opts["web"],t["user_id"],"task"))
         async with providers.model_lease(connection,scheduled=t.get("schedule_id") is not None):
             final = await agent.run_agent(history, settings=settings, web=opts["web"], think=opts["think"],
                                           use_mcp=opts["mcp"], budget=tool_budget, on_event=on_event,

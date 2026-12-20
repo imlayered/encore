@@ -77,8 +77,9 @@ async def generate_title(messages, user_id=None, connection=None):
 
 
 async def update_title(chat, phase):
-    connection = providers.system_connection(chat["user_id"], chat.get("connection_id"))
-    title = await generate_title(chat["messages"],chat["user_id"],connection=connection) if connection else await generate_title(chat["messages"],chat["user_id"])
+    async def job(connection):
+        return await generate_title(chat["messages"], chat["user_id"], connection=connection) if connection else await generate_title(chat["messages"], chat["user_id"])
+    title = await providers.with_fallback(chat["user_id"], chat.get("connection_id"), job, "Chat title")
     # Stale if a new message or rename happened meanwhile.
     db.run("UPDATE chats SET title=?, title_initial=1, title_idle_updated=? "
            "WHERE id=? AND updated=? AND title_manual=0",

@@ -109,6 +109,23 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
   command TEXT, args TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}',
   url TEXT, headers TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS checkin_config (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL DEFAULT '{}', next_run REAL
+);
+CREATE TABLE IF NOT EXISTS checkins (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created REAL NOT NULL, finished REAL, status TEXT NOT NULL DEFAULT 'running',   -- running | done | error
+  trigger TEXT NOT NULL DEFAULT 'manual', summary TEXT, error TEXT, steps TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS checkins_user ON checkins(user_id, created);
+CREATE TABLE IF NOT EXISTS checkin_items (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  checkin_id INTEGER REFERENCES checkins(id) ON DELETE SET NULL, created REAL NOT NULL, updated REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',          -- open | snoozed | done | dismissed
+  snooze_until REAL, kind TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL DEFAULT '',
+  due REAL, data TEXT NOT NULL DEFAULT '{}', seen INTEGER NOT NULL DEFAULT 0     -- data: where it came from
+);
+CREATE INDEX IF NOT EXISTS checkin_items_user ON checkin_items(user_id, status);
 """
 
 JSON_COLS = {"messages", "spec", "options", "steps", "args", "env", "headers", "data", "info", "history"}
@@ -152,8 +169,14 @@ def init():
         if not c.execute("SELECT 1 FROM server_settings WHERE key='migrated_auto_reasoning'").fetchone():
             c.execute("UPDATE model_connections SET reasoning_mode='auto' WHERE reasoning_mode='none' AND kind<>'anthropic'")
             c.execute("INSERT INTO server_settings(key,data) VALUES('migrated_auto_reasoning','true')")
-        if "model" not in {row[1] for row in c.execute("PRAGMA table_info(usage_events)")}:
-            c.execute("ALTER TABLE usage_events ADD COLUMN model TEXT")
+        usage_columns = {row[1] for row in c.execute("PRAGMA table_info(usage_events)")}
+        for name, definition in {"model": "TEXT",
+                                 "cached_tokens": "INTEGER",   # prompt tokens the server had cached
+                                 "seconds": "REAL",            # how long the request took
+                                 "energy_wh": "REAL",          # the GPU energy it drew (local models)
+                                 "local": "INTEGER"}.items():  # 1 = this machine or the local network
+            if name not in usage_columns:
+                c.execute(f"ALTER TABLE usage_events ADD COLUMN {name} {definition}")
         c.commit()
 
 

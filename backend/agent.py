@@ -7,7 +7,7 @@ import time
 
 import httpx
 
-from . import clock, imagegen, memory, webtools, usage, reminders, providers
+from . import browser, clock, imagegen, memory, webtools, usage, reminders, providers
 from .mcp_manager import manager as mcp
 
 LLAMA = "http://127.0.0.1:8081"
@@ -215,26 +215,31 @@ BOX_MARKERS = re.compile(r"<\|(?:begin|end)_of_box\|>")
 
 
 def with_clock(messages: list, settings: dict | str | None = None, at: float | None = None) -> list:
-    """The messages to send, with the time on the newest user message.
+    """The messages to send, each user message stamped with the time it was sent.
 
-    The time lives there rather than in the system prompt because the server reuses the processed
-    start of a conversation only while it stays byte-identical: a clock at the top changes every
-    minute and forces it to re-read the whole conversation (minutes, on a long chat). For the same
-    reason a loop that answers one message in many tool steps passes `at`, the time that message was
-    sent: with the current time instead, every new minute would re-read all the steps after it."""
+    The time lives on the messages rather than in the system prompt because the server reuses the
+    processed start of a conversation only while it stays byte-identical: a clock at the top changes
+    every minute and forces it to re-read the whole conversation (minutes, on a long chat). Every
+    message keeps its own stamp (its `_sent`) for good, so each request only adds to the last one:
+    models that keep a running state (Qwen's hybrid attention, Mamba) can't reuse any of a prompt that
+    changed partway, so moving one stamp along would re-read everything. The newest message without a
+    `_sent` gets `at` (the time it was sent, so a reply that takes many tool steps keeps one stamp) or
+    the current time. Older messages without one (saved before messages had times) get none."""
     out = list(messages)
-    for i in range(len(out) - 1, -1, -1):
-        m = out[i]
+    newest = next((i for i in range(len(out) - 1, -1, -1) if out[i].get("role") == "user"), None)
+    for i, m in enumerate(out):
         if m.get("role") != "user":
             continue
-        when = clock.from_ts(at, settings) if at is not None else clock.now(settings)
+        ts = m.get("_sent")
+        if ts is None and i != newest:
+            continue
+        when = clock.from_ts(ts if ts is not None else at, settings) if (ts is not None or at is not None) else clock.now(settings)
         stamp = f"[Sent {when.strftime('%a %Y-%m-%d %H:%M %Z')}]\n"
         content = m.get("content")
         if isinstance(content, str):
             out[i] = {**m, "content": stamp + content}
         elif isinstance(content, list):
             out[i] = {**m, "content": [{"type": "text", "text": stamp}] + content}
-        break
     return out
 
 
@@ -245,12 +250,12 @@ def _zone_label(now, settings: dict | None) -> str:
 
 def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, budget: int,
                   memories: list | None = None, incognito: bool = False, model_name: str | None = None, helpers: bool = True,
-                  images: bool = False) -> str:
-    """memories=None means memory is turned off for this user."""
+                  images: bool = False, use_browser: bool = False) -> str:
+    """memories=None means memory is turned off for this user. use_browser: the browser tool is offered."""
     now = clock.now(settings)
     s = (f"You are encore, a helpful, friendly and knowledgeable assistant running locally "
          f"as encore. Your current model is {json.dumps(model_name or 'Qwen4-35B-A3B (local)')}. "
-         f"Today is {now.strftime('%A, %B %d, %Y')} ({_zone_label(now, settings)}, UTC{now.strftime('%z')}); the time of the latest message is noted on it. "
+         f"Today is {now.strftime('%A, %B %d, %Y')} ({_zone_label(now, settings)}, UTC{now.strftime('%z')}); each user message notes when it was sent. "
          "Answer clearly. Use Markdown (headings, lists, tables, code blocks) when it improves readability. "
          "Speak directly to the user: never narrate your own reasoning, plans or tool use in the reply "
          "(no \"The user wants…\" or \"I should call…\") — just give the answer.")
@@ -275,6 +280,8 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
               "(general explanations, math, coding). Be efficient: usually one or two searches and reading the two "
               "or three best results is enough. When you use information from a page, cite it inline as a numbered "
               "markdown link like [1](https://example.com/page). Never invent URLs.")
+    if use_browser:
+        s += "\n" + browser.PROMPT
     if mcp_on:
         s += "\n\nYou also have tools from connected apps (MCP servers); use them when the request needs them."
     if images:
@@ -298,7 +305,7 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
     if settings.get("display_name"):
         s += "\nThe user’s preferred display name is " + json.dumps(settings["display_name"]) + "."
     if memories is not None:
-        s += memory.prompt_block(memories)
+        s += memory.prompt_block(memories, auto=settings.get("auto_memory", True))
     if settings.get("custom", "").strip():
         s += "\n\nThe user's custom instructions:\n" + settings["custom"].strip()
     return s
@@ -339,6 +346,165 @@ async def _note(msg, emit, text, shown_notices):
     await emit("steps", msg)
 
 
+# (server root, model) -> when we last learned it can't count tokens exactly; asked again after a while
+_no_exact: dict[tuple, float] = {}
+_count_via: dict[tuple, str] = {}     # which counting endpoint a server has: "template" or "anthropic"
+
+
+def _counter(connection):
+    """Where to count this connection's prompts: (root, headers, model), or None when it can't be asked."""
+    if connection is None:
+        return LLAMA, {}, ""
+    if providers.via_share(connection):
+        return None
+    if connection.get("kind") == "llama" or (connection.get("kind") == "openai" and providers._own_network(connection.get("base_url") or "")):
+        return connection["base_url"].removesuffix("/v1"), providers.headers(connection), connection.get("model") or ""
+    return None
+
+
+async def _count_template(client, root, hdrs, messages, tools, kwargs):
+    """llama.cpp: render through the chat template (/apply-template), then /tokenize. "missing" when it can't."""
+    payload = {"messages": messages, "chat_template_kwargs": kwargs or {}}
+    if tools:
+        payload["tools"] = tools
+    rendered = await client.post(root + "/apply-template", json=payload, headers=hdrs, timeout=15)
+    if rendered.status_code in (404, 405, 501):
+        return "missing"
+    if rendered.status_code != 200:
+        return None
+    try:
+        data = rendered.json()
+    except ValueError:
+        return None
+    if isinstance(data.get("tokens"), list):
+        return len(data["tokens"])
+    if not isinstance(data.get("prompt"), str):
+        return "missing"
+    counted = await client.post(root + "/tokenize", json={"content": data["prompt"]}, headers=hdrs, timeout=15)
+    if counted.status_code in (404, 405, 501):
+        return "missing"
+    if counted.status_code != 200:
+        return None
+    try:
+        tokens = counted.json().get("tokens")
+    except ValueError:
+        return None
+    return len(tokens) if isinstance(tokens, list) else None
+
+
+async def _count_anthropic(client, root, hdrs, model, messages, tools):
+    """Strata (and other servers with Anthropic's /v1/messages/count_tokens): renders and tokenizes, no inference."""
+    conn = {"model": model, "max_tokens": 1, "reasoning_mode": "none"}
+    body = providers.anthropic_body(conn, messages, tools, "off")
+    body.pop("stream", None)
+    response = await client.post(root + "/v1/messages/count_tokens", json=body, headers=hdrs, timeout=15)
+    if response.status_code in (404, 405, 501):
+        return "missing"
+    if response.status_code != 200:
+        return None
+    try:
+        n = response.json().get("input_tokens")
+    except ValueError:
+        return None
+    return n if isinstance(n, int) else None
+
+
+async def count_tokens(client, connection, messages, tools=None, kwargs=None) -> int | None:
+    """The exact number of tokens the server would read for these messages and tools, or None.
+
+    llama.cpp-family servers count through /apply-template and /tokenize; Strata through Anthropic's
+    /v1/messages/count_tokens. Neither runs the model. Tried for llama.cpp-kind connections and for
+    OpenAI-kind ones on the local network (Strata is often added that way); cloud APIs and shared
+    buddies are skipped. Which endpoint works is remembered, and so is a server that has neither."""
+    where = _counter(connection)
+    if not where:
+        return None
+    root, hdrs, model = where
+    key = (root, model)
+    if time.monotonic() - _no_exact.get(key, 0) < 300:
+        return None    # learned recently that this server can't count; don't ask again yet
+    messages = [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
+    for way in [_count_via[key]] if key in _count_via else ["template", "anthropic"]:
+        try:
+            n = await (_count_template(client, root, hdrs, messages, tools, kwargs) if way == "template"
+                       else _count_anthropic(client, root, hdrs, model, messages, tools))
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            return None    # transient, or a message it can't convert; don't mark the server as unable
+        if n == "missing":
+            continue
+        if n is not None:
+            _count_via[key] = way
+        return n
+    _count_via.pop(key, None)
+    _no_exact[key] = time.monotonic()
+    return None
+
+
+async def exact_prompt_tokens(client, connection, body) -> int | None:
+    """The exact number of prompt tokens the server will evaluate for this request, or None (see count_tokens)."""
+    if _counter(connection) is None:
+        return None
+    return await count_tokens(client, connection, body["messages"], body.get("tools"), body.get("chat_template_kwargs"))
+
+
+def _blank(messages: list, role: str) -> list:
+    """The messages with one role's text (and, for replies, tool-call arguments) emptied, so the difference in
+    token count is exactly what that role's content costs."""
+    out = []
+    for m in messages:
+        if m.get("role") != role:
+            out.append(m)
+            continue
+        m = {**m, "content": " "}      # not "": an empty message would be dropped, taking its role markers with it
+        if m.get("tool_calls"):
+            m["tool_calls"] = [{**c, "function": {**c["function"], "arguments": "{}"}} for c in m["tool_calls"]]
+        out.append(m)
+    return out
+
+
+async def exact_parts(client, connection, body) -> dict | None:
+    """What each part of the prompt costs, counted by the server: tools, system prompt, the user's messages, replies
+    and tool calls, tool results. Each is the drop in the count when that part is taken out; the template's own
+    markers between messages are shared out over the messages. None when the server can't count."""
+    if _counter(connection) is None:
+        return None
+    messages, tools, kw = body["messages"], body.get("tools"), body.get("chat_template_kwargs")
+    roles = [r for r in ("user", "assistant", "tool") if any(m.get("role") == r for m in messages)]
+    system = [m for m in messages if m.get("role") == "system"]
+    jobs = [count_tokens(client, connection, messages, tools, kw), count_tokens(client, connection, messages, None, kw),
+            count_tokens(client, connection, system, None, kw) if system else asyncio.sleep(0, 0)]
+    jobs += [count_tokens(client, connection, _blank(messages, r), None, kw) for r in roles]
+    counts = await asyncio.gather(*jobs, return_exceptions=True)
+    if any(not isinstance(c, int) for c in counts):
+        return None
+    full, base, system_n, *without = counts
+    parts = {"tools": max(0, full - base), "system": system_n}
+    for r, n in zip(roles, without):
+        parts[r] = max(0, base - n)
+    images = sum(1 for m in messages if m.get("role") == "user" and isinstance(m.get("content"), list)
+                 for p in m["content"] if p.get("type") == "image_url")
+    if images and parts.get("user"):
+        parts["images"] = min(parts["user"], images * IMAGE_TOKENS)
+        parts["user"] -= parts["images"]
+    # The role markers around each message: share them out over the messages in proportion.
+    content = sum(parts.get(r, 0) for r in roles)
+    overhead = base - system_n - content - parts.get("images", 0)
+    if content > 0 and overhead:
+        for r in roles:
+            parts[r] = max(0, parts[r] + overhead * parts[r] / content)
+    elif roles and overhead > 0:
+        parts["system"] += overhead
+    return parts
+
+
+async def safe_parts(client, connection, body) -> dict | None:
+    """exact_parts that never raises: it runs beside the request, and a failure only means the split is estimated."""
+    try:
+        return await exact_parts(client, connection, body)
+    except Exception:
+        return None
+
+
 def estimate_tokens(history: list, tools: list | None) -> int:
     """Rough prompt size in tokens; images count as a flat amount."""
     chars = len(json.dumps(tools or [])) * CHARS_PER_TOKEN / TOOL_CHARS_PER_TOKEN
@@ -358,11 +524,15 @@ def estimate_tokens(history: list, tools: list | None) -> int:
 IMAGE_TOKENS = 1000      # a flat guess per image; servers differ a lot
 
 
-def context_breakdown(messages: list, tools: list | None, limit: int | None, usage: dict | None = None) -> dict:
+def context_breakdown(messages: list, tools: list | None, limit: int | None, usage: dict | None = None, exact: int | None = None,
+                      split: dict | None = None) -> dict:
     """What fills the model's context, for the context menu in the header.
 
-    The parts are estimated from their length; when the server reported how many prompt tokens it
-    really read (`usage`), they are scaled to add up to that.
+    The parts come from `split` when the server counted each one (exact_parts), and are otherwise
+    estimated from their length. When the server reported how many prompt tokens it really read
+    (`usage`), or counted them exactly beforehand (`exact`), they are scaled to add up to that number.
+    `source` says where the total came from: "server" (its reported count), "tokenizer" (counted
+    exactly before sending), or "estimate"; `split_exact` whether the parts were counted.
     """
     chars = {"system": 0, "tools": len(json.dumps(tools)) * CHARS_PER_TOKEN / TOOL_CHARS_PER_TOKEN if tools else 0,
              "user": 0, "assistant": 0, "tool": 0}
@@ -383,13 +553,19 @@ def context_breakdown(messages: list, tools: list | None, limit: int | None, usa
             chars["assistant"] += len(json.dumps(m["tool_calls"]))
     tokens = {k: v / CHARS_PER_TOKEN for k, v in chars.items()}
     tokens["images"] = images * IMAGE_TOKENS
-    prompt = (usage or {}).get("prompt_tokens")
-    measured = isinstance(prompt, int) and prompt > 0
+    if split:
+        tokens = {k: float(split.get(k, 0)) for k in tokens}
+    reported = (usage or {}).get("prompt_tokens")
+    reported = reported if isinstance(reported, int) and reported > 0 else None
+    prompt = reported if reported else (exact if isinstance(exact, int) and exact > 0 else None)
+    measured = prompt is not None
     estimate = sum(tokens.values())
     if measured and estimate:
         tokens = {k: v * prompt / estimate for k, v in tokens.items()}
     parts = [{"key": k, "tokens": round(v)} for k, v in tokens.items() if round(v) > 0]
-    return {"used": sum(p["tokens"] for p in parts), "limit": limit or None, "parts": parts, "measured": measured}
+    source = "server" if reported else ("tokenizer" if measured else "estimate")
+    return {"used": sum(p["tokens"] for p in parts), "limit": limit or None, "parts": parts, "measured": measured, "source": source,
+            "split_exact": bool(split)}
 
 
 def with_reply(context: dict | None, reply: str) -> dict | None:
@@ -409,13 +585,17 @@ def with_reply(context: dict | None, reply: str) -> dict | None:
 async def _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices=frozenset()):
     """Drop tools until the request fits the loaded context; raise if it still can't.
 
-    Returns the tools to use and the context size (None when the server doesn't say)."""
+    Returns the tools to use, the context size (None when the server doesn't say), and the exact prompt
+    token count when the server can count (None otherwise, so callers fall back to their estimate)."""
     limit = await providers.loaded_context(client, connection)
     if not limit:
-        return tools, None
+        return tools, None, None
     room = limit - CONTEXT_MARGIN
+
+    exact = await exact_prompt_tokens(client, connection, body)
+    count = exact if exact else estimate_tokens(history, body.get("tools"))
     for label, keep in (("Apps were", lambda t: t["function"]["name"] not in mcp_map), ("Tools were", lambda t: False)):
-        if estimate_tokens(history, body.get("tools")) <= room or not body.get("tools"):
+        if count <= room or not body.get("tools"):
             break
         smaller = [t for t in tools if keep(t)]
         if len(smaller) == len(tools):
@@ -424,12 +604,13 @@ async def _fit_context(client, connection, history, body, tools, mcp_map, msg, e
         if tools:body["tools"] = tools
         else:body.pop("tools", None)
         await _note(msg, emit, f"{label} left out to fit {connection['model']}'s {limit:,}-token context. Raise its context length on the model server to use them.", shown_notices)
-    need = estimate_tokens(history, body.get("tools"))
-    if need > room:
-        raise RuntimeError(f"{connection['model']} is loaded with a {limit:,}-token context, but this conversation needs about {need:,} tokens. "
+        exact = await exact_prompt_tokens(client, connection, body)
+        count = exact if exact else estimate_tokens(history, body.get("tools"))
+    if count > room:
+        raise RuntimeError(f"{connection['model']} is loaded with a {limit:,}-token context, but this conversation needs about {count:,} tokens. "
                            "Raise the model's context length on the model server (in LM Studio: My Models → model settings → Context Length; "
                            "in Ollama: set OLLAMA_CONTEXT_LENGTH, e.g. 32768, and restart it), reload it, and try again.")
-    return tools, limit
+    return tools, limit, exact
 
 
 def _trim_context(history: list):
@@ -506,6 +687,8 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
         except Exception as e:
             step["error"] = str(e)
             return f"Error: {e}"
+    if name == "browser":
+        return await browser.run_tool(user_id, args, step)
     if name == "generate_image":
         prompt = str(args.get("prompt") or "").strip()
         step.update(type="image", prompt=prompt[:1000])
@@ -520,7 +703,10 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
             step["error"] = str(e)
             return f"Error: {e}"
     if name in mcp_map:
-        conn, tool = mcp_map[name]
+        conn, tool, args = mcp.route(mcp_map[name], args)
+        if conn is None:
+            step.update(type="mcp", tool=tool, error=args[7:])
+            return args
         step.update(type="mcp", server=conn.cfg["name"], tool=tool, args=args)
         out = await mcp.call(conn, tool, args)
         step["preview"] = out[:400]
@@ -541,12 +727,34 @@ def _images_finish_reply(call_list, msg, connection) -> bool:
     return len(made) == len(call_list) and all(s.get("url") for s in made)
 
 
+async def warm_cache(client, connection, body: dict, affinity: str | None, user_id: int | None) -> dict:
+    """Have the model server read a conversation now, while the user types its next message: the request is the
+    one the reply will send, without that message, and asks for a single token. Servers that keep processed
+    prompts (llama.cpp, Strata, vLLM, SGLang) then only read the new message when it's sent."""
+    warm = {**body, "max_tokens": 1, "temperature": 0}
+    warm.pop("cache_prompt", None)
+    connection = connection | {"max_tokens": 1} if connection else None
+    result = {"warmed": True}
+    async for payload in providers.stream(client, connection, warm, LLAMA, affinity=affinity):
+        u = payload.get("usage")
+        if u:
+            details = u.get("prompt_tokens_details") or {}
+            result.update(prompt_tokens=u.get("prompt_tokens"), cached_tokens=details.get("cached_tokens"))
+            # Its tokens aren't counted (the reply counts them again); its GPU time and energy are.
+            usage.record(user_id, "warmup", {"prompt_tokens": 0, "completion_tokens": 0, "_encore": u.get("_encore")},
+                         connection["model"] if connection else None)
+    return result
+
+
 def replay(m: dict) -> list[dict]:
     """A saved message as model history. A reply that made images is sent as the generate_image calls it really
     was: shown as plain text ("Here's your dragon…"), the model learns to answer that way without the tool."""
     made = [s for s in m.get("steps") or [] if s.get("type") == "image" and s.get("url")] if m.get("role") == "assistant" else []
     if not made:
-        return [{"role": m["role"], "content": m["content"]}]
+        out = {"role": m["role"], "content": m["content"]}
+        if m.get("role") == "user" and m.get("sent"):
+            out["_sent"] = m["sent"]      # see with_clock
+        return [out]
     calls = [{"id": f"img{i}", "type": "function", "function": {"name": "generate_image", "arguments": json.dumps({"prompt": s.get("prompt", "")})}}
              for i, s in enumerate(made)]
     out = [{"role": "assistant", "content": "", "tool_calls": calls}]
@@ -561,6 +769,13 @@ def image_tools(settings: dict, user_id) -> bool:
     return user_id is not None and bool(settings.get("comfyui_url")) and bool(settings.get("image_workflow"))
 
 
+def browser_offered(web: bool, user_id: int | None, usage_kind: str = "chat", is_helper: bool = False) -> bool:
+    """The browser comes with web access, for a signed-in user's own chats and tasks. Not in incognito (it keeps the
+    user's cookies), and not for helpers (they'd fight over the one browser)."""
+    return (bool(web) and user_id is not None and usage_kind not in ("incognito", "checkin") and not is_helper
+            and browser.available())   # check-ins run unattended and read email: not with the user's signed-in browser
+
+
 def thinking_options(think=False, reasoning_level=None):
     level = reasoning_level if reasoning_level is not None else ("high" if think else "off")
     if level not in {"off", "low", "high", "xhigh"}:
@@ -570,8 +785,15 @@ def thinking_options(think=False, reasoning_level=None):
 
 async def run_agent(history: list, *, settings: dict, web: bool, think: bool, use_mcp: bool,
                     budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset(), affinity: str | None = None,
-                    helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None) -> dict:
+                    helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None, warm: bool = False,
+                    extra_tools: dict | None = None) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
+
+    extra_tools: {name: (spec, handler[, free])} the caller adds; `await handler(args, step)` returns the result text.
+    A free tool doesn't count against the budget and stays on offer once the budget is used up.
+
+    warm: build the first request exactly as a reply would, but only have the server read it (see warm_cache), so
+    the reply to the message the user is typing starts from a processed prompt. Returns warm_cache's result.
 
     on_event(kind, msg) is awaited on progress: "content", "reasoning", "steps", "content_set", and for a helper
     "endpoint" (the name of the server answering). helpers offers the delegate tool: helper agents that run
@@ -585,6 +807,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     tools, mcp_map = [], {}
     if web:
         tools += WEB_TOOLS
+    if browser_offered(web, user_id, usage_kind, is_helper):
+        tools.append(browser.TOOL)
     if use_mcp:
         specs, mcp_map = mcp.tool_specs()
         tools += specs
@@ -601,11 +825,14 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         tools.append(imagegen.tool_for(images["workflow"]))
     if ask is not None and not is_helper:
         tools += [PLAN_TOOL, ASK_TOOL]
-    plan_calls = 0
+    extra_tools = extra_tools or {}
+    tools += [v[0] for v in extra_tools.values()]
+    free_tools = {n for n, v in extra_tools.items() if len(v) > 2 and v[2]}
+    plan_calls, browser_calls = 0, 0
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
     started, sent = time.perf_counter(), time.time()
-    limit, context = None, None
+    limit, context, exact = None, None, None
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10)) as client:
         # On-demand servers (LM Studio) load the model on first request; show that until output arrives.
@@ -624,11 +851,17 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                 body["cache_prompt"] = False
             if offer_tools:
                 body["tools"] = tools
+            elif tools and free_tools:
+                body["tools"] = [t for t in tools if t["function"]["name"] in free_tools]
             if connection is not None:
-                tools, limit = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
+                tools, limit, exact = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
                 allowed_tool_names = {tool["function"]["name"] for tool in tools}
+            if warm:
+                return await warm_cache(client, connection, body, affinity, user_id)
             # An estimate now, so the header shows the request while it runs; the server's count replaces it after.
-            await emit("context", context_breakdown(body["messages"], body.get("tools"), limit))
+            await emit("context", context_breakdown(body["messages"], body.get("tools"), limit, exact=exact))
+            # Each part's exact size, counted by the server beside the request (no inference, a few ms each).
+            split_task = asyncio.create_task(safe_parts(client, connection, body))
             round_text, calls, finish = "", {}, None
             t0 = time.perf_counter()
             native_content = None
@@ -692,7 +925,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                 await _note(msg, emit, f"{label} left out because the prompt was too long for {model}'s context. Raise its context length on the model server to use them.", shown_notices)
                 continue
             gen_s += time.perf_counter() - t0
-            context = context_breakdown(body["messages"], body.get("tools"), limit, round_usage)
+            context = context_breakdown(body["messages"], body.get("tools"), limit, round_usage, exact=exact, split=await split_task)
             await emit("context", context)
 
             if not calls or finish == "length":
@@ -768,22 +1001,38 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
                         continue
                     is_memory = name in MEMORY_TOOL_NAMES and name in allowed_tool_names
-                    if calls_used >= budget and not is_memory:
+                    # Browser actions have their own limit: a few clicks through a site would use up a chat's budget.
+                    is_browser = name == "browser" and name in allowed_tool_names
+                    if is_browser and browser_calls >= browser.CALLS_PER_REPLY:
+                        history.append({"role": "tool", "tool_call_id": call["id"], "content":
+                                        "Skipped: you've used all your browser actions for this reply. Tell the user where you got to."})
+                        continue
+                    if calls_used >= budget and not is_memory and not is_browser and name not in free_tools:
                         history.append({"role": "tool", "tool_call_id": call["id"],
                                         "content": "Skipped: tool budget used up."})
                         continue
-                    if not is_memory:          # memory tools don't count against the budget
+                    if is_browser:
+                        browser_calls += 1
+                    elif not is_memory and name not in free_tools:   # memory and free tools don't count against the budget
                         calls_used += 1
                     try:
                         args = json.loads(call["function"]["arguments"] or "{}")
                     except ValueError:
                         args = {}
                     step = {"pending": True}
+                    if is_browser:
+                        step.update(type="browser", label=browser.describe(user_id, args))
                     msg["steps"].append(step)
                     await emit("steps", msg)
                     if name not in allowed_tool_names:
                         step.update(type="mcp", server="encore", tool=name, error="Tool unavailable in this conversation")
                         result = "Error: tool unavailable in this conversation"
+                    elif name in extra_tools:
+                        try:
+                            result = await extra_tools[name][1](args, step)
+                        except Exception as exc:  # noqa: BLE001 - the model hears what went wrong and carries on
+                            step["error"] = str(exc)[:300] or type(exc).__name__
+                            result = f"Error: {step['error']}"
                     else:
                         result = await _run_tool(name, args, mcp_map, step, user_id, settings, connection, images)
                     step.pop("pending", None)
@@ -807,10 +1056,16 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                     await emit("content_set", msg["content"])
                 break
             if calls_used >= budget:
-                history[-1]["content"] += ("\n\n[You have used all your tool calls. Do not call any more tools — "
-                                           "write your final answer now using what you found.]")
+                history[-1]["content"] += ("\n\n[You have used all your tool calls. Do not call any more tools"
+                                           + (f" except {', '.join(sorted(free_tools))}" if free_tools else "")
+                                           + " — write your final answer now using what you found.]")
 
     msg["content"] = BOX_MARKERS.sub("", TOOL_CALL_TEXT.sub("", msg["content"])).strip()
+    plan = msg.get("plan")
+    if plan and any(i["status"] != "done" for i in plan):
+        # The reply is finished, so the checklist is too: close it out instead of leaving items stuck in progress.
+        msg["plan"] = [{**i, "status": "done"} for i in plan]
+        await emit("plan", msg["plan"])
     if context:
         msg["context"] = with_reply(context, msg["content"])
     if tokens and gen_s:

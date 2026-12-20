@@ -3,13 +3,14 @@ import asyncio
 import copy
 import ipaddress
 import json
+import logging
 import os
 import re
 import time
 from contextlib import asynccontextmanager
 from urllib.parse import quote, urlsplit
 import httpx
-from . import db, pool, provider_keys
+from . import db, pool, power, provider_keys
 
 _context_cache = {}
 _learned_context = {}   # (base_url, model) -> context size a model server named in an overflow error
@@ -198,6 +199,43 @@ def system_connection(user_id, fallback_connection_id):
     if fallback_connection_id is None:
         return None
     return get(fallback_connection_id, user_id, background_model(fallback_connection_id, user_id))
+
+
+def system_connections(user_id, fallback_connection_id):
+    """The models to try for a background job, in order: the System model setting, then the user's default model,
+    then the chat's own connection. A failure on one moves on to the next. [None] means the built-in model."""
+    row = db.one("SELECT data FROM user_settings WHERE user_id=?", user_id)
+    data = row["data"] if row else {}
+    out, seen = [], set()
+
+    def add(cid, model):
+        if cid is None or (cid, model or None) in seen:
+            return
+        try:
+            connection = get(cid, user_id, model or background_model(cid, user_id))
+        except ValueError:
+            return     # removed, or no model chosen
+        seen.add((cid, model or None))
+        out.append(connection)
+    if data.get("system_model"):
+        add(data.get("system_connection_id"), data.get("system_model"))
+    if data.get("default_model"):
+        add(data.get("default_connection_id"), data.get("default_model"))
+    add(fallback_connection_id, None)
+    return out or [None]
+
+
+async def with_fallback(user_id, fallback_connection_id, job, what="background job"):
+    """Runs `await job(connection)` on each of system_connections in turn until one works; raises the last error."""
+    error = None
+    for connection in system_connections(user_id, fallback_connection_id):
+        try:
+            return await job(connection)
+        except Exception as exc:  # noqa: BLE001 - try the next model
+            error = exc
+            name = connection["model"] if connection else "the built-in model"
+            logging.warning("%s failed on %s (%s); trying the next model", what, name, exc)
+    raise error
 
 
 def helper_connection(user_id):
@@ -458,6 +496,11 @@ async def _gpu_free(connection):
         await asyncio.wait_for(event.wait(), 660)
 
 
+def _metered(connection) -> bool:
+    """Whether a request's GPU energy is measured: models on this machine or the local network, not a buddy's."""
+    return connection is None or (not via_share(connection) and _own_network(connection.get("base_url") or ""))
+
+
 async def _completions(client, connection, body):
     if _needs_share_client(client, connection):
         async with client_for(connection, timeout=httpx.Timeout(900, connect=15)) as share_client:
@@ -465,6 +508,14 @@ async def _completions(client, connection, body):
                 yield event
         return
     await _gpu_free(connection)
+    async with power.measure(_metered(connection)) as metered:
+        async for event in _send(client, connection, body):
+            if isinstance(event.get("usage"), dict):
+                event["usage"]["_encore"] = metered()
+            yield event
+
+
+async def _send(client, connection, body):
     native=connection["kind"]=="anthropic"
     level=body.get("chat_template_kwargs",{}).get("reasoning_effort","off")
     if native:
@@ -529,7 +580,7 @@ async def _completions(client, connection, body):
                 finish="tool_calls" if reason=="tool_use" else "length" if reason=="max_tokens" else "stop"
             elif kind=="message_stop":
                 finished=True
-                yield {"choices":[],"usage":{"prompt_tokens":sum(counts.get(k,0) for k in ("input_tokens","cache_creation_input_tokens","cache_read_input_tokens")),"completion_tokens":counts.get("output_tokens",0)},"_native_content":[blocks[i] for i in sorted(blocks)]}
+                yield {"choices":[],"usage":{"prompt_tokens":sum(counts.get(k,0) for k in ("input_tokens","cache_creation_input_tokens","cache_read_input_tokens")),"completion_tokens":counts.get("output_tokens",0),"prompt_tokens_details":{"cached_tokens":counts.get("cache_read_input_tokens",0)}},"_native_content":[blocks[i] for i in sorted(blocks)]}
             if delta or finish:yield {"choices":[{"delta":delta,"finish_reason":finish}]}
         if native and not finished:raise RuntimeError("The API connection ended before the reply finished")
 
@@ -538,9 +589,12 @@ async def stream(client, connection, body, local_url, affinity=None, report_endp
     if connection is not None:
         async for event in completions(client,connection,body,affinity,report_endpoint):yield event
         return
-    async with client.stream("POST",local_url+"/v1/chat/completions",json=body) as response:
+    async with power.measure(True) as metered, client.stream("POST",local_url+"/v1/chat/completions",json=body) as response:
         if response.status_code!=200:raise RuntimeError(f"Model server error {response.status_code}")
         async for line in response.aiter_lines():
             if not line.startswith("data:"):continue
             raw=line[5:].strip()
-            if raw and raw!="[DONE]":yield json.loads(raw)
+            if raw and raw!="[DONE]":
+                event=json.loads(raw)
+                if isinstance(event.get("usage"),dict):event["usage"]["_encore"]=metered()
+                yield event

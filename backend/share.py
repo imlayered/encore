@@ -41,7 +41,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import agent, clock, db, devices, notifications, provider_keys, providers
+from . import agent, audit, clock, db, devices, notifications, provider_keys, providers
 
 INVITE_TTL = 7 * 86400
 DEFAULT_HOURS = 2.0
@@ -65,13 +65,14 @@ ROLES = {"system", "user", "assistant", "tool"}
 # for this long counts as away (0 = don't use it); busy_percent: CPU, GPU or disk use at or above this holds
 # automatic approvals (0 = don't check).
 DEFAULTS = {"enabled": False, "name": "", "connections": [], "away": None, "auto_seconds": 30, "outside_seconds": 0, "url": "",
-            "watch_device": None, "idle_minutes": 10, "busy_percent": 50}
+            "watch_device": None, "idle_minutes": 10, "busy_percent": 50, "quota_tokens": 0}
 MAX_WAIT = 24 * 3600
 MAX_IDLE_MINUTES = 240
 PRESENCE_TTL = 20          # a reading is reused this long
 PRESENCE_FRESH = 45        # an automatic approval needs a reading at most this old
 PRESENCE_TIMEOUT = 12      # the device samples for ~2 s
 BUSY_RETRY = 60            # a busy computer is asked again this much later
+ANSWER_TOKEN_TTL = 24 * 3600   # the Approve/Deny link in a notification stops working after this
 
 _models_cache: dict[int, tuple[float, dict]] = {}
 _streams: dict[int, int] = {}
@@ -150,6 +151,11 @@ def save(user_id: int, changes: dict) -> dict:
                 data[key] = max(0, min(MAX_WAIT, int(changes[key])))
             except (TypeError, ValueError):
                 raise ShareError(400, "Auto-approve must be a number of seconds") from None
+    if "quota_tokens" in changes:
+        try:
+            data["quota_tokens"] = max(0, int(changes["quota_tokens"]))
+        except (TypeError, ValueError):
+            raise ShareError(400, "Token limit must be a whole number") from None
     if "url" in changes:
         url = str(changes["url"] or "").strip().rstrip("/")
         if url:
@@ -432,6 +438,11 @@ def _decide(req: dict, approve: bool, by: str):
         event.set()
 
 
+def _audit_decision(req: dict, approve: bool):
+    buddy = db.one("SELECT name FROM share_buddies WHERE id=?", req["buddy_id"])
+    audit.log(req["user_id"], "GPU approved" if approve else "GPU denied", buddy["name"] if buddy else "")
+
+
 def decide(user_id: int, request_id: int, approve: bool) -> dict:
     req = db.one("SELECT * FROM share_requests WHERE id=? AND user_id=?", request_id, user_id)
     if not req:
@@ -439,6 +450,7 @@ def decide(user_id: int, request_id: int, approve: bool) -> dict:
     if req["status"] != "pending":
         raise ShareError(409, f"This request was already {req['status']}")
     _decide(req, approve, "owner")
+    _audit_decision(req, approve)
     return db.one("SELECT * FROM share_requests WHERE id=?", request_id)
 
 
@@ -449,7 +461,10 @@ def decide_with_token(request_id: int, token: str, approve: bool) -> dict:
         raise ShareError(404, "Request not found")
     if req["status"] != "pending":
         raise ShareError(409, f"This request was already {req['status']}")
+    if time.time() - req["created"] > ANSWER_TOKEN_TTL:
+        raise ShareError(410, "This approval link has expired. Open encore to answer the request.")
     _decide(req, approve, "owner")
+    _audit_decision(req, approve)
     return db.one("SELECT * FROM share_requests WHERE id=?", request_id)
 
 
@@ -474,6 +489,13 @@ def _current(buddy: dict) -> tuple[dict | None, dict | None]:
 def _check_enabled(buddy: dict, data: dict):
     if not data["enabled"]:
         raise ShareError(503, f"{display_name(buddy['user_id'], data)} has paused sharing their GPU.")
+
+
+def _check_quota(buddy: dict, data: dict):
+    """Stop lending once a buddy has used up their lifetime token limit (0 = no limit)."""
+    quota = data.get("quota_tokens") or 0
+    if quota and buddy["prompt_tokens"] + buddy["completion_tokens"] >= quota:
+        raise ShareError(429, f"{display_name(buddy['user_id'], data)} has reached their token limit for {buddy['name']}.")
 
 
 def _zone_label(user_id):
@@ -893,6 +915,7 @@ async def gw_status(request: Request):
 @gateway.post("/share/v1/requests")
 async def gw_request(request: Request):
     buddy = _authenticate(request)
+    _check_quota(buddy, load(buddy["user_id"]))
     body = await _body(request)
     try:
         hours = float(body.get("hours") or DEFAULT_HOURS)
@@ -933,6 +956,7 @@ async def gw_chat(request: Request):
     owner = buddy["user_id"]
     data = load(owner)
     _check_enabled(buddy, data)
+    _check_quota(buddy, data)
     if body.get("stream") is not True:
         raise ShareError(400, "Only streaming requests are supported")
     model = body.get("model")
@@ -942,13 +966,17 @@ async def gw_chat(request: Request):
     internal = _clean(body)
     if _streams.get(buddy["id"], 0) >= STREAMS_PER_BUDDY:
         raise ShareError(429, f"At most {STREAMS_PER_BUDDY} requests at once on a buddy's GPU")
-    connection = providers.get(models[model], owner, model)
-    lease, pending = _current(buddy)
-    if not lease and not pending:
-        pending = await request_access_checked(buddy)
+    _streams[buddy["id"]] = _streams.get(buddy["id"], 0) + 1   # reserve the slot before any await, so two requests can't both slip in
+    try:
+        connection = providers.get(models[model], owner, model)
+        lease, pending = _current(buddy)
+        if not lease and not pending:
+            pending = await request_access_checked(buddy)
+    except BaseException:
+        _streams[buddy["id"]] = max(0, _streams.get(buddy["id"], 1) - 1)
+        raise
 
     async def stream():
-        _streams[buddy["id"]] = _streams.get(buddy["id"], 0) + 1
         usage_seen = {}
         try:
             if not lease:
@@ -980,6 +1008,7 @@ async def gw_chat(request: Request):
                 async for event in providers.completions(client, connection, internal, affinity=f"buddy:{buddy['id']}"):
                     if event.get("usage"):
                         usage_seen = event["usage"]
+                        event["usage"] = {k: v for k, v in event["usage"].items() if not k.startswith("_")}   # our own timing
                     yield _event({k: v for k, v in event.items() if not k.startswith("_")})
             yield b"data: [DONE]\n\n"
         except (RuntimeError, httpx.HTTPError) as exc:

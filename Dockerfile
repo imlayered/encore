@@ -1,6 +1,8 @@
 FROM python:3.13-slim
 
 ARG INSTALL_NODE=true
+# The browser agents use (headless Chromium, about 300 MB). Build with --build-arg INSTALL_BROWSER=false to leave it out.
+ARG INSTALL_BROWSER=true
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -8,7 +10,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     ENCORE_HOST=0.0.0.0 \
     ENCORE_PORT=8080 \
-    TZ=UTC
+    TZ=UTC \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tzdata ca-certificates \
@@ -18,7 +21,11 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install -r requirements.txt \
+ && if [ "$INSTALL_BROWSER" = "true" ]; then apt-get update \
+      && apt-get install -y --no-install-recommends libatomic1 \
+      && python -m playwright install --with-deps --only-shell chromium \
+      && rm -rf /var/lib/apt/lists/*; fi
 
 COPY server.py .
 COPY backend ./backend

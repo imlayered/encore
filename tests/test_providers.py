@@ -104,7 +104,7 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
         for limit,expect in ((None,['web_search','open_url','app_tool']),(100000,['web_search','open_url','app_tool']),(8192,['web_search','open_url'])):
             tools=agent.WEB_TOOLS+[app_tool];body={'tools':tools};msg={'steps':[]}
             with patch.object(providers,'loaded_context',AsyncMock(return_value=limit)):
-                kept,size=await agent._fit_context(None,connection,history,body,tools,{'app_tool':None},msg,emit)
+                kept,size,_=await agent._fit_context(None,connection,history,body,tools,{'app_tool':None},msg,emit)
             self.assertEqual(size,limit)
             self.assertEqual([t['function']['name'] for t in kept],expect)
             self.assertEqual(bool(msg['steps']),limit==8192)
@@ -112,7 +112,7 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
         # The same notice isn't repeated once an earlier reply in the chat showed it.
         tools=agent.WEB_TOOLS+[app_tool];body={'tools':tools};quiet={'steps':[]}
         with patch.object(providers,'loaded_context',AsyncMock(return_value=8192)):
-            kept,_=await agent._fit_context(None,connection,history,body,tools,{'app_tool':None},quiet,emit,{msg['steps'][0]['text']})
+            kept,_,_=await agent._fit_context(None,connection,history,body,tools,{'app_tool':None},quiet,emit,{msg['steps'][0]['text']})
         self.assertEqual([t['function']['name'] for t in kept],['web_search','open_url']);self.assertEqual(quiet['steps'],[])
         with patch.object(providers,'loaded_context',AsyncMock(return_value=1024)),self.assertRaisesRegex(RuntimeError,'Raise the model'):
             await agent._fit_context(None,connection,[{'role':'user','content':'y'*20000}],{},[],{},{'steps':[]},emit)
@@ -162,7 +162,7 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(agent.httpx,'AsyncClient',Client),patch.object(agent,'_run_tool',AsyncMock(return_value='Tool result')):
             result=await agent.run_agent(history,settings={},web=True,think=True,use_mcp=False,budget=2,user_id=1,connection=connection,reasoning_level='high')
         self.assertEqual(result['content'],'Done');self.assertEqual(result['reasoning'],'Check the tool')
-        self.assertEqual(calls[0]['json']['messages'][0]['content'][1]['source']['type'],'base64')
+        self.assertEqual(calls[0]['json']['messages'][0]['content'][2]['source']['type'],'base64')
         self.assertEqual(calls[1]['json']['messages'][1]['content'][0]['signature'],'signed-thinking')
         self.assertEqual(calls[1]['json']['messages'][2]['content'][0]['type'],'tool_result')
         self.assertEqual(calls[0]['headers']['anthropic-version'],'2023-06-01')

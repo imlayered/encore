@@ -38,7 +38,7 @@ def delete(user_id: int, mem_id: int):
     return row["content"] if row else None
 
 
-def prompt_block(memories: list) -> str:
+def prompt_block(memories: list, auto: bool = True) -> str:
     s = ("\n\nLong-term memory: you can remember things about the user across conversations. "
          "When the user shares lasting information about themselves — where they live, their name, job, family, "
          "preferences, ongoing projects — or explicitly asks you to remember something, call save_memory with one "
@@ -48,6 +48,11 @@ def prompt_block(memories: list) -> str:
          "to forget something, call delete_memory. Use what you remember naturally (e.g. their city for weather or "
          "local questions) without announcing that you remembered it. After saving, at most acknowledge it briefly and "
          "naturally (the app already shows a \"Memory updated\" note).")
+    if auto:
+        s += ("\n\nYou also save memories on your own initiative: when something in the conversation will clearly be "
+              "useful later — a stated preference, a correction, a recurring topic, a decision or constraint, how they "
+              "like answers formatted — call save_memory for it without being asked, as long as it's lasting and not "
+              "sensitive. Don't save one-off details or anything you're unsure about.")
     if memories:
         s += "\nWhat you currently remember about the user:\n" + "\n".join(f"[{m['id']}] {m['content']}" for m in memories)
     else:

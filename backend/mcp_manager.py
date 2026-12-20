@@ -113,6 +113,20 @@ class Connection:
                 "tools": [{"name": t.name, "description": (t.description or "")[:300]} for t in self.tools]}
 
 
+class Group:
+    """Several connected servers with identical tools, offered to the model as one set."""
+    def __init__(self, conns: list[Connection]):
+        self.by_name = {c.cfg["name"]: c for c in conns}
+        self.tools = conns[0].tools
+        self.cfg = {"name": " / ".join(self.by_name)}
+        self.prefix = _common_prefix([_slug(c.cfg["name"]) for c in conns])
+
+
+def _common_prefix(names: list[str]) -> str:
+    p = os.path.commonprefix(names).rstrip("_-")
+    return p if len(p) >= 3 else "_".join(names)[:24].rstrip("_") or "server"
+
+
 class Manager:
     def __init__(self):
         self.conns: dict[int, Connection] = {}
@@ -148,22 +162,53 @@ class Manager:
         return conn.info() if conn else {"status": "disabled", "error": None, "tools": []}
 
     # ---- exposed to the agent
+    @staticmethod
+    def _schema(t):
+        return getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {"type": "object", "properties": {}}
+
     def tool_specs(self):
-        """OpenAI-style tool definitions plus a name → (conn, tool) map."""
-        specs, mapping = [], {}
+        """OpenAI-style tool definitions plus a name → (conn, tool) map.
+
+        Servers that offer exactly the same tools (say one MCP server added several times for different
+        projects) are sent once: each shared tool gains a required "server" argument naming which to use."""
+        groups: dict[str, list[Connection]] = {}
         for conn in self.conns.values():
             if conn.status != "connected":
                 continue
-            prefix = _slug(conn.cfg["name"])
-            for t in conn.tools:
+            sig = json.dumps(sorted([t.name, t.description or "", self._schema(t)] for t in conn.tools), sort_keys=True, default=str)
+            groups.setdefault(sig if conn.tools else f"empty-{id(conn)}", []).append(conn)
+        specs, mapping = [], {}
+        for conns in groups.values():
+            target = conns[0] if len(conns) == 1 else Group(conns)
+            for t in conns[0].tools:
+                prefix = target.prefix if isinstance(target, Group) else _slug(target.cfg["name"])
                 name = f"{prefix}__{_slug(t.name)}"[:64]
-                mapping[name] = (conn, t.name)
+                mapping[name] = (target, t.name)
+                params = self._schema(t)
+                if isinstance(target, Group):
+                    params = {**params, "type": "object",
+                              "properties": {"server": {"type": "string", "enum": list(target.by_name),
+                                                        "description": "Which server to use"}, **(params.get("properties") or {})},
+                              "required": ["server", *[r for r in params.get("required") or [] if r != "server"]]}
                 specs.append({"type": "function", "function": {
                     "name": name,
-                    "description": f"[{conn.cfg['name']}] {(t.description or t.name)[:1000]}",
-                    "parameters": getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {"type": "object", "properties": {}},
+                    "description": f"[{target.cfg['name']}] {(t.description or t.name)[:1000]}",
+                    "parameters": params,
                 }})
         return specs, mapping
+
+    @staticmethod
+    def route(entry, args: dict):
+        """The concrete (conn, tool, args) for a mapping entry; for merged servers, picks by args["server"]."""
+        conn, tool = entry
+        if not isinstance(conn, Group):
+            return conn, tool, args
+        args = dict(args)
+        pick = str(args.pop("server", "") or "")
+        chosen = conn.by_name.get(pick) or next((c for n, c in conn.by_name.items() if n.lower() == pick.lower()), None)
+        if not chosen:
+            return None, tool, f"Error: set \"server\" to one of: {', '.join(conn.by_name)}"
+        return chosen, tool, args
 
     @staticmethod
     async def call(conn: Connection, tool: str, args: dict) -> str:

@@ -1,11 +1,13 @@
 """FastAPI app: auth, chats (streamed agent replies), background tasks, schedules, MCP connectors, static UI."""
 import asyncio
+import hashlib
 import json
 import os
 import secrets
 import shlex
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from typing import Literal
 
 import httpx
@@ -14,7 +16,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, auth, clock, coder, db, devices, imagegen, limits, memory, pool, share, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, audit, browser, auth, calendars, checkins, clock, coder, db, devices, imagegen, limits, mailbox, memory, pool, power, share, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -29,12 +31,15 @@ async def lifespan(app):
     coder.init()
     titles.clean_existing_titles()
     await model_manager.start()
-    bg = [asyncio.create_task(tasks.worker()), asyncio.create_task(tasks.scheduler()), asyncio.create_task(titles.worker()), asyncio.create_task(reminders.worker())]
+    bg = [asyncio.create_task(tasks.worker()), asyncio.create_task(tasks.scheduler()), asyncio.create_task(titles.worker()), asyncio.create_task(reminders.worker()),
+          asyncio.create_task(browser.reaper()), asyncio.create_task(checkins.scheduler())]
     asyncio.create_task(mcp.start_all())
+    asyncio.create_task(browser.probe())
     yield
     for t in bg:
         t.cancel()
     await asyncio.gather(*bg, return_exceptions=True)
+    await browser.shutdown()
     await model_manager.close()
     await mcp.stop_all()
 
@@ -82,6 +87,7 @@ def login(c: Creds, request: Request, response: Response):
         auth.record_fail(ip)
         raise HTTPException(401, "Wrong username or password")
     auth.set_cookie(response, auth.create_session(u["id"]))
+    audit.log(u["id"], "Signed in", f"from {ip}")
     return {"ok": True}
 
 
@@ -106,7 +112,13 @@ def change_password(p: PwChange, request: Request, u=Depends(current_user)):
     auth.validate_new(u["username"], p.new)
     db.update("users", u["id"], pw_hash=auth.hash_password(p.new))
     db.run("DELETE FROM sessions WHERE user_id=? AND token<>?", u["id"], request.cookies.get(auth.COOKIE))
+    audit.log(u["id"], "Password changed", "")
     return {"ok": True}
+
+
+@app.get("/api/audit")
+def list_audit(u=Depends(current_user)):
+    return audit.list_for(u["id"])
 
 
 # ---- user management (admin)
@@ -148,7 +160,7 @@ def put_settings(data: dict, u=Depends(current_user)):
     previous = tasks.user_settings(u["id"])
     data = {**previous, **data}
     clean = {"custom": str(data.get("custom", ""))[:4000], "temp": max(0.0, min(1.5, float(data.get("temp", 0.7)))),
-             "memory": bool(data.get("memory", True))}
+             "memory": bool(data.get("memory", True)), "auto_memory": bool(data.get("auto_memory", True))}
     reasoning = data.get("default_reasoning", "off")
     time_format = data.get("time_format", "system")
     if reasoning not in ("off", "low", "high", "xhigh"):
@@ -172,6 +184,10 @@ def put_settings(data: dict, u=Depends(current_user)):
         clean["comfyui_url"] = imagegen.normalize_url(str(data.get("comfyui_url") or ""))[:300]
         clean["image_workflow"] = imagegen.parse_workflow(data["image_workflow"]) if data.get("image_workflow") else None
         clean["image_workflow_name"] = str(data.get("image_workflow_name") or "")[:120] if clean["image_workflow"] else ""
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        clean["power"] = power.clean_settings(data.get("power"), u["id"])
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     clean.update(_default_model_fields(data, u["id"]), onboarded=bool(data.get("onboarded")))
@@ -514,6 +530,7 @@ async def health(u=Depends(current_user)):
     running = db.one("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND status IN ('queued','running')", u["id"])["n"]
     mcp_tools = sum(len(c.tools) for c in mcp.conns.values() if c.status == "connected")
     return {"model_control": model_manager.snapshot(), "model": model, "unseen_tasks": unseen, "active_tasks": running, "mcp_tools": mcp_tools,
+            "checkins_unseen": checkins.unseen(u["id"]), "checkin_running": checkins.running(u["id"]),
             "busy": busy or bool(coder.runs), "code": coder.counts(u["id"]), "share_pending": share.pending_count(u["id"])}
 
 
@@ -557,13 +574,26 @@ def suggestions(u=Depends(current_user)):
 
 
 @app.get("/api/usage")
-def usage_analytics(u=Depends(current_user)):
+async def usage_analytics(u=Depends(current_user)):
     totals = db.one("SELECT COUNT(*) requests, COALESCE(SUM(prompt_tokens),0) input_tokens, "
-                    "COALESCE(SUM(completion_tokens),0) output_tokens, MIN(created) started "
+                    "COALESCE(SUM(completion_tokens),0) output_tokens, MIN(created) started, "
+                    "COALESCE(SUM(energy_wh),0) energy_wh, COALESCE(SUM(CASE WHEN local=1 THEN seconds END),0) gpu_seconds "
                     "FROM usage_events WHERE user_id=?", u["id"])
-    events = db.all("SELECT created,kind,prompt_tokens,completion_tokens,model FROM usage_events "
-                    "WHERE user_id=? AND created>=? ORDER BY created", u["id"], time.time() - 30 * 86400)
-    return {"totals": totals, "events": events}
+    events = db.all("SELECT created,kind,prompt_tokens,completion_tokens,model,cached_tokens,seconds,energy_wh,local "
+                    "FROM usage_events WHERE user_id=? AND created>=? ORDER BY created", u["id"], time.time() - 30 * 86400)
+    settings = power.settings_for(u["id"])
+    source = power.source_of(u["id"], settings)
+    reading = power.latest(source)
+    if source not in (None, "fixed") and (not reading or time.time() - reading["at"] > 30):
+        try:
+            watts = await asyncio.wait_for(power.read_now(source), power.DEVICE_TIMEOUT + 1)
+        except asyncio.TimeoutError:
+            watts = None
+        reading = {"watts": watts, "at": time.time()} if watts is not None else None
+    devices_list = [{"id": d["id"], "name": d["name"]} for d in db.all("SELECT id,name FROM devices WHERE user_id=? ORDER BY name", u["id"])]
+    return {"totals": totals, "events": events,
+            "power": {"settings": settings, "source": source, "reading": reading, "host": power._host_readable(),
+                      "devices": devices_list}}
 
 
 # ======================================================================= chats
@@ -585,7 +615,7 @@ def list_chats(q: str = "", u=Depends(current_user)):
 
 @app.get("/api/chats/{cid}")
 def get_chat(cid: str, u=Depends(current_user)):
-    return _chat(cid, u)
+    return {**_chat(cid, u), "live": cid in live_replies}
 
 
 class ChatPatch(BaseModel):
@@ -621,10 +651,17 @@ def delete_all_chats(u=Depends(current_user)):
     return {"ok": True}
 
 
+class Document(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    text: str | None = Field(default=None, max_length=1_500_000)     # a text file, read by the browser
+    data: str | None = Field(default=None, max_length=15_000_000)    # a PDF, base64; the server extracts its text
+
+
 class IncognitoMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(default="", max_length=80000)
     images: list[str] = Field(default_factory=list, max_length=4)
+    documents: list[Document] = Field(default_factory=list, max_length=8)
     image_prompts: list[str] = Field(default_factory=list, max_length=4)   # what an assistant reply's images were
 
 
@@ -637,6 +674,7 @@ class Send(BaseModel):
     chat_id: str | None = None
     content: str | None = None       # new user message
     images: list[str] = Field(default_factory=list, max_length=4)
+    documents: list[Document] = Field(default_factory=list, max_length=8)
     edit_index: int | None = None    # replace the user message at this index (drops everything after)
     regenerate: bool = False         # drop the last assistant reply and answer again
     web: bool = True
@@ -647,6 +685,120 @@ class Send(BaseModel):
 
 def _sse(obj) -> str:
     return f"data: {json.dumps(obj)}\n\n"
+
+
+# Set when the server is told to stop. The dashboard's live streams never end by themselves, and the server
+# waits for every open request before it stops: without this, one open dashboard kept it from stopping at all.
+stopping = asyncio.Event()
+
+
+class ServerStopping(Exception):
+    pass
+
+
+async def _next_event(q: asyncio.Queue, timeout: float = 15):
+    """The next item from a stream's queue, or None after `timeout` seconds of quiet (time for a keep-alive).
+    Raises ServerStopping once the server is shutting down, so the stream can end."""
+    if stopping.is_set():
+        raise ServerStopping
+    get, stop = asyncio.ensure_future(q.get()), asyncio.ensure_future(stopping.wait())
+    try:
+        await asyncio.wait({get, stop}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stop.cancel()
+        if not get.done():
+            get.cancel()
+    if get.done() and not get.cancelled():
+        return get.result()
+    if stopping.is_set():
+        raise ServerStopping
+    return None
+
+
+MAX_DOCS = 8
+MAX_DOC_TEXT = 50_000          # characters of text kept per document
+MAX_DOC_TOTAL = 200_000        # characters of text kept across all documents
+MAX_PDF_BYTES = 10 * 1024 * 1024
+
+
+def _pdf_text(raw: bytes) -> str:
+    try:
+        import io
+        from pypdf import PdfReader
+    except ImportError:
+        raise HTTPException(400, "PDF attachments need the pypdf package on the server")
+    try:
+        reader = PdfReader(io.BytesIO(raw))
+        return "\n".join((page.extract_text() or "") for page in reader.pages)
+    except Exception as exc:  # noqa: BLE001 - a corrupt or encrypted PDF
+        raise HTTPException(400, f"Could not read the PDF: {str(exc)[:200]}") from exc
+
+
+def _prepare_documents(docs) -> list[dict]:
+    """Validate document attachments and return [{name, text}] with the text capped."""
+    if not isinstance(docs, list):
+        raise HTTPException(400, "Documents must be a list")
+    if len(docs) > MAX_DOCS:
+        raise HTTPException(400, f"Attach up to {MAX_DOCS} documents per message")
+    out, total = [], 0
+    for d in docs:
+        if not isinstance(d, dict):
+            raise HTTPException(400, "Each document needs a name")
+        name = " ".join(str(d.get("name") or "").split())[:200]
+        if not name:
+            raise HTTPException(400, "Each document needs a name")
+        text, data = d.get("text"), d.get("data")
+        if data:
+            import base64, binascii
+            try:
+                raw = base64.b64decode(data, validate=True)
+            except (ValueError, binascii.Error):
+                raise HTTPException(400, f"{name} is not a valid file")
+            if len(raw) > MAX_PDF_BYTES:
+                raise HTTPException(400, f"{name} must be 10 MB or smaller")
+            text = _pdf_text(raw)
+        text = str(text or "")
+        if not text.strip():
+            raise HTTPException(400, f"{name} is empty or couldn't be read as text")
+        text = text[:MAX_DOC_TEXT]
+        if total >= MAX_DOC_TOTAL:
+            text = ""
+        else:
+            text = text[:MAX_DOC_TOTAL - total]
+        total += len(text)
+        if text.strip():
+            out.append({"name": name, "text": text})
+    return out
+
+
+def _chat_context(s: "Send", u, messages: list, connection) -> dict:
+    """What a chat reply runs with: settings, tools on or off, and the model history (system prompt first).
+    The cache warm-up builds its request from the same, so it matches the real one."""
+    settings = tasks.user_settings(u["id"])
+    # Incognito images aren't saved: they come back inline and live only in the open page.
+    images = ({"url": settings["comfyui_url"], "workflow": settings["image_workflow"], "owner": None if s.incognito else u["id"]}
+              if settings.get("comfyui_url") and settings.get("image_workflow") else None)
+    if s.incognito and not s.incognito_personalization:
+        settings = {"temp": settings.get("temp", 0.7), "memory": False}
+    use_mcp = s.mcp and bool(mcp.conns) and not s.incognito
+    tool_budget = limits.get()["chat"]
+    history = [{"role": "system", "content": agent.system_prompt(settings, web=s.web, mcp_on=use_mcp,
+                                                                  task_mode=False, budget=tool_budget,
+                                                                  memories=None if s.incognito and not s.incognito_personalization else tasks.memories_for(u["id"], settings), incognito=s.incognito, model_name=connection["model"] if connection else None,
+                                                                  images=bool(images),
+                                                                  use_browser=agent.browser_offered(s.web, u["id"], "incognito" if s.incognito else "chat"))}]
+    for m in messages:
+        content = m["content"]
+        if m.get("documents"):
+            docs = "\n\n".join(f"--- Attached document: {d['name']} ---\n{d['text']}" for d in m["documents"])
+            content = f"{docs}\n\n{content}" if content else docs
+        if m.get("images"):
+            content = [{"type": "text", "text": content or "Describe this image."}] + [
+                {"type": "image_url", "image_url": {"url": image}} for image in m["images"]]
+        if m.get("image_prompts"):
+            m = {**m, "steps": [{"type": "image", "url": "inline", "prompt": p[:1000]} for p in m["image_prompts"]]}
+        history += agent.replay({**m, "content": content})
+    return {"settings": settings, "images": images, "use_mcp": use_mcp, "tool_budget": tool_budget, "history": history}
 
 
 @app.post("/api/chat")
@@ -660,6 +812,8 @@ async def chat(s: Send, u=Depends(current_user)):
     import re
     if s.incognito and s.chat_id:
         raise HTTPException(400, "Incognito chats cannot reference saved chats")
+    if s.chat_id and s.chat_id in live_replies:
+        raise HTTPException(409, "A reply is still being written in this chat. Stop it first.")
     if s.incognito_history and not s.incognito:
         raise HTTPException(400, "Incognito history requires incognito mode")
     private_messages = [message.model_dump() for message in s.incognito_history] if s.incognito else []
@@ -677,6 +831,10 @@ async def chat(s: Send, u=Depends(current_user)):
             raise HTTPException(400, "Invalid image attachment")
         if len(raw) > 5 * 1024 * 1024:
             raise HTTPException(400, "Each image must be 5 MB or smaller")
+    documents = _prepare_documents([d.model_dump() for d in s.documents])
+    for message in private_messages:
+        if message.get("documents"):
+            message["documents"] = _prepare_documents(message["documents"])
     if s.incognito:
         c = {"id": None, "title": "Incognito"}
         messages = private_messages
@@ -684,7 +842,7 @@ async def chat(s: Send, u=Depends(current_user)):
         c = _chat(s.chat_id, u)
         messages = c["messages"]
     else:
-        if not s.content and not s.images:
+        if not s.content and not s.images and not documents:
             raise HTTPException(400, "Empty message")
         c = {"id": secrets.token_urlsafe(9), "title": "New conversation"}
         messages = []
@@ -697,39 +855,25 @@ async def chat(s: Send, u=Depends(current_user)):
         elif s.edit_index is not None:
             if not (0 <= s.edit_index < len(messages)) or messages[s.edit_index]["role"] != "user" or not s.content:
                 raise HTTPException(400, "Bad edit")
-            messages = messages[: s.edit_index] + [{"role": "user", "content": s.content or "", "images": s.images}]
+            old_docs = messages[s.edit_index].get("documents")
+            messages = messages[: s.edit_index] + [{"role": "user", "content": s.content or "", "images": s.images, "sent": time.time(),
+                                                   **({"documents": old_docs} if old_docs else {})}]
         else:
-            if not s.content and not s.images:
+            if not s.content and not s.images and not documents:
                 raise HTTPException(400, "Empty message")
-            messages.append({"role": "user", "content": s.content or "", "images": s.images})
+            messages.append({"role": "user", "content": s.content or "", "images": s.images, "sent": time.time(),
+                             **({"documents": documents} if documents else {})})
     if not messages or messages[-1]["role"] != "user":
         raise HTTPException(400, "Nothing to answer")
     if not s.incognito:
         db.update("chats", c["id"], messages=messages, updated=time.time(), connection_id=s.connection_id, model_label=connection["model"] if connection else "Qwen4-35B-A3B")
 
-    settings = tasks.user_settings(u["id"])
-    # Incognito images aren't saved: they come back inline and live only in the open page.
-    images = ({"url": settings["comfyui_url"], "workflow": settings["image_workflow"], "owner": None if s.incognito else u["id"]}
-              if settings.get("comfyui_url") and settings.get("image_workflow") else None)
-    if s.incognito and not s.incognito_personalization:
-        settings = {"temp": settings.get("temp", 0.7), "memory": False}
-    use_mcp = s.mcp and bool(mcp.conns) and not s.incognito
-    tool_budget = limits.get()["chat"]
-    history = [{"role": "system", "content": agent.system_prompt(settings, web=s.web, mcp_on=use_mcp,
-                                                                  task_mode=False, budget=tool_budget,
-                                                                  memories=None if s.incognito and not s.incognito_personalization else tasks.memories_for(u["id"], settings), incognito=s.incognito, model_name=connection["model"] if connection else None,
-                                                                  images=bool(images))}]
-    for m in messages:
-        content = m["content"]
-        if m.get("images"):
-            content = [{"type": "text", "text": content or "Describe this image."}] + [
-                {"type": "image_url", "image_url": {"url": image}} for image in m["images"]]
-        if m.get("image_prompts"):
-            m = {**m, "steps": [{"type": "image", "url": "inline", "prompt": p[:1000]} for p in m["image_prompts"]]}
-        history += agent.replay({**m, "content": content})
+    ctx = _chat_context(s, u, messages, connection)
+    settings, images, use_mcp, tool_budget, history = ctx["settings"], ctx["images"], ctx["use_mcp"], ctx["tool_budget"], ctx["history"]
 
     queue: asyncio.Queue = asyncio.Queue()
     partial = {"content": "", "reasoning": "", "steps": []}
+    live = LiveReply(u["id"], partial)
 
     async def on_event(kind, payload):
         if kind == "content":
@@ -787,21 +931,19 @@ async def chat(s: Send, u=Depends(current_user)):
             return
         db.update("chats", c["id"], messages=messages + [msg], updated=time.time())
 
-    async def stream():
-        active_key = c["id"] or secrets.token_urlsafe(9)
-        titles.active.add(active_key)
+    async def runner():
+        """Runs the reply to the end even if nobody is watching, so a refresh or another device can rejoin it."""
         job = asyncio.create_task(work())
+        live.job = job
         saved = False
         try:
-            if not s.incognito:
-                yield _sse({"t": "chat", "id": c["id"], "title": c["title"]})
-            else:
-                yield _sse({"t": "incognito"})
             while True:
                 try:
-                    ev = await asyncio.wait_for(queue.get(), 15)
-                except TimeoutError:     # e.g. waiting for an answer: keep proxies from closing a quiet stream
-                    yield ": keep-alive\n\n"
+                    ev = await _next_event(queue)
+                except ServerStopping:   # the partial reply is saved below, as when the user stops it
+                    break
+                if ev is None:
+                    live.send(None)
                     continue
                 if ev["t"] == "done":
                     if not any(st.get("type") == "image" and st.get("url") for st in ev["message"].get("steps") or []):
@@ -809,11 +951,13 @@ async def chat(s: Send, u=Depends(current_user)):
                     save(ev["message"]); saved = True
                 elif ev["t"] == "error":
                     save({**partial, "content": partial["content"].strip(), "error": ev["error"]}); saved = True
-                yield _sse(ev)
+                live.send(ev)
                 if ev["t"] in ("done", "error"):
                     break
+        except asyncio.CancelledError:
+            pass
         finally:
-            if not saved:     # disconnected or stopped: keep the partial reply
+            if not saved:     # stopped: keep the partial reply
                 job.cancel()
                 await asyncio.gather(job, return_exceptions=True)
                 for st in partial["steps"]:
@@ -821,10 +965,87 @@ async def chat(s: Send, u=Depends(current_user)):
                     if st.get("status") == "waiting":     # an unanswered question
                         st["status"] = "stopped"
                 save({**partial, "content": partial["content"] or "*(stopped)*"})
+                live.send({"t": "stopped"})
             titles.active.discard(active_key)
+            if live_replies.get(c["id"]) is live:
+                live_replies.pop(c["id"], None)
+            live.send(END)
 
-    return StreamingResponse(stream(), media_type="text/event-stream",
+    active_key = c["id"] or secrets.token_urlsafe(9)
+    titles.active.add(active_key)
+    if c["id"]:
+        live_replies[c["id"]] = live
+    sub = live.subscribe(snapshot=False)
+    live.runner = asyncio.create_task(runner())
+    first = _sse({"t": "chat", "id": c["id"], "title": c["title"]}) if not s.incognito else _sse({"t": "incognito"})
+    # Incognito replies can't be rejoined, so closing the page still stops them.
+    return StreamingResponse(_follow(live, sub, first, stop_on_leave=s.incognito), media_type="text/event-stream",
                              headers={"X-Accel-Buffering": "no"})
+
+
+END = object()
+
+
+class LiveReply:
+    """A chat reply being written, and the open pages following it."""
+    def __init__(self, user_id, partial):
+        self.user_id, self.partial, self.subs = user_id, partial, []
+        self.job = self.runner = None
+
+    def subscribe(self, snapshot=True):
+        q: asyncio.Queue = asyncio.Queue()
+        if snapshot:
+            q.put_nowait({"t": "snapshot", "v": json.loads(json.dumps(self.partial, default=str))})
+        self.subs.append(q)
+        return q
+
+    def send(self, ev):
+        for q in list(self.subs):
+            q.put_nowait(ev)
+
+
+# chat id -> the reply being written in it
+live_replies: dict[str, LiveReply] = {}
+
+
+async def _follow(live: LiveReply, q: asyncio.Queue, first: str | None, stop_on_leave=False):
+    try:
+        if first:
+            yield first
+        while True:
+            try:
+                ev = await _next_event(q)
+            except ServerStopping:
+                break
+            if ev is END:
+                break
+            yield ": keep-alive\n\n" if ev is None else _sse(ev)
+    finally:
+        if q in live.subs:
+            live.subs.remove(q)
+        if stop_on_leave and live.runner and not live.runner.done():
+            live.runner.cancel()
+            await asyncio.gather(live.runner, return_exceptions=True)
+
+
+@app.get("/api/chats/{cid}/live")
+async def follow_chat(cid: str, u=Depends(current_user)):
+    _chat(cid, u)
+    live = live_replies.get(cid)
+    if not live or live.user_id != u["id"]:
+        raise HTTPException(404, "No reply is being written")
+    return StreamingResponse(_follow(live, live.subscribe(), None), media_type="text/event-stream",
+                             headers={"X-Accel-Buffering": "no"})
+
+
+@app.post("/api/chats/{cid}/stop")
+async def stop_chat(cid: str, u=Depends(current_user)):
+    _chat(cid, u)
+    live = live_replies.get(cid)
+    if live and live.user_id == u["id"] and live.runner:
+        live.runner.cancel()
+        await asyncio.gather(live.runner, return_exceptions=True)
+    return {"ok": True}
 
 
 # ask_user questions waiting in open chat streams: step id -> (user id, future for the answer)
@@ -834,6 +1055,176 @@ chat_questions: dict[str, tuple[int, asyncio.Future]] = {}
 class ChatAnswer(BaseModel):
     step: str = Field(min_length=1, max_length=200)
     answer: str = Field(min_length=1, max_length=4000)
+
+
+# ======================================================================= check-ins
+@app.get("/api/checkins")
+def get_checkins(u=Depends(current_user)):
+    return checkins.overview(u["id"])
+
+
+@app.get("/api/checkins/badge")
+def checkins_badge(u=Depends(current_user)):
+    return {"unseen": checkins.unseen(u["id"]), "running": checkins.running(u["id"])}
+
+
+@app.post("/api/checkins/run")
+async def run_checkin(u=Depends(current_user)):
+    try:
+        return {"id": checkins.start(u["id"], "manual")}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.put("/api/checkins/settings")
+def put_checkin_settings(data: dict, u=Depends(current_user)):
+    try:
+        cfg = checkins.update(u["id"], data, is_admin=bool(u.get("is_admin")))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return checkins.public(cfg)
+
+
+@app.post("/api/checkins/seen")
+def checkins_seen(u=Depends(current_user)):
+    db.run("UPDATE checkin_items SET seen=1 WHERE user_id=? AND seen=0", u["id"])
+    return {"ok": True}
+
+
+class CheckinItemChange(BaseModel):
+    status: Literal["open", "done", "dismissed", "snoozed"]
+    snooze_hours: float = Field(default=24, ge=0.25, le=24 * 60)
+
+
+@app.post("/api/checkins/items/{iid}")
+def change_checkin_item(iid: int, ch: CheckinItemChange, u=Depends(current_user)):
+    if not db.one("SELECT id FROM checkin_items WHERE id=? AND user_id=?", iid, u["id"]):
+        raise HTTPException(404, "No such item")
+    until = time.time() + ch.snooze_hours * 3600 if ch.status == "snoozed" else None
+    db.run("UPDATE checkin_items SET status=?, snooze_until=?, updated=?, seen=1 WHERE id=?", ch.status, until, time.time(), iid)
+    return {"ok": True}
+
+
+@app.post("/api/checkins/test")
+async def test_checkin_sources(u=Depends(current_user)):
+    """Read the saved mailbox and calendars once, to show the user they work."""
+    cfg = checkins.load(u["id"])
+    out = {}
+    mail = checkins.email_config(cfg)
+    if mail:
+        try:
+            messages = await mailbox.list_messages(mail, days=7, limit=5)
+            out["email"] = {"ok": True, "detail": f"{len(messages)} email{'' if len(messages) == 1 else 's'} in the last week" + (f", newest: {messages[0]['subject'][:80]}" if messages else "")}
+        except Exception as exc:  # noqa: BLE001
+            out["email"] = {"ok": False, "detail": str(exc)[:300] or type(exc).__name__}
+    zone = clock.zone(tasks.user_settings(u["id"]))
+    start = datetime.now(zone).astimezone(zone) if zone else datetime.now().astimezone()
+    out["calendars"] = []
+    for c in cfg.get("calendars") or []:
+        try:
+            text = await calendars.fetch(checkins._secret(c["url"]), allow_private=bool(u.get("is_admin")))
+            events = calendars.events_between(text, start, start + timedelta(days=7), start.tzinfo, c["name"])
+            out["calendars"].append({"name": c["name"], "ok": True, "detail": f"{len(events)} events in the next week"
+                                     + (f", next: {events[0]['title'][:80]}" if events else "")})
+        except Exception as exc:  # noqa: BLE001
+            out["calendars"].append({"name": c["name"], "ok": False, "detail": str(exc)[:300] or type(exc).__name__})
+    return out
+
+
+# ---- cache warm-up: while the user types, the model server reads the conversation so far (agent.warm_cache)
+class Warm(BaseModel):
+    connection_id: int | None = Field(default=None, gt=0)
+    model: str | None = Field(default=None, max_length=200)
+    web: bool = True
+    think: bool = False
+    reasoning_level: Literal["off", "low", "high", "xhigh"] | None = None
+    mcp: bool = True
+
+
+WARM_AGAIN_SECONDS = 300
+_warmed: dict[str, tuple[float, str]] = {}        # conversation -> (when, what was warmed)
+_warming: set[str] = set()
+
+
+def _warm_skip(connection, key: str, version: str) -> str | None:
+    """Why not to warm this now, or None. Only models on this machine or the local network: a cloud API would
+    charge for it, and a buddy's GPU isn't ours to keep busy."""
+    if connection is None:
+        if model_manager.state != "ready":
+            return "model not loaded"
+    elif connection.get("kind") == "anthropic" or not providers._metered(connection):
+        return "not a local model"
+    if key in _warming:
+        return "already warming"
+    when, what = _warmed.get(key, (0, ""))
+    if what == version and time.time() - when < WARM_AGAIN_SECONDS:
+        return "warmed recently"
+    return None
+
+
+async def _run_warm(key: str, version: str, job) -> dict:
+    _warming.add(key)
+    try:
+        result = await job
+        if result.get("warmed"):
+            _warmed[key] = (time.time(), version)
+            for old in [k for k, (t, _) in _warmed.items() if time.time() - t > 3600]:
+                _warmed.pop(old, None)
+        return result
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        return {"warmed": False, "reason": str(exc)[:200] or type(exc).__name__}
+    finally:
+        _warming.discard(key)
+
+
+@app.post("/api/chats/{cid}/warm")
+async def warm_chat(cid: str, w: Warm, u=Depends(current_user)):
+    c = _chat(cid, u)
+    try:
+        connection = providers.get(w.connection_id, u["id"], w.model)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    messages = c["messages"]
+    if not messages or messages[-1]["role"] != "assistant" or cid in titles.active:
+        return {"warmed": False, "reason": "nothing to warm"}
+    key = f"chat:{cid}"
+    version = hashlib.sha256(json.dumps([len(messages), str(messages[-1].get("content"))[-500:], w.model_dump()],
+                                        sort_keys=True).encode()).hexdigest()
+    reason = _warm_skip(connection, key, version)
+    if reason:
+        return {"warmed": False, "reason": reason}
+    s = Send(connection_id=w.connection_id, model=w.model, chat_id=cid, web=w.web, think=w.think,
+             reasoning_level=w.reasoning_level, mcp=w.mcp)
+    ctx = _chat_context(s, u, messages, connection)
+
+    async def no_questions(step):     # the warm-up never gets as far as asking anything
+        return ""
+
+    async def job():
+        async with providers.model_lease(connection):
+            return await agent.run_agent(ctx["history"], settings=ctx["settings"], web=w.web, think=w.think, use_mcp=ctx["use_mcp"],
+                                         budget=ctx["tool_budget"], user_id=u["id"], use_memory=ctx["settings"].get("memory", True),
+                                         usage_kind="chat", reasoning_level=w.reasoning_level, connection=connection,
+                                         affinity=key, helpers=True, images=ctx["images"], ask=no_questions, warm=True)
+    return await _run_warm(key, version, job())
+
+
+@app.post("/api/code/sessions/{sid}/warm")
+async def warm_code_session(sid: str, w: Warm, u=Depends(current_user)):
+    s = _code_session(sid, u)
+    options = {k: v for k, v in {"connection_id": w.connection_id, "model": w.model, "web": w.web,
+                                 "reasoning_level": w.reasoning_level}.items() if v is not None}
+    try:
+        connection = providers.get(options.get("connection_id", s["options"].get("connection_id")), u["id"],
+                                   options.get("model", s["options"].get("model")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    key = f"code:{sid}"
+    version = hashlib.sha256(json.dumps([len(s["history"]), s["mode"], options], sort_keys=True, default=str).encode()).hexdigest()
+    reason = _warm_skip(connection, key, version)
+    if reason:
+        return {"warmed": False, "reason": reason}
+    return await _run_warm(key, version, coder.warm(s, options))
 
 
 @app.post("/api/chat/answer")
@@ -1144,10 +1535,11 @@ def rename_device(did: int, p: DevicePatch, u=Depends(current_user)):
 
 @app.delete("/api/devices/{did}")
 async def delete_device(did: int, u=Depends(current_user)):
-    devices.get_for(u["id"], did)
+    device = devices.get_for(u["id"], did)
     for sid in [s["id"] for s in coder.list_for(u["id"], did)]:
         coder.stop(sid)
     devices.remove(did)
+    audit.log(u["id"], "Device removed", device["name"] if device else str(did))
     return {"ok": True}
 
 
@@ -1175,7 +1567,11 @@ def agent_pair(p: PairIn, request: Request):
     ip = request.client.host if request.client else "?"
     auth.check_rate(ip)
     try:
-        return devices.pair(p.code, p.name, p.info)
+        result = devices.pair(p.code, p.name, p.info)
+        dev = db.one("SELECT user_id, name FROM devices WHERE id=?", result["device_id"])
+        if dev:
+            audit.log(dev["user_id"], "Device paired", dev["name"])
+        return result
     except ValueError as exc:
         auth.record_fail(ip)
         raise HTTPException(401, str(exc)) from exc
@@ -1287,7 +1683,9 @@ async def share_pair(data: ShareInviteIn, u=Depends(current_user)):
 
 @app.delete("/api/share/buddies/{peer}")
 async def share_remove(peer: str, u=Depends(current_user)):
+    buddy = db.one("SELECT name FROM share_buddies WHERE user_id=? AND peer=?", u["id"], peer)
     await share.remove(u["id"], peer)
+    audit.log(u["id"], "Buddy removed", buddy["name"] if buddy else peer)
     return await share.overview(u["id"])
 
 
@@ -1479,8 +1877,10 @@ async def code_events(sid: str, request: Request, u=Depends(current_user)):
             yield _sse({"t": "snapshot", "session": snapshot})
             while True:
                 try:
-                    event = await asyncio.wait_for(q.get(), 15)
-                except asyncio.TimeoutError:
+                    event = await _next_event(q)
+                except ServerStopping:
+                    break
+                if event is None:
                     if await request.is_disconnected():
                         break
                     yield ": ping\n\n"
@@ -1488,6 +1888,67 @@ async def code_events(sid: str, request: Request, u=Depends(current_user)):
                 yield event
         finally:
             coder.unsubscribe(sid, q)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+
+# ======================================================================= browser
+class BrowserInput(BaseModel):
+    kind: Literal["move", "down", "up", "wheel", "key", "text", "open", "new_tab", "back", "forward", "reload",
+                  "switch_tab", "close_tab"]
+    x: float | None = None
+    y: float | None = None
+    dx: float | None = None
+    dy: float | None = None
+    button: str | None = Field(default=None, max_length=10)
+    count: int | None = Field(default=None, ge=1, le=3)
+    key: str | None = Field(default=None, max_length=60)
+    text: str | None = Field(default=None, max_length=5000)
+    url: str | None = Field(default=None, max_length=4000)
+    tab: int | None = Field(default=None, ge=1, le=100)
+
+
+@app.get("/api/browser")
+async def browser_state(u=Depends(current_user)):
+    return await browser.public_state(u["id"])
+
+
+@app.post("/api/browser/input")
+async def browser_input(data: BrowserInput, u=Depends(current_user)):
+    try:
+        await browser.user_input(u["id"], data.model_dump())
+    except browser.BrowserError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except Exception as exc:  # noqa: BLE001   (Playwright: the page navigated away mid-click and the like)
+        raise HTTPException(409, (str(exc).splitlines() or ["The browser couldn't do that"])[0][:300]) from None
+    return {"ok": True}
+
+
+@app.post("/api/browser/close")
+async def browser_close(u=Depends(current_user)):
+    await browser.close(u["id"])
+    return {"ok": True}
+
+
+@app.get("/api/browser/stream")
+async def browser_stream(request: Request, u=Depends(current_user)):
+    q = await browser.watch(u["id"])
+
+    async def stream():
+        try:
+            while True:
+                try:
+                    event = await _next_event(q)
+                except ServerStopping:
+                    break
+                if event is None:
+                    if await request.is_disconnected():
+                        break
+                    yield ": ping\n\n"
+                    continue
+                yield event
+        finally:
+            await browser.unwatch(u["id"], q)
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
@@ -1508,15 +1969,28 @@ def main():
     port = int(os.environ.get("ENCORE_PORT") or os.environ.get("QWEN_PORT", "8080"))
     print(f"encore running at http://localhost:{port}" + (f"  (also on your network via {host})" if host != "127.0.0.1" else ""), flush=True)
     share_port = os.environ.get("ENCORE_SHARE_PORT")
+
+    class Server(uvicorn.Server):
+        """Ends the dashboard's live streams as soon as it's told to stop (see `stopping`)."""
+        async def serve(self, sockets=None):
+            self.loop = asyncio.get_running_loop()
+            await super().serve(sockets)
+
+        def handle_exit(self, sig, frame):
+            super().handle_exit(sig, frame)
+            self.loop.call_soon_threadsafe(stopping.set)     # this runs in a signal handler
+
+    # Whatever is still running this long after the stop signal (a buddy's long reply, say) is cut off.
+    grace = {"timeout_graceful_shutdown": 5}
     if not share_port:
-        uvicorn.run(app, host=host, port=port, log_level="warning")
+        Server(uvicorn.Config(app, host=host, port=port, log_level="warning", **grace)).run()
         return
     # GPU sharing: buddies reach only this second server, which serves the OpenAI chat API and nothing else.
     share_host = os.environ.get("ENCORE_SHARE_HOST") or host
     print(f"GPU sharing gateway on {share_host}:{share_port}", flush=True)
-    servers = [uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning")),
-               uvicorn.Server(uvicorn.Config(share.gateway, host=share_host, port=int(share_port), log_level="warning",
-                                             access_log=False, lifespan="off"))]
+    servers = [Server(uvicorn.Config(app, host=host, port=port, log_level="warning", **grace)),
+               Server(uvicorn.Config(share.gateway, host=share_host, port=int(share_port), log_level="warning",
+                                     access_log=False, lifespan="off", **grace))]
 
     async def serve():
         # Each server takes the stop signal in turn, so when one stops, stop the other too.

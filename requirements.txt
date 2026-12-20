@@ -5,3 +5,5 @@ mcp
 ddgs
 psutil
 cryptography
+pypdf
+playwright

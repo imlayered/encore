@@ -39,13 +39,17 @@ async def tick(remote_only=False):
             {"role": m["role"], "content": m.get("content", "")[:900]} for m in c["messages"][-4:]
         ]} for c in chats]
         try:
-            connection = providers.system_connection(uid, connection_id)
-            if connection:
+            async def via(connection):
                 result = await agent.run_agent([
                     {"role":"system","content":"Return only a JSON array of 4 useful next requests based on these chats. Each object must have title, description, and prompt strings. Do not repeat answered requests."},
                     {"role":"user","content":json.dumps(context)}],settings={},web=False,think=False,use_mcp=False,budget=0,
                     user_id=uid,usage_kind="suggestions",connection=connection | {"max_tokens":3000})
-                text = result["content"].strip()
+                if result.get("error") or not (result.get("content") or "").strip():
+                    raise RuntimeError(result.get("error") or "empty reply")
+                return result["content"].strip()
+            candidates = providers.system_connections(uid, connection_id)
+            if candidates != [None]:
+                text = await providers.with_fallback(uid, connection_id, via, "Suggestions")
             else:
                 async with httpx.AsyncClient(timeout=60) as client:
                     response = await client.post(f"{agent.LLAMA}/v1/chat/completions", json={

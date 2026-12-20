@@ -152,6 +152,27 @@ class SystemModelTest(unittest.TestCase):
         self.assertTrue(providers.system_model_set(1))
         self.client.delete(f'/api/model-connections/{system_conn}')
         self.assertEqual(providers.system_connection(1,chat_conn)['model'],'chat-model')   # removed → automatic again
+    def test_a_failing_system_model_falls_back_to_the_default_model(self):
+        import asyncio
+        from backend import providers
+        add=lambda name:self.client.post('/api/model-connections',json={'name':name,'kind':'openai','base_url':f'http://{name}.test/v1'}).json()['id']
+        chat_conn,system_conn,default_conn=add('chat'),add('system'),add('default')
+        self.client.put('/api/settings',json={'system_connection_id':system_conn,'system_model':'small-model',
+                                              'default_connection_id':default_conn,'default_model':'main-model'})
+        db.run("INSERT INTO chats(id,user_id,title,updated,connection_id,model_label) VALUES('c',1,'t',1,?,'chat-model')",chat_conn)
+        order=[(c['id'],c['model']) for c in providers.system_connections(1,chat_conn)]
+        self.assertEqual(order[:2],[(system_conn,'small-model'),(default_conn,'main-model')])
+        self.assertEqual(order[2][0],chat_conn)
+        tried=[]
+        async def job(connection):
+            tried.append(connection['model'])
+            if connection['model']=='small-model':raise RuntimeError('system model is down')
+            return 'title from '+connection['model']
+        self.assertEqual(asyncio.run(providers.with_fallback(1,chat_conn,job)),'title from main-model')
+        self.assertEqual(tried,['small-model','main-model'])
+        async def always_fails(connection):raise RuntimeError('down: '+connection['model'])
+        with self.assertRaisesRegex(RuntimeError,'down'):
+            asyncio.run(providers.with_fallback(1,chat_conn,always_fails))
 
 class KeepLoadedAndDurationTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

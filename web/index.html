@@ -12,7 +12,7 @@
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="icon" id="favicon" href="/icons/favicon.svg" type="image/svg+xml">
 <link rel="alternate icon" href="/icons/icon-192.png" type="image/png">
-<link rel="stylesheet" href="/style.css?v=share-forever-1">
+<link rel="stylesheet" href="/style.css?v=live-1">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute">
@@ -49,12 +49,15 @@
   <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></symbol>
   <symbol id="i-usage" viewBox="0 0 24 24"><path d="M4 3v17h17M8 16v-5M13 16V7M18 16V4"/></symbol>
   <symbol id="i-pin" viewBox="0 0 24 24"><path d="m16 3 5 5-4 2-3 6-3-3-6 6M11 13l-3-3 6-3 2-4"/></symbol>
-  <symbol id="i-plus"viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5"/><path d="m16 7 5 5-5 5"/><path d="m14 4-4 16"/></symbol>
   <symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
   <symbol id="i-device" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-browser" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><path d="M6.5 6.5h.01M9 6.5h.01"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></symbol>
 </svg>
 
 <!-- Login / first-run setup -->
@@ -112,6 +115,7 @@
       <button class="side-btn" id="newChat"><svg class="i"><use href="#i-new"/></svg>New chat</button>
       <button class="side-btn" id="navTasks"><svg class="i"><use href="#i-tasks"/></svg>Tasks<span id="taskBadge"></span></button>
       <button class="side-btn" id="navSched"><svg class="i"><use href="#i-clock"/></svg>Scheduled</button>
+      <button class="side-btn" id="navCheckins"><svg class="i"><use href="#i-bell"/></svg>Agent<span id="checkinBadge"></span></button>
       <button class="side-btn" id="navAgents"><svg class="i"><use href="#i-code"/></svg>Code<span id="agentBadge"></span></button>
       <button class="side-btn" id="openSearch"><svg class="i"><use href="#i-search"/></svg>Search chats<kbd>Ctrl K</kbd></button>
     </div>
@@ -136,6 +140,7 @@
       <span class="title">encore</span>
       <span class="status wait" id="status" role="status" aria-label="Busy" title="Busy"><svg class="status-symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path id="statusMark" d="M9 12h6"/></svg></span>
       <button class="ctx-btn" id="ctxBtn" hidden aria-haspopup="dialog" aria-expanded="false" aria-controls="ctxMenu"><svg class="ctx-ring" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><circle class="ctx-ring-fill" id="ctxRingFill" cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray="0 100"/></svg><span id="ctxBtnLabel"></span></button>
+      <button class="icon-btn" id="browserBtn" title="Browser" aria-label="Show the browser" aria-pressed="false" aria-controls="browserPane"><svg class="i"><use href="#i-browser"/></svg></button>
       <button class="icon-btn" id="incognitoToggle" title="Start incognito chat" aria-label="Start incognito chat" aria-pressed="false"><svg class="i"><use href="#i-incognito"/></svg></button>
       <button class="icon-btn" id="newChat2" title="New chat (Ctrl+Shift+O)"><svg class="i"><use href="#i-new"/></svg></button>
     <div class="incognito-options" id="incognitoOptions" hidden><button class="incognito-personalization" id="incognitoPersonalization" role="switch" aria-checked="false" aria-label="Include saved personalization in incognito" title="Include memories, display name and custom instructions"><svg class="i"><use href="#i-user"/></svg><span>Personalization</span><span id="incognitoPersonalizationValue">Off</span></button></div>
@@ -149,11 +154,13 @@
         <div class="composer-progress" id="composerProgress" hidden><span class="kaomoji" aria-hidden="true">(=｀ω´=)</span><span id="generationLabel" role="status">Working on it…</span></div>
         <div id="attachments" class="attachments" hidden></div>
         <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <input id="docInput" type="file" accept=".pdf,.txt,.md,.markdown,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.log,.py,.js,.ts,.java,.c,.cpp,.rs,.go,.rb,.sh,.sql,.toml,text/plain,text/markdown,text/csv,application/pdf" multiple hidden>
         <div class="composer-input-row"><textarea id="input" rows="1" placeholder="Ask anything"></textarea><button class="model-selector" id="modelSelector" title="Choose model" aria-label="Choose model" aria-haspopup="menu" aria-expanded="false" aria-controls="modelSelectMenu"><span>Choose model</span><svg class="i"><use href="#i-chev"/></svg></button></div>
         <div class="comp-row">
           <button class="icon-btn composer-plus" id="composerPlus" title="Add images and tools" aria-label="Add images and tools" aria-haspopup="true" aria-expanded="false" aria-controls="composerMenu"><svg class="i"><use href="#i-plus"/></svg></button>
           <div id="composerMenu" class="composer-menu" popover="auto" aria-label="Images and tools">
             <button id="attachImage"><svg class="i"><use href="#i-plus"/></svg><span>Upload images</span></button>
+            <button id="attachDoc"><svg class="i"><use href="#i-page"/></svg><span>Attach documents</span></button>
             <div class="composer-menu-divider"></div>
             <button id="webToggle" aria-pressed="false"><svg class="i"><use href="#i-globe"/></svg><span>Search the web</span></button>
             <button id="mcpToggle" aria-pressed="false" hidden><svg class="i"><use href="#i-plug"/></svg><span>Connected apps</span></button>
@@ -161,12 +168,31 @@
           <span class="background-tooltip-anchor" id="bgTooltipAnchor" tabindex="-1" role="group" aria-label="Background" aria-describedby="bgTooltip"><button class="toggle" id="bgToggle" aria-describedby="bgTooltip"><svg class="i"><use href="#i-bg"/></svg>Background</button><span class="background-tooltip" id="bgTooltip" role="tooltip">Run as a background task</span></span>
           <div class="composer-spacer"></div>
           <button class="toggle" id="thinkToggle" title="Reasoning level" aria-haspopup="true" aria-expanded="false" aria-controls="reasoningMenu"><svg class="i"><use href="#i-bulb"/></svg><span id="thinkLevelLabel">Think</span></button>
-          <div id="reasoningMenu" class="reasoning-menu" popover="auto"><div class="reasoning-header"><span><svg class="i"><use href="#i-bulb"/></svg>Reasoning</span><button class="icon-btn" id="closeReasoning" aria-label="Close reasoning"><svg class="i"><use href="#i-x"/></svg></button></div><div class="reasoning-rail" id="reasoningRail"><div class="reasoning-selection" aria-hidden="true"></div><div class="reasoning-options" aria-hidden="true"><span class="reasoning-option" data-effort="0"><svg class="i"><use href="#i-power"/></svg><span>Off</span></span><span class="reasoning-option" data-effort="1"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="" style="height:9px"></i><i class="" style="height:12px"></i><i class="" style="height:15px"></i></span><span>Low</span></span><span class="reasoning-option" data-effort="2"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="lit" style="height:9px"></i><i class="lit" style="height:12px"></i><i class="" style="height:15px"></i></span><span>High</span></span><span class="reasoning-option" data-effort="3"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="lit" style="height:9px"></i><i class="lit" style="height:12px"></i><i class="lit" style="height:15px"></i></span><span>Extra High</span></span></div><input id="reasoningSlider" type="range" min="0" max="3" step="1" value="0" aria-label="Reasoning level" aria-valuetext="Off"></div></div>
+          <div id="reasoningMenu" class="reasoning-menu" popover="auto"><div class="reasoning-header"><span><svg class="i"><use href="#i-bulb"/></svg>Reasoning</span><button class="icon-btn" id="closeReasoning" aria-label="Close reasoning"><svg class="i"><use href="#i-x"/></svg></button></div><div class="reasoning-rail" id="reasoningRail"><div class="reasoning-selection" aria-hidden="true"></div><div class="reasoning-options" aria-hidden="true"><span class="reasoning-option" data-effort="0"><svg class="i"><use href="#i-power"/></svg><span>Off</span></span><span class="reasoning-option" data-effort="1"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="" style="height:9px"></i><i class="" style="height:12px"></i><i class="" style="height:15px"></i></span><span>Low</span></span><span class="reasoning-option" data-effort="2"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="lit" style="height:9px"></i><i class="lit" style="height:12px"></i><i class="" style="height:15px"></i></span><span>High</span></span><span class="reasoning-option" data-effort="3"><span class="effort-bars"><i class="lit" style="height:6px"></i><i class="lit" style="height:9px"></i><i class="lit" style="height:12px"></i><i class="lit" style="height:15px"></i></span><span>Extra High</span></span></div><input id="reasoningSlider" class="reasoning-slider" type="range" min="0" max="3" step="1" value="0" aria-label="Reasoning level" aria-valuetext="Off"></div></div>
           <button class="send" id="send" disabled title="Send"></button>
         </div>
       </div>
     </div>
   </main>
+  <aside id="browserPane" aria-label="Browser" hidden>
+    <div class="bp-bar">
+      <button class="icon-btn" id="bpBack" title="Back" aria-label="Back"><svg class="i"><use href="#i-back"/></svg></button>
+      <button class="icon-btn" id="bpForward" title="Forward" aria-label="Forward"><svg class="i"><use href="#i-chev"/></svg></button>
+      <button class="icon-btn" id="bpReload" title="Reload" aria-label="Reload"><svg class="i"><use href="#i-redo"/></svg></button>
+      <form id="bpUrlForm" class="bp-url"><input id="bpUrl" placeholder="Enter an address" aria-label="Address" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url"></form>
+      <button class="icon-btn" id="bpZoom" title="Actual size" aria-label="Show the page at actual size" aria-pressed="false"><svg class="i"><use href="#i-search"/></svg></button>
+      <button class="icon-btn" id="bpKeyboard" title="Type into the page" aria-label="Type into the page"><svg class="i"><use href="#i-keyboard"/></svg></button>
+      <button class="icon-btn" id="bpQuit" title="Close the browser and its tabs (sign-ins are kept)" aria-label="Close the browser"><svg class="i"><use href="#i-power"/></svg></button>
+      <button class="icon-btn" id="bpHide" title="Hide" aria-label="Hide the browser"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="bp-tabs" id="bpTabs"></div>
+    <div class="bp-busy" id="bpBusy" hidden></div>
+    <div class="bp-view" id="bpView">
+      <img id="bpImg" alt="" draggable="false" hidden>
+      <div class="bp-empty" id="bpEmpty"></div>
+      <textarea id="bpKeys" class="bp-keys" aria-label="Keyboard input for the browser" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+    </div>
+  </aside>
   <button id="sidebarBackdrop" class="sidebar-backdrop" aria-label="Close navigation" tabindex="-1" hidden></button>
 </div>
 
@@ -208,6 +234,6 @@
 </dialog>
 <div id="imageDropZone" class="image-drop-zone" hidden><div><svg class="i"><use href="#i-plus"/></svg><strong>Drop images to attach</strong><span>PNG, JPEG, WebP or GIF · Up to 4 images, 5 MB each</span></div></div>
 <div id="toasts"></div>
-<script src="/app.js?v=share-forever-1"></script>
+<script src="/app.js?v=live-1"></script>
 </body>
 </html>
