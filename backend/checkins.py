@@ -44,6 +44,7 @@ def public(cfg: dict) -> dict:
     out = {k: v for k, v in cfg.items() if k not in ("email", "calendars")}
     mail = cfg.get("email")
     out["email"] = ({"host": mail["host"], "port": mail.get("port", 993), "username": mail["username"],
+                     "security": mailbox.security(mail), "verify": mail.get("verify", True) is not False,
                      "folder": mail.get("folder") or "INBOX", "has_password": bool(mail.get("password"))} if mail else None)
     out["calendars"] = [{"name": c["name"], "site": c.get("site") or "calendar"} for c in cfg.get("calendars") or []]
     return out
@@ -98,7 +99,9 @@ def update(user_id: int, changes: dict, *, is_admin: bool = False) -> dict:
             if not host or not username or not 1 <= port <= 65535:
                 raise ValueError("Enter the mail server, port and username")
             password = mail.get("password")
+            how = mail.get("security") if mail.get("security") in ("ssl", "starttls", "none") else mailbox.security({"port": port})
             cfg["email"] = {"host": host, "port": port, "username": username, "folder": str(mail.get("folder") or "INBOX").strip()[:200],
+                            "security": how, "verify": mail.get("verify", True) is not False,
                             "password": provider_keys.encrypt(password) if password else old.get("password") if old.get("host") == host and old.get("username") == username else None}
             if not cfg["email"]["password"]:
                 raise ValueError("Enter the email password (an app password for Gmail, Outlook and iCloud)")

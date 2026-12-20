@@ -2193,11 +2193,14 @@ async function renderCheckinSettings() {
     ${sw("ciFiles", !!st.device, "Files on a computer", "Read-only", "ciFilesMore")}
     ${more("ciFilesMore", !!st.device, `<div class="ci-fields"><label>Computer<select class="field" id="ciDevice">${devices.map(d => `<option value="${d.id}" ${d.id === st.device ? "selected" : ""}>${esc(d.name)}${d.online ? "" : " (offline)"}</option>`).join("") || `<option value="">No computers paired</option>`}</select></label>
       <label>Folders, one per line<textarea class="field mono" id="ciFolders" rows="2" placeholder="${esc((devices.find(d => d.id === st.device)?.info?.roots || ["~/projects"])[0])}">${esc(st.folders.join("\n"))}</textarea></label></div>`)}
-    ${sw("ciMail", !!st.email, "Email", "Read-only, over IMAP. Usually needs an app password.", "ciMailMore")}
+    ${sw("ciMail", !!st.email, "Email", "Read-only, over IMAP. Usually needs an app password; Proton Mail needs Proton Mail Bridge.", "ciMailMore")}
     ${more("ciMailMore", !!st.email, `<div class="ci-fields"><label>Server<input class="field" id="ciMailHost" value="${esc(mail.host || "")}" placeholder="imap.gmail.com"></label>
       <label>Username<input class="field" id="ciMailUser" value="${esc(mail.username || "")}" placeholder="you@example.com" autocomplete="off"></label>
-      <label>Password<input class="field" id="ciMailPass" type="password" autocomplete="new-password" placeholder="${mail.has_password ? "Saved, type to replace" : "App password"}"></label></div>
-      <input type="hidden" id="ciMailPort" value="${esc(mail.port || 993)}"><input type="hidden" id="ciMailFolder" value="${esc(mail.folder || "INBOX")}">`)}
+      <label>Password<input class="field" id="ciMailPass" type="password" autocomplete="new-password" placeholder="${mail.has_password ? "Saved, type to replace" : "App password"}"></label>
+      <label>Port<input class="field" id="ciMailPort" type="number" min="1" max="65535" value="${esc(mail.port || 993)}"></label>
+      <label>Security<select class="field" id="ciMailSec">${[["ssl", "SSL/TLS"], ["starttls", "STARTTLS"], ["none", "None"]].map(([v, l]) => `<option value="${v}" ${(mail.security || "ssl") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <label>Folder<input class="field" id="ciMailFolder" value="${esc(mail.folder || "INBOX")}"></label></div>
+      ${sw("ciMailSelf", mail.verify === false, "Accept its own certificate", "For a bridge on your network, like Proton Mail Bridge")}`)}
     ${sw("ciCal", st.calendars.length > 0, "Calendars", "Paste each calendar's secret iCal link", "ciCalMore")}
     ${more("ciCalMore", st.calendars.length > 0, `<div id="ciCals">${st.calendars.map((c, n) => calRow({ ...c, keep: n })).join("")}</div>
       <button class="btn ghost sm" id="ciAddCal" type="button">${icon("plus")} Add a calendar</button>`)}
@@ -2210,6 +2213,7 @@ async function renderCheckinSettings() {
     if (b.dataset.reveal) $(b.dataset.reveal).hidden = !v;
     if (b.id === "ciCal" && v && !$("ciCals").children.length) $("ciAddCal").click();
   });
+  $("ciMailPort").oninput = () => { const p = Number($("ciMailPort").value); if (p === 993) $("ciMailSec").value = "ssl"; else if (p === 143 || p === 1143) $("ciMailSec").value = "starttls"; };
   panel.querySelectorAll(".ci-days button").forEach(b => b.onclick = () => { b.classList.toggle("on"); b.setAttribute("aria-pressed", b.classList.contains("on")); });
   const wireCal = row => { row.querySelector(".ci-cal-x").onclick = () => row.remove(); };
   panel.querySelectorAll(".ci-cal").forEach(wireCal);
@@ -2231,7 +2235,8 @@ async function renderCheckinSettings() {
       chats: on("ciChats"), code: on("ciCode"), tasks: on("ciTasks"), web: on("ciWeb"), apps: on("ciApps"),
       device: on("ciFiles") && $("ciDevice").value ? Number($("ciDevice").value) : null,
       folders: $("ciFolders").value.split("\n").map(f => f.trim()).filter(Boolean),
-      email: on("ciMail") && host ? { host, port: Number($("ciMailPort").value) || 993, username: $("ciMailUser").value.trim(), folder: $("ciMailFolder").value || "INBOX",
+      email: on("ciMail") && host ? { host, port: Number($("ciMailPort").value) || 993, username: $("ciMailUser").value.trim(), folder: $("ciMailFolder").value.trim() || "INBOX",
+        security: $("ciMailSec").value, verify: !on("ciMailSelf"),
         ...($("ciMailPass").value ? { password: $("ciMailPass").value } : {}) } : null,
       calendars: on("ciCal") ? [...panel.querySelectorAll(".ci-cal")].map(r => {
         const url = r.querySelector(".ci-cal-url").value.trim(), keep = r.dataset.keep;

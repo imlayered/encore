@@ -1036,7 +1036,7 @@ async def test_checkin_sources(u=Depends(current_user)):
     if mail:
         try:
             messages = await mailbox.list_messages(mail, days=7, limit=5)
-            out["email"] = {"ok": True, "detail": f"{len(messages)} emails in the last week" + (f", newest: {messages[0]['subject'][:80]}" if messages else "")}
+            out["email"] = {"ok": True, "detail": f"{len(messages)} email{'' if len(messages) == 1 else 's'} in the last week" + (f", newest: {messages[0]['subject'][:80]}" if messages else "")}
         except Exception as exc:  # noqa: BLE001
             out["email"] = {"ok": False, "detail": str(exc)[:300] or type(exc).__name__}
     zone = clock.zone(tasks.user_settings(u["id"]))

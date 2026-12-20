@@ -14,13 +14,41 @@ TIMEOUT = 20
 MAX_BODY = 6000
 
 
+def security(cfg: dict) -> str:
+    """How the connection is protected: "ssl" (TLS from the start), "starttls" (upgraded after connecting) or "none".
+    Older settings had no choice: 143 and Proton Mail Bridge's 1143 meant STARTTLS, anything else TLS."""
+    if cfg.get("security") in ("ssl", "starttls", "none"):
+        return cfg["security"]
+    return "starttls" if int(cfg.get("port") or 993) in (143, 1143) else "ssl"
+
+
+def _context(cfg: dict) -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    if cfg.get("verify") is False:
+        # A local bridge (Proton Mail Bridge) signs its own certificate; the user chose to accept it.
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 def _connect(cfg: dict) -> imaplib.IMAP4:
-    host, port = cfg["host"], int(cfg.get("port") or 993)
-    if port == 143:
-        box = imaplib.IMAP4(host, port, timeout=TIMEOUT)
-        box.starttls(ssl_context=ssl.create_default_context())
-    else:
-        box = imaplib.IMAP4_SSL(host, port, ssl_context=ssl.create_default_context(), timeout=TIMEOUT)
+    host, port, how = cfg["host"], int(cfg.get("port") or 993), security(cfg)
+    try:
+        if how == "ssl":
+            box = imaplib.IMAP4_SSL(host, port, ssl_context=_context(cfg), timeout=TIMEOUT)
+        else:
+            box = imaplib.IMAP4(host, port, timeout=TIMEOUT)
+            if how == "starttls":
+                box.starttls(ssl_context=_context(cfg))
+    except ssl.SSLCertVerificationError as exc:
+        raise ValueError("The mail server's certificate isn't trusted. For a local bridge such as Proton Mail Bridge, "
+                         "turn on \"Accept its own certificate\".") from exc
+    except ssl.SSLError as exc:
+        raise ValueError(f"Couldn't set up a secure connection ({exc.reason or exc}). Check the security setting: "
+                         "port 993 is usually SSL/TLS, 143 and 1143 STARTTLS.") from exc
+    except (TimeoutError, OSError) as exc:
+        raise ValueError(f"Couldn't reach {host}:{port} ({exc.strerror or exc}). Check the server and port, and that "
+                         "encore's machine can reach it.") from exc
     try:
         box.login(cfg["username"], cfg["password"])
     except imaplib.IMAP4.error as exc:
