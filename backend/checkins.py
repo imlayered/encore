@@ -460,7 +460,7 @@ def running(user_id: int) -> bool:
 
 def start(user_id: int, trigger: str = "manual") -> int:
     if running(user_id):
-        raise ValueError("A check-in is already running")
+        raise ValueError("The agent is already running")
     cid = db.run("INSERT INTO checkins(user_id,created,status,trigger) VALUES(?,?,?,?)", user_id, time.time(), "running", trigger)
     _running[user_id] = asyncio.get_running_loop().create_task(_run(user_id, cid, trigger))
     return cid
@@ -516,8 +516,8 @@ async def _notify(user_id: int, summary: str, added: list[int]):
     titles = [r["title"] for r in db.all(f"SELECT title FROM checkin_items WHERE id IN ({','.join('?' * len(added))})", *added)]
     body = summary if config.get("include_preview") and summary else "\n".join("• " + t for t in titles)
     try:
-        await notifications.send_devices(config, f"Check-in: {len(titles)} thing{'s' if len(titles) != 1 else ''} for you",
-                                         body, click_path="/#checkins")
+        await notifications.send_devices(config, f"Agent: {len(titles)} thing{'s' if len(titles) != 1 else ''} for you",
+                                         body, click_path="/#agent")
     except Exception:  # noqa: BLE001
         logging.exception("Could not send the check-in notification")
 

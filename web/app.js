@@ -540,7 +540,7 @@ async function route() {
   if (h === "tasks") return showTasks();
   if ((m = h.match(/^task\/(\d+)$/))) return showTask(+m[1]);
   if (h === "scheduled") return showSchedules();
-  if (h === "checkins") return showCheckins();
+  if (h === "agent" || h === "checkins") return showCheckins();
   if (h === "agents") return showAgents();
   if (h === "share") { history.replaceState(null, "", location.pathname); openSettingsTab("share"); return openChat(null); }
   if ((m = h.match(/^code\/(.+)$/))) return showCodeSession(m[1]);
@@ -738,7 +738,7 @@ $("newChat").onclick = $("newChat2").onclick = () => { go("#"); setTimeout(() =>
 $("navTasks").onclick = () => go("#tasks");
 $("navUsage").onclick = () => go("#usage");
 $("navSched").onclick = () => go("#scheduled");
-$("navCheckins").onclick = () => go("#checkins");
+$("navCheckins").onclick = () => go("#agent");
 $("navAgents").onclick = () => go("#agents");
 function setSidebar(open, restoreFocus = false) {
   const mobile = innerWidth < 800;
@@ -1862,7 +1862,7 @@ async function showUsage() {
       const activeDays = days.filter(d => d.input + d.output > 0).length;
       const peak = hours.indexOf(Math.max(...hours));
       const activity = Object.entries(kinds).sort((a,b) => b[1].input+b[1].output-a[1].input-a[1].output);
-      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", incognito:"Incognito", code:"Code", checkin:"Check-ins" };
+      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", incognito:"Incognito", code:"Code", checkin:"Agent" };
       const perModel = Object.entries(models).sort((a,b) => (!a[0]) - (!b[0]) || b[1].input+b[1].output-a[1].input-a[1].output);
       const modelLabel = id => id ? id.split("/").pop() : "Not recorded";
       const modelRows = perModel.map(([id,n]) => {
@@ -2093,8 +2093,8 @@ let ciPoll = null;
 async function showCheckins() {
   setView("checkins");
   const view = $("view"); view.style.height = "";
-  setPageTitle("Check-ins");
-  view.innerHTML = `<div class="page-head"><h1>Check-ins</h1><div class="row"><button class="btn ghost sm" id="ciSettingsBtn">${icon("gear")} Settings</button><button class="btn sm" id="ciRun">${icon("play")} Check in now</button></div></div>
+  setPageTitle("Agent");
+  view.innerHTML = `<div class="page-head"><h1>Agent</h1><div class="row"><button class="btn ghost sm" id="ciSettingsBtn">${icon("gear")} Settings</button><button class="btn sm" id="ciRun">${icon("play")} Run now</button></div></div>
     <p class="sub" id="ciSchedule"></p><div id="ciSettings" hidden></div><div id="ciBody"><div class="usage-loading"><p>Loading…</p></div></div>`;
   $("ciSettingsBtn").onclick = () => { const p = $("ciSettings"); p.hidden = !p.hidden; if (!p.hidden) renderCheckinSettings(); };
   $("ciRun").onclick = async () => {
@@ -2115,23 +2115,23 @@ async function refreshCheckins() {
   const times = st.times.map(t => fmtClock(t)).join(", ");
   const days = st.days.length === 7 ? "every day" : st.days.length === 5 && st.days.every(d => d < 5) ? "on weekdays" : "on " + st.days.map(d => CI_DAYS[d]).join(", ");
   $("ciSchedule").innerHTML = st.enabled ? `Checks in at ${esc(times)} ${esc(days)}${data.next_run ? ` · next ${esc(fmtTime(data.next_run))}` : ""}.`
-    : `Scheduled check-ins are off. <a href="#" id="ciTurnOn">Set them up</a> or check in now.`;
+    : `The agent isn't on a schedule. <a href="#" id="ciTurnOn">Set one up</a> or run it now.`;
   if ($("ciTurnOn")) $("ciTurnOn").onclick = e => { e.preventDefault(); $("ciSettings").hidden = false; renderCheckinSettings(); };
   $("ciRun").disabled = data.running;
   const latest = data.checkins[0];
   const stepsHtml = c => (c.steps || []).filter(s => s.label).slice(-8).map(s => `<li class="${s.error ? "err" : ""}">${esc(s.label)}</li>`).join("");
   let head = "";
-  if (latest?.status === "running") head = `<div class="card ci-latest"><div class="ci-when"><span class="spin"></span> Checking in…</div><ul class="ci-steps">${stepsHtml(latest)}</ul></div>`;
+  if (latest?.status === "running") head = `<div class="card ci-latest"><div class="ci-when"><span class="spin"></span> Looking things over…</div><ul class="ci-steps">${stepsHtml(latest)}</ul></div>`;
   else if (latest) head = `<div class="card ci-latest"><div class="ci-when">${esc(ago(latest.created))}${latest.trigger === "schedule" ? " · scheduled" : ""}</div>${latest.status === "error"
-    ? `<p class="err">The check-in failed: ${esc(latest.error || "unknown error")}</p>` : `<div class="ci-summary content">${markdown(latest.summary || "Nothing needs you right now.")}</div>`}
+    ? `<p class="err">The agent failed: ${esc(latest.error || "unknown error")}</p>` : `<div class="ci-summary content">${markdown(latest.summary || "Nothing needs you right now.")}</div>`}
     ${(latest.steps || []).length ? `<details class="ci-what"><summary>What it looked at</summary><ul class="ci-steps">${stepsHtml(latest)}</ul></details>` : ""}</div>`;
-  else head = `<div class="card ci-latest"><p>No check-ins yet. encore will look over your recent chats, coding sessions and tasks${st.calendars.length ? ", calendar" : ""}${st.email ? ", email" : ""}${st.device ? " and files" : ""}, and tell you what needs finishing or your attention.</p></div>`;
+  else head = `<div class="card ci-latest"><p>The agent hasn't run yet. It will look over your recent chats, coding sessions and tasks${st.calendars.length ? ", calendar" : ""}${st.email ? ", email" : ""}${st.device ? " and files" : ""}, and tell you what needs finishing or your attention.</p></div>`;
   const items = data.items.map(ciItemHtml).join("");
   const closed = data.closed.map(i => `<div class="ci-closed"><span>${esc(i.title)}</span><small>${i.status === "done" ? "done" : "dismissed"} ${esc(ago(i.updated))}</small><button class="btn ghost sm" data-ci-act="open" data-ci-id="${i.id}">Reopen</button></div>`).join("");
   const earlier = data.checkins.slice(1).filter(c => c.status !== "running").map(c => `<details class="ci-earlier"><summary>${esc(fmtTime(c.created))}${c.status === "error" ? " · failed" : ""}</summary>${c.status === "error" ? `<p class="err">${esc(c.error || "")}</p>` : `<div class="ci-summary content">${markdown(c.summary || "")}</div>`}</details>`).join("");
   $("ciBody").innerHTML = `${head}
     <section class="reminder-section"><h2>Needs your attention</h2>${items || '<p class="sub">Nothing open. 🎉</p>'}</section>
-    ${earlier ? `<section class="reminder-section"><h2>Earlier check-ins</h2>${earlier}</section>` : ""}
+    ${earlier ? `<section class="reminder-section"><h2>Earlier runs</h2>${earlier}</section>` : ""}
     ${closed ? `<section class="reminder-section"><details><summary class="ci-closed-head">Closed in the last 30 days (${data.closed.length})</summary>${closed}</details></section>` : ""}`;
   $("ciBody").querySelectorAll("[data-ci-act]").forEach(b => b.onclick = () => ciAct(b.dataset.ciAct, Number(b.dataset.ciId)));
   if (data.running) ciPoll = setTimeout(() => { if (S.view === "checkins") refreshCheckins(); }, 2500);
@@ -2181,7 +2181,7 @@ async function renderCheckinSettings() {
   const mail = st.email || {};
   panel.innerHTML = `<div class="card ci-settings">
     <h3>When</h3>
-    ${chk("ciEnabled", st.enabled, "Check in on a schedule")}
+    ${chk("ciEnabled", st.enabled, "Run on a schedule")}
     <div class="ci-grid"><label>Times<input class="field" id="ciTimes" value="${esc(st.times.join(", "))}" placeholder="09:00, 17:00"></label>
       <div><span class="ci-label">Days</span><div class="ci-days">${CI_DAYS.map((d, n) => `<label><input type="checkbox" value="${n}" ${st.days.includes(n) ? "checked" : ""}>${d}</label>`).join("")}</div></div></div>
     ${chk("ciNotify", st.notify, "Notify my phone & laptop when there's something new", S.checkins.notifications ? "" : "Turn on Phone & laptop notifications in Settings first")}
