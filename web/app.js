@@ -771,7 +771,7 @@ document.addEventListener("keydown", (e) => {
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openSearch(); return; }
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "o") { e.preventDefault(); go("#"); }
-  if (e.key === "Escape" && S.controller) S.controller.abort();
+  if (e.key === "Escape" && S.controller) stopReply();
 });
 
 // =====================================================================
@@ -1035,6 +1035,7 @@ async function openChat(id) {
   }
   renderSidebar(); renderChat(); updateComposer();
   $("input").focus();
+  if (S.chat?.live && session === S.chatSession) streamReply({}, () => {}, id);   // a reply still being written: show it as it goes
 }
 
 async function loadSuggestions() {
@@ -1616,7 +1617,12 @@ function warmChat() {
 $("input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!S.controller) send(); }
 });
-$("send").onclick = () => S.controller ? S.controller.abort() : send();
+$("send").onclick = () => S.controller ? stopReply() : send();
+// Replies keep going on the server when the page closes, so stopping one has to tell the server.
+function stopReply() {
+  if (S.liveChatId) api(`/api/chats/${S.liveChatId}/stop`, { method: "POST" }).catch(() => {});
+  S.controller?.abort();
+}
 
 async function send() {
   if (S.incognito) prefs.bg = false;
@@ -1654,7 +1660,7 @@ function watchReplySilence(onStall, onText) {
   };
 }
 
-async function streamReply(body, applyLocal) {
+async function streamReply(body, applyLocal, resumeId = null) {
   const privateMode = S.incognito, session = S.chatSession, connectionId = S.connectionId, modelName = currentModel();
   S.apiFailed = false;
   applyLocal();
@@ -1682,20 +1688,22 @@ async function streamReply(body, applyLocal) {
   retry.setAttribute("aria-label", "Retry reply");
   retry.innerHTML = icon("redo"); retry.hidden = true;
   wrap.appendChild(retry);
-  retry.onclick = () => { retryRequested = true; retry.disabled = true; ctrl.abort(); };
+  retry.onclick = () => { retryRequested = true; retry.disabled = true; stopReply(); };
   const stall = watchReplySilence(() => {
     if (S.controller === ctrl && !ctrl.signal.aborted) retry.hidden = false;
   }, () => { retry.hidden = true; });
   let pending = false;
   const refresh = () => { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; fillAssistant(wrap, m, true); scrollDown(); }); } };
-  let chatId = S.chatId;
+  let chatId = resumeId || S.chatId;
+  S.liveChatId = privateMode ? null : chatId;
   let accepted = false;
   try {
-    const res = await fetch(privateMode ? "/api/incognito/chat" : "/api/chat", {
+    const res = resumeId ? await fetch(`/api/chats/${resumeId}/live`, { signal: ctrl.signal }) : await fetch(privateMode ? "/api/incognito/chat" : "/api/chat", {
       method: "POST", signal: ctrl.signal, headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...(!privateMode ? body : {}), web: prefs.web, think: prefs.think, reasoning_level: prefs.reasoning_level, mcp: prefs.mcp && !privateMode, connection_id: connectionId, model: modelName, ...(privateMode ? { incognito: true, incognito_personalization: S.incognitoPersonalization, chat_id: null, incognito_history: privateHistory } : {}) }),
     });
     if (res.status === 401) { showAuth(false); throw new Error("Please log in again"); }
+    if (resumeId && res.status === 404) throw Object.assign(new Error("finished"), { name: "AbortError" });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `Error ${res.status}`);
     accepted = true;
     const reader = res.body.getReader(), dec = new TextDecoder();
@@ -1709,12 +1717,18 @@ async function streamReply(body, applyLocal) {
         if (!p.startsWith("data:")) continue;
         const ev = JSON.parse(p.slice(5));
         if (ev.t === "chat" && !privateMode) {
-          chatId = ev.id;
+          chatId = ev.id; S.liveChatId = ev.id;
           if (!S.chatId) {
             S.chatId = ev.id; S.chat.id = ev.id;
             history.replaceState(null, "", "#c/" + ev.id);
             S.chats.unshift({ id: ev.id, title: ev.title, updated: Date.now() / 1000 }); renderSidebar();
           }
+        } else if (ev.t === "snapshot") {
+          Object.assign(m, ev.v);
+          if (ev.v.plan) { S.livePlan = { session, plan: ev.v.plan }; renderChatPlan(); }
+          if (ev.v.context) { S.liveContext = { session, v: ev.v.context }; renderContext(); }
+          const waiting = (m.steps || []).some(st => st.type === "question" && st.status === "waiting");
+          setGenerationPhase(waiting ? "Waiting for your answer…" : m.content ? "Writing a reply…" : m.steps?.length ? "Working with tools…" : m.reasoning ? "Thinking it through…" : "Working on it…");
         } else if (ev.t === "content") { setGenerationPhase("Writing a reply…"); m.content += ev.d; if (ev.d) stall.text(); }
         else if (ev.t === "content_set") { m.content = ev.v; if (ev.v) stall.text(); }
         else if (ev.t === "reasoning") { m.reasoning += ev.d; if (ev.d) stall.text(); setGenerationPhase("Thinking it through…"); }
@@ -1737,6 +1751,7 @@ async function streamReply(body, applyLocal) {
     if (err.name !== "AbortError") { if (connectionId) S.apiFailed = true; m.error = err.message; }
   }
   stall.stop(); retry.remove();
+  if (S.controller === ctrl) S.liveChatId = null;
   if (!accepted && (body.images?.length || body.documents?.length) && !retryRequested && session === S.chatSession) {
     S.images = body.images || []; S.documents = body.documents || []; $("input").value = body.content || "";
     renderAttachments(); autosize();
@@ -1756,7 +1771,7 @@ async function streamReply(body, applyLocal) {
   }
   loadChats().catch(() => {});
   if (retryRequested && session === S.chatSession && S.view === "chat" && S.chatId === chatId) {
-    if (privateMode || chatId) retryReply();
+    if (privateMode || chatId) { await new Promise(r => setTimeout(r, 300)); retryReply(); }
     else streamReply(body, () => {});
   }
 }

@@ -615,7 +615,7 @@ def list_chats(q: str = "", u=Depends(current_user)):
 
 @app.get("/api/chats/{cid}")
 def get_chat(cid: str, u=Depends(current_user)):
-    return _chat(cid, u)
+    return {**_chat(cid, u), "live": cid in live_replies}
 
 
 class ChatPatch(BaseModel):
@@ -812,6 +812,8 @@ async def chat(s: Send, u=Depends(current_user)):
     import re
     if s.incognito and s.chat_id:
         raise HTTPException(400, "Incognito chats cannot reference saved chats")
+    if s.chat_id and s.chat_id in live_replies:
+        raise HTTPException(409, "A reply is still being written in this chat. Stop it first.")
     if s.incognito_history and not s.incognito:
         raise HTTPException(400, "Incognito history requires incognito mode")
     private_messages = [message.model_dump() for message in s.incognito_history] if s.incognito else []
@@ -871,6 +873,7 @@ async def chat(s: Send, u=Depends(current_user)):
 
     queue: asyncio.Queue = asyncio.Queue()
     partial = {"content": "", "reasoning": "", "steps": []}
+    live = LiveReply(u["id"], partial)
 
     async def on_event(kind, payload):
         if kind == "content":
@@ -928,23 +931,19 @@ async def chat(s: Send, u=Depends(current_user)):
             return
         db.update("chats", c["id"], messages=messages + [msg], updated=time.time())
 
-    async def stream():
-        active_key = c["id"] or secrets.token_urlsafe(9)
-        titles.active.add(active_key)
+    async def runner():
+        """Runs the reply to the end even if nobody is watching, so a refresh or another device can rejoin it."""
         job = asyncio.create_task(work())
+        live.job = job
         saved = False
         try:
-            if not s.incognito:
-                yield _sse({"t": "chat", "id": c["id"], "title": c["title"]})
-            else:
-                yield _sse({"t": "incognito"})
             while True:
                 try:
                     ev = await _next_event(queue)
                 except ServerStopping:   # the partial reply is saved below, as when the user stops it
                     break
-                if ev is None:           # e.g. waiting for an answer: keep proxies from closing a quiet stream
-                    yield ": keep-alive\n\n"
+                if ev is None:
+                    live.send(None)
                     continue
                 if ev["t"] == "done":
                     if not any(st.get("type") == "image" and st.get("url") for st in ev["message"].get("steps") or []):
@@ -952,11 +951,13 @@ async def chat(s: Send, u=Depends(current_user)):
                     save(ev["message"]); saved = True
                 elif ev["t"] == "error":
                     save({**partial, "content": partial["content"].strip(), "error": ev["error"]}); saved = True
-                yield _sse(ev)
+                live.send(ev)
                 if ev["t"] in ("done", "error"):
                     break
+        except asyncio.CancelledError:
+            pass
         finally:
-            if not saved:     # disconnected or stopped: keep the partial reply
+            if not saved:     # stopped: keep the partial reply
                 job.cancel()
                 await asyncio.gather(job, return_exceptions=True)
                 for st in partial["steps"]:
@@ -964,10 +965,87 @@ async def chat(s: Send, u=Depends(current_user)):
                     if st.get("status") == "waiting":     # an unanswered question
                         st["status"] = "stopped"
                 save({**partial, "content": partial["content"] or "*(stopped)*"})
+                live.send({"t": "stopped"})
             titles.active.discard(active_key)
+            if live_replies.get(c["id"]) is live:
+                live_replies.pop(c["id"], None)
+            live.send(END)
 
-    return StreamingResponse(stream(), media_type="text/event-stream",
+    active_key = c["id"] or secrets.token_urlsafe(9)
+    titles.active.add(active_key)
+    if c["id"]:
+        live_replies[c["id"]] = live
+    sub = live.subscribe(snapshot=False)
+    live.runner = asyncio.create_task(runner())
+    first = _sse({"t": "chat", "id": c["id"], "title": c["title"]}) if not s.incognito else _sse({"t": "incognito"})
+    # Incognito replies can't be rejoined, so closing the page still stops them.
+    return StreamingResponse(_follow(live, sub, first, stop_on_leave=s.incognito), media_type="text/event-stream",
                              headers={"X-Accel-Buffering": "no"})
+
+
+END = object()
+
+
+class LiveReply:
+    """A chat reply being written, and the open pages following it."""
+    def __init__(self, user_id, partial):
+        self.user_id, self.partial, self.subs = user_id, partial, []
+        self.job = self.runner = None
+
+    def subscribe(self, snapshot=True):
+        q: asyncio.Queue = asyncio.Queue()
+        if snapshot:
+            q.put_nowait({"t": "snapshot", "v": json.loads(json.dumps(self.partial, default=str))})
+        self.subs.append(q)
+        return q
+
+    def send(self, ev):
+        for q in list(self.subs):
+            q.put_nowait(ev)
+
+
+# chat id -> the reply being written in it
+live_replies: dict[str, LiveReply] = {}
+
+
+async def _follow(live: LiveReply, q: asyncio.Queue, first: str | None, stop_on_leave=False):
+    try:
+        if first:
+            yield first
+        while True:
+            try:
+                ev = await _next_event(q)
+            except ServerStopping:
+                break
+            if ev is END:
+                break
+            yield ": keep-alive\n\n" if ev is None else _sse(ev)
+    finally:
+        if q in live.subs:
+            live.subs.remove(q)
+        if stop_on_leave and live.runner and not live.runner.done():
+            live.runner.cancel()
+            await asyncio.gather(live.runner, return_exceptions=True)
+
+
+@app.get("/api/chats/{cid}/live")
+async def follow_chat(cid: str, u=Depends(current_user)):
+    _chat(cid, u)
+    live = live_replies.get(cid)
+    if not live or live.user_id != u["id"]:
+        raise HTTPException(404, "No reply is being written")
+    return StreamingResponse(_follow(live, live.subscribe(), None), media_type="text/event-stream",
+                             headers={"X-Accel-Buffering": "no"})
+
+
+@app.post("/api/chats/{cid}/stop")
+async def stop_chat(cid: str, u=Depends(current_user)):
+    _chat(cid, u)
+    live = live_replies.get(cid)
+    if live and live.user_id == u["id"] and live.runner:
+        live.runner.cancel()
+        await asyncio.gather(live.runner, return_exceptions=True)
+    return {"ok": True}
 
 
 # ask_user questions waiting in open chat streams: step id -> (user id, future for the answer)
