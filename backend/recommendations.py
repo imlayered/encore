@@ -11,6 +11,15 @@ RECENT = 3    # latest chats, sent in more detail
 OLDER = 7     # older chats picked at random each time
 
 
+def _clip(text: str, limit: int) -> str:
+    """Shorten at a word break with an ellipsis, never mid-word."""
+    text = " ".join(str(text).split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 1].rsplit(" ", 1)[0].rstrip(" ,;:-–—(")
+    return cut + "…"
+
+
 async def tick(remote_only=False):
     from . import titles, tasks
     now = time.time()
@@ -47,7 +56,7 @@ async def tick(remote_only=False):
         try:
             async def via(connection):
                 result = await agent.run_agent([
-                    {"role":"system","content":"Return only a JSON array of 4 useful next requests based on these chats. Each object must have title, description, and prompt strings. Do not repeat answered requests. Spread them over different chats and topics, not just the first few."},
+                    {"role":"system","content":"Return only a JSON array of 4 useful next requests based on these chats. Each object must have title (a short phrase under 45 characters), description (under 90 characters), and prompt strings. Do not repeat answered requests. Spread them over different chats and topics, not just the first few."},
                     {"role":"user","content":json.dumps(context)}],settings={},web=False,think=False,use_mcp=False,budget=0,
                     user_id=uid,usage_kind="suggestions",connection=connection | {"max_tokens":3000})
                 if result.get("error") or not (result.get("content") or "").strip():
@@ -78,7 +87,7 @@ async def tick(remote_only=False):
             for item in items:
                 if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("title", "description", "prompt")):
                     raise ValueError("Invalid suggestion")
-                clean.append({"title": item["title"][:60], "description": item["description"][:120], "prompt": item["prompt"][:1200]})
+                clean.append({"title": _clip(item["title"], 48), "description": _clip(item["description"], 120), "prompt": item["prompt"][:1200]})
             # Skip if the source chats changed meanwhile.
             current = db.one("SELECT MAX(updated) latest FROM chats WHERE user_id=?", uid)["latest"]
             if current == user["latest"] and tasks.user_settings(uid).get("suggestions_enabled", True):
