@@ -918,6 +918,10 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
 
     app = allowed.get(name)
     if app:
+        conn, tool, args = mcp.route(app, args)
+        if conn is None:
+            return finish("error", args, error=args[7:])
+        app = (conn, tool)
         step.update(server=app[0].cfg["name"], app_tool=app[1])
     if needs_approval(s["mode"], name, app):
         step["status"] = "approval"

@@ -703,7 +703,10 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
             step["error"] = str(e)
             return f"Error: {e}"
     if name in mcp_map:
-        conn, tool = mcp_map[name]
+        conn, tool, args = mcp.route(mcp_map[name], args)
+        if conn is None:
+            step.update(type="mcp", tool=tool, error=args[7:])
+            return args
         step.update(type="mcp", server=conn.cfg["name"], tool=tool, args=args)
         out = await mcp.call(conn, tool, args)
         step["preview"] = out[:400]
