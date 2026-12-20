@@ -1008,6 +1008,7 @@ async def gw_chat(request: Request):
                 async for event in providers.completions(client, connection, internal, affinity=f"buddy:{buddy['id']}"):
                     if event.get("usage"):
                         usage_seen = event["usage"]
+                        event["usage"] = {k: v for k, v in event["usage"].items() if not k.startswith("_")}   # our own timing
                     yield _event({k: v for k, v in event.items() if not k.startswith("_")})
             yield b"data: [DONE]\n\n"
         except (RuntimeError, httpx.HTTPError) as exc:

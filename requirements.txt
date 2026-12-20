@@ -6,3 +6,4 @@ ddgs
 psutil
 cryptography
 pypdf
+playwright

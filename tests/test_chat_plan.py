@@ -131,5 +131,26 @@ class AnswerEndpointTest(unittest.TestCase):
             loop.close()
 
 
+
+class StreamShutdownTest(unittest.IsolatedAsyncioTestCase):
+    """The dashboard's live streams end when the server is told to stop, or it would wait for them forever."""
+
+    async def test_streams_end_when_the_server_stops(self):
+        q = asyncio.Queue()
+        q.put_nowait("event")
+        self.assertEqual(await mod._next_event(q), "event")
+        self.assertIsNone(await mod._next_event(q, timeout=0.05))     # quiet: time for a keep-alive
+        waiting = asyncio.create_task(mod._next_event(q))
+        await asyncio.sleep(0.05)
+        mod.stopping.set()
+        try:
+            with self.assertRaises(mod.ServerStopping):
+                await asyncio.wait_for(waiting, 1)
+        finally:
+            mod.stopping.clear()
+        q.put_nowait("kept")
+        self.assertEqual(await mod._next_event(q), "kept")        # the wait didn't take an event with it
+
+
 if __name__ == "__main__":
     unittest.main()

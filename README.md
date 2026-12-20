@@ -12,6 +12,37 @@ open **Coding agents → Add a device** in the dashboard and run the one-line co
 the device. the agent is a single python file with no dependencies; the model keeps running on the
 encore server. see [agent/README.md](agent/README.md) for details.
 
+## the browser
+
+with web access on, chats, background tasks and coding agents can use a real browser: they open pages,
+click, type into forms and switch tabs, and each step shows up in the reply. press the browser button
+at the top right to watch it live and take over: click, scroll and type in the view, or use its address
+bar and tabs. that's how you sign in to a site for the agent (it's told never to type passwords
+itself). each user gets their own browser, and its sign-ins are kept when it closes after 15 minutes
+unused.
+
+the browser runs on the encore server, not on your device, so `localhost` in it is the server. to check
+a dev server on one of your devices, have it listen on all interfaces and open it by the device's
+address. only admins' browsers can open private and local addresses.
+
+the docker image includes it (headless chromium, about 300 MB; build with
+`--build-arg INSTALL_BROWSER=false` to leave it out). without docker, install it with
+`python -m playwright install --with-deps chromium`.
+
+## power, cost and the prompt cache
+
+the usage page shows how long your gpu spent answering, the energy it drew, what that cost in
+electricity, and what the same tokens would have cost on a cloud api (set both prices under
+**measuring & prices**). power is read from this server's gpu, or from a paired computer's
+(encore agent 1.2 or newer) — by default the one picked under gpu sharing. only models on this
+machine or your local network are metered.
+
+it also shows how much of each prompt your model server had already processed. encore keeps
+every request an exact extension of the last one, so servers that cache prompts (llama.cpp,
+vllm, sglang) only read what's new, and while you type in a chat or coding session it has the
+server read the conversation so far, so the reply starts at once. that's only done for local
+models: a cloud api would charge for it.
+
 ## sharing your gpu with buddies
 
 encore can lend your model servers to friends who also run encore, and borrow theirs. open

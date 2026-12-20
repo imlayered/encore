@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 WINDOWS = os.name == "nt"
 POLL_TIMEOUT = 45            # the server holds a poll open for up to 25s
 MAX_WORKERS = 8
@@ -714,6 +714,26 @@ PRESENCE_SAMPLE = 2.0          # seconds the CPU, GPU and disk are watched for e
 WAYLAND_IDLE_MS = 5000         # the compositor says "idle" after this long without input
 
 
+def gpu_watts():
+    """What this computer's GPUs draw right now, in watts, or None if it can't be read.
+    NVIDIA through nvidia-smi; AMD and Intel on Linux through hwmon. (encore's usage page meters model replies with it.)"""
+    total, seen = 0.0, False
+    if shutil.which("nvidia-smi"):
+        for value in re.findall(r"\d+(?:\.\d+)?", _run(["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"])):
+            total += float(value)
+            seen = True
+    if sys.platform.startswith("linux"):
+        for hwmon in Path("/sys/class/drm").glob("card[0-9]*/device/hwmon/hwmon*"):
+            for name in ("power1_average", "power1_input"):
+                try:
+                    total += int((hwmon / name).read_text().strip()) / 1e6
+                    seen = True
+                    break
+                except (OSError, ValueError):
+                    continue
+    return round(total, 1) if seen else None
+
+
 def _run(argv, timeout=5) -> str:
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout).stdout
@@ -1068,6 +1088,8 @@ class Agent:
             fn = getattr(self.tools, tool, None) if tool and (tool[0] != "_" or tool in ("_context", "_browse")) else None
             if tool == "_presence":
                 fn = lambda args, cwd: ("", self.presence.check())
+            elif tool == "_power":
+                fn = lambda args, cwd: ("", {"watts": gpu_watts()})
             if fn is None or tool in ("resolve", "resolve_cwd", "rel"):
                 raise ToolError(f"unknown tool {tool}")
             if cid in self.cancelled:

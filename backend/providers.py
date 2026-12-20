@@ -9,7 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from urllib.parse import quote, urlsplit
 import httpx
-from . import db, pool, provider_keys
+from . import db, pool, power, provider_keys
 
 _context_cache = {}
 _learned_context = {}   # (base_url, model) -> context size a model server named in an overflow error
@@ -458,6 +458,11 @@ async def _gpu_free(connection):
         await asyncio.wait_for(event.wait(), 660)
 
 
+def _metered(connection) -> bool:
+    """Whether a request's GPU energy is measured: models on this machine or the local network, not a buddy's."""
+    return connection is None or (not via_share(connection) and _own_network(connection.get("base_url") or ""))
+
+
 async def _completions(client, connection, body):
     if _needs_share_client(client, connection):
         async with client_for(connection, timeout=httpx.Timeout(900, connect=15)) as share_client:
@@ -465,6 +470,14 @@ async def _completions(client, connection, body):
                 yield event
         return
     await _gpu_free(connection)
+    async with power.measure(_metered(connection)) as metered:
+        async for event in _send(client, connection, body):
+            if isinstance(event.get("usage"), dict):
+                event["usage"]["_encore"] = metered()
+            yield event
+
+
+async def _send(client, connection, body):
     native=connection["kind"]=="anthropic"
     level=body.get("chat_template_kwargs",{}).get("reasoning_effort","off")
     if native:
@@ -529,7 +542,7 @@ async def _completions(client, connection, body):
                 finish="tool_calls" if reason=="tool_use" else "length" if reason=="max_tokens" else "stop"
             elif kind=="message_stop":
                 finished=True
-                yield {"choices":[],"usage":{"prompt_tokens":sum(counts.get(k,0) for k in ("input_tokens","cache_creation_input_tokens","cache_read_input_tokens")),"completion_tokens":counts.get("output_tokens",0)},"_native_content":[blocks[i] for i in sorted(blocks)]}
+                yield {"choices":[],"usage":{"prompt_tokens":sum(counts.get(k,0) for k in ("input_tokens","cache_creation_input_tokens","cache_read_input_tokens")),"completion_tokens":counts.get("output_tokens",0),"prompt_tokens_details":{"cached_tokens":counts.get("cache_read_input_tokens",0)}},"_native_content":[blocks[i] for i in sorted(blocks)]}
             if delta or finish:yield {"choices":[{"delta":delta,"finish_reason":finish}]}
         if native and not finished:raise RuntimeError("The API connection ended before the reply finished")
 
@@ -538,9 +551,12 @@ async def stream(client, connection, body, local_url, affinity=None, report_endp
     if connection is not None:
         async for event in completions(client,connection,body,affinity,report_endpoint):yield event
         return
-    async with client.stream("POST",local_url+"/v1/chat/completions",json=body) as response:
+    async with power.measure(True) as metered, client.stream("POST",local_url+"/v1/chat/completions",json=body) as response:
         if response.status_code!=200:raise RuntimeError(f"Model server error {response.status_code}")
         async for line in response.aiter_lines():
             if not line.startswith("data:"):continue
             raw=line[5:].strip()
-            if raw and raw!="[DONE]":yield json.loads(raw)
+            if raw and raw!="[DONE]":
+                event=json.loads(raw)
+                if isinstance(event.get("usage"),dict):event["usage"]["_encore"]=metered()
+                yield event

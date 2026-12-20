@@ -7,7 +7,7 @@ import time
 
 import httpx
 
-from . import clock, imagegen, memory, webtools, usage, reminders, providers
+from . import browser, clock, imagegen, memory, webtools, usage, reminders, providers
 from .mcp_manager import manager as mcp
 
 LLAMA = "http://127.0.0.1:8081"
@@ -215,26 +215,31 @@ BOX_MARKERS = re.compile(r"<\|(?:begin|end)_of_box\|>")
 
 
 def with_clock(messages: list, settings: dict | str | None = None, at: float | None = None) -> list:
-    """The messages to send, with the time on the newest user message.
+    """The messages to send, each user message stamped with the time it was sent.
 
-    The time lives there rather than in the system prompt because the server reuses the processed
-    start of a conversation only while it stays byte-identical: a clock at the top changes every
-    minute and forces it to re-read the whole conversation (minutes, on a long chat). For the same
-    reason a loop that answers one message in many tool steps passes `at`, the time that message was
-    sent: with the current time instead, every new minute would re-read all the steps after it."""
+    The time lives on the messages rather than in the system prompt because the server reuses the
+    processed start of a conversation only while it stays byte-identical: a clock at the top changes
+    every minute and forces it to re-read the whole conversation (minutes, on a long chat). Every
+    message keeps its own stamp (its `_sent`) for good, so each request only adds to the last one:
+    models that keep a running state (Qwen's hybrid attention, Mamba) can't reuse any of a prompt that
+    changed partway, so moving one stamp along would re-read everything. The newest message without a
+    `_sent` gets `at` (the time it was sent, so a reply that takes many tool steps keeps one stamp) or
+    the current time. Older messages without one (saved before messages had times) get none."""
     out = list(messages)
-    for i in range(len(out) - 1, -1, -1):
-        m = out[i]
+    newest = next((i for i in range(len(out) - 1, -1, -1) if out[i].get("role") == "user"), None)
+    for i, m in enumerate(out):
         if m.get("role") != "user":
             continue
-        when = clock.from_ts(at, settings) if at is not None else clock.now(settings)
+        ts = m.get("_sent")
+        if ts is None and i != newest:
+            continue
+        when = clock.from_ts(ts if ts is not None else at, settings) if (ts is not None or at is not None) else clock.now(settings)
         stamp = f"[Sent {when.strftime('%a %Y-%m-%d %H:%M %Z')}]\n"
         content = m.get("content")
         if isinstance(content, str):
             out[i] = {**m, "content": stamp + content}
         elif isinstance(content, list):
             out[i] = {**m, "content": [{"type": "text", "text": stamp}] + content}
-        break
     return out
 
 
@@ -245,12 +250,12 @@ def _zone_label(now, settings: dict | None) -> str:
 
 def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, budget: int,
                   memories: list | None = None, incognito: bool = False, model_name: str | None = None, helpers: bool = True,
-                  images: bool = False) -> str:
-    """memories=None means memory is turned off for this user."""
+                  images: bool = False, use_browser: bool = False) -> str:
+    """memories=None means memory is turned off for this user. use_browser: the browser tool is offered."""
     now = clock.now(settings)
     s = (f"You are encore, a helpful, friendly and knowledgeable assistant running locally "
          f"as encore. Your current model is {json.dumps(model_name or 'Qwen4-35B-A3B (local)')}. "
-         f"Today is {now.strftime('%A, %B %d, %Y')} ({_zone_label(now, settings)}, UTC{now.strftime('%z')}); the time of the latest message is noted on it. "
+         f"Today is {now.strftime('%A, %B %d, %Y')} ({_zone_label(now, settings)}, UTC{now.strftime('%z')}); each user message notes when it was sent. "
          "Answer clearly. Use Markdown (headings, lists, tables, code blocks) when it improves readability. "
          "Speak directly to the user: never narrate your own reasoning, plans or tool use in the reply "
          "(no \"The user wants…\" or \"I should call…\") — just give the answer.")
@@ -275,6 +280,8 @@ def system_prompt(settings: dict, *, web: bool, mcp_on: bool, task_mode: bool, b
               "(general explanations, math, coding). Be efficient: usually one or two searches and reading the two "
               "or three best results is enough. When you use information from a page, cite it inline as a numbered "
               "markdown link like [1](https://example.com/page). Never invent URLs.")
+    if use_browser:
+        s += "\n" + browser.PROMPT
     if mcp_on:
         s += "\n\nYou also have tools from connected apps (MCP servers); use them when the request needs them."
     if images:
@@ -581,6 +588,8 @@ async def _run_tool(name: str, args: dict, mcp_map: dict, step: dict, user_id: i
         except Exception as e:
             step["error"] = str(e)
             return f"Error: {e}"
+    if name == "browser":
+        return await browser.run_tool(user_id, args, step)
     if name == "generate_image":
         prompt = str(args.get("prompt") or "").strip()
         step.update(type="image", prompt=prompt[:1000])
@@ -616,12 +625,34 @@ def _images_finish_reply(call_list, msg, connection) -> bool:
     return len(made) == len(call_list) and all(s.get("url") for s in made)
 
 
+async def warm_cache(client, connection, body: dict, affinity: str | None, user_id: int | None) -> dict:
+    """Have the model server read a conversation now, while the user types its next message: the request is the
+    one the reply will send, without that message, and asks for a single token. Servers that keep processed
+    prompts (llama.cpp, Strata, vLLM, SGLang) then only read the new message when it's sent."""
+    warm = {**body, "max_tokens": 1, "temperature": 0}
+    warm.pop("cache_prompt", None)
+    connection = connection | {"max_tokens": 1} if connection else None
+    result = {"warmed": True}
+    async for payload in providers.stream(client, connection, warm, LLAMA, affinity=affinity):
+        u = payload.get("usage")
+        if u:
+            details = u.get("prompt_tokens_details") or {}
+            result.update(prompt_tokens=u.get("prompt_tokens"), cached_tokens=details.get("cached_tokens"))
+            # Its tokens aren't counted (the reply counts them again); its GPU time and energy are.
+            usage.record(user_id, "warmup", {"prompt_tokens": 0, "completion_tokens": 0, "_encore": u.get("_encore")},
+                         connection["model"] if connection else None)
+    return result
+
+
 def replay(m: dict) -> list[dict]:
     """A saved message as model history. A reply that made images is sent as the generate_image calls it really
     was: shown as plain text ("Here's your dragon…"), the model learns to answer that way without the tool."""
     made = [s for s in m.get("steps") or [] if s.get("type") == "image" and s.get("url")] if m.get("role") == "assistant" else []
     if not made:
-        return [{"role": m["role"], "content": m["content"]}]
+        out = {"role": m["role"], "content": m["content"]}
+        if m.get("role") == "user" and m.get("sent"):
+            out["_sent"] = m["sent"]      # see with_clock
+        return [out]
     calls = [{"id": f"img{i}", "type": "function", "function": {"name": "generate_image", "arguments": json.dumps({"prompt": s.get("prompt", "")})}}
              for i, s in enumerate(made)]
     out = [{"role": "assistant", "content": "", "tool_calls": calls}]
@@ -636,6 +667,12 @@ def image_tools(settings: dict, user_id) -> bool:
     return user_id is not None and bool(settings.get("comfyui_url")) and bool(settings.get("image_workflow"))
 
 
+def browser_offered(web: bool, user_id: int | None, usage_kind: str = "chat", is_helper: bool = False) -> bool:
+    """The browser comes with web access, for a signed-in user's own chats and tasks. Not in incognito (it keeps the
+    user's cookies), and not for helpers (they'd fight over the one browser)."""
+    return bool(web) and user_id is not None and usage_kind != "incognito" and not is_helper and browser.available()
+
+
 def thinking_options(think=False, reasoning_level=None):
     level = reasoning_level if reasoning_level is not None else ("high" if think else "off")
     if level not in {"off", "low", "high", "xhigh"}:
@@ -645,8 +682,11 @@ def thinking_options(think=False, reasoning_level=None):
 
 async def run_agent(history: list, *, settings: dict, web: bool, think: bool, use_mcp: bool,
                     budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset(), affinity: str | None = None,
-                    helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None) -> dict:
+                    helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None, warm: bool = False) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
+
+    warm: build the first request exactly as a reply would, but only have the server read it (see warm_cache), so
+    the reply to the message the user is typing starts from a processed prompt. Returns warm_cache's result.
 
     on_event(kind, msg) is awaited on progress: "content", "reasoning", "steps", "content_set", and for a helper
     "endpoint" (the name of the server answering). helpers offers the delegate tool: helper agents that run
@@ -660,6 +700,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
     tools, mcp_map = [], {}
     if web:
         tools += WEB_TOOLS
+    if browser_offered(web, user_id, usage_kind, is_helper):
+        tools.append(browser.TOOL)
     if use_mcp:
         specs, mcp_map = mcp.tool_specs()
         tools += specs
@@ -676,7 +718,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         tools.append(imagegen.tool_for(images["workflow"]))
     if ask is not None and not is_helper:
         tools += [PLAN_TOOL, ASK_TOOL]
-    plan_calls = 0
+    plan_calls, browser_calls = 0, 0
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
     started, sent = time.perf_counter(), time.time()
@@ -702,6 +744,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
             if connection is not None:
                 tools, limit, exact = await _fit_context(client, connection, history, body, tools, mcp_map, msg, emit, shown_notices)
                 allowed_tool_names = {tool["function"]["name"] for tool in tools}
+            if warm:
+                return await warm_cache(client, connection, body, affinity, user_id)
             # An estimate now, so the header shows the request while it runs; the server's count replaces it after.
             await emit("context", context_breakdown(body["messages"], body.get("tools"), limit, exact=exact))
             round_text, calls, finish = "", {}, None
@@ -843,17 +887,27 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                         history.append({"role": "tool", "tool_call_id": call["id"], "content": result})
                         continue
                     is_memory = name in MEMORY_TOOL_NAMES and name in allowed_tool_names
-                    if calls_used >= budget and not is_memory:
+                    # Browser actions have their own limit: a few clicks through a site would use up a chat's budget.
+                    is_browser = name == "browser" and name in allowed_tool_names
+                    if is_browser and browser_calls >= browser.CALLS_PER_REPLY:
+                        history.append({"role": "tool", "tool_call_id": call["id"], "content":
+                                        "Skipped: you've used all your browser actions for this reply. Tell the user where you got to."})
+                        continue
+                    if calls_used >= budget and not is_memory and not is_browser:
                         history.append({"role": "tool", "tool_call_id": call["id"],
                                         "content": "Skipped: tool budget used up."})
                         continue
-                    if not is_memory:          # memory tools don't count against the budget
+                    if is_browser:
+                        browser_calls += 1
+                    elif not is_memory:          # memory tools don't count against the budget
                         calls_used += 1
                     try:
                         args = json.loads(call["function"]["arguments"] or "{}")
                     except ValueError:
                         args = {}
                     step = {"pending": True}
+                    if is_browser:
+                        step.update(type="browser", label=browser.describe(user_id, args))
                     msg["steps"].append(step)
                     await emit("steps", msg)
                     if name not in allowed_tool_names:

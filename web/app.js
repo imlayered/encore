@@ -800,6 +800,13 @@ function stepHtml(s) {
     const pv = !s.pending && s.preview && !s.error ? `<div class="preview">${esc(s.preview)}</div>` : "";
     return `<div class="step">${icon("plug")}<div class="what">${label}${pv}</div></div>`;
   }
+  if (s.type === "browser") {
+    if (s.pending) autoOpenBrowser();
+    const where = !s.pending && s.url && s.url !== "about:blank" ? ` <span class="faint">· ${esc(s.title || host(s.url))}</span>` : "";
+    const label = s.pending ? `<span class="shimmer">${esc(s.label || "Using the browser")}</span>` :
+      s.error ? `${esc(s.label || "Browser")} failed: ${esc(s.error)}` : `${esc(s.label || "Used the browser")}${where}`;
+    return `<div class="step">${icon("browser")}<div class="what">${label}<button class="view-browser" data-view-browser>View</button></div></div>`;
+  }
   if (s.type === "agent") {
     const name = esc(s.title || s.task.slice(0, 80) || "a task");
     const label = s.pending ? `<span class="shimmer">Agent working on ${name}</span>` : s.error ? `Agent failed on ${name}: ${esc(s.error)}` : `Agent finished ${name}`;
@@ -1586,7 +1593,22 @@ $("reasoningSlider").addEventListener("pointerup", event => {
 $("closeReasoning").onclick = () => { $("reasoningMenu").hidePopover(); $("thinkToggle").focus(); };
 window.addEventListener("resize", () => { if ($("reasoningMenu").matches(":popover-open")) $("reasoningMenu").hidePopover(); });
 function autosize() { const el = $("input"); el.style.height = "auto"; el.style.height = el.scrollHeight + "px"; }
-$("input").addEventListener("input", () => { autosize(); updateComposer(); });
+$("input").addEventListener("input", () => { autosize(); updateComposer(); warmChat(); });
+
+// While you type, ask the model server to read the conversation so far, so the reply starts at once. The server
+// decides whether it's worth it (local models only, not twice for the same conversation); this only says when.
+const warmedAt = new Map();
+function warmSoon(key, path, body) {
+  const last = warmedAt.get(key) || 0;
+  if (Date.now() - last < 60_000) return;
+  warmedAt.set(key, Date.now());
+  api(path, { body }).catch(() => {});
+}
+function warmChat() {
+  if (!S.chatId || S.incognito || S.controller || prefs.bg || !$("input").value.trim()) return;
+  if (S.chat?.messages?.at(-1)?.role !== "assistant") return;
+  warmSoon("chat:" + S.chatId, `/api/chats/${S.chatId}/warm`, { connection_id: S.connectionId, model: currentModel(), web: prefs.web, think: prefs.think, reasoning_level: prefs.reasoning_level, mcp: prefs.mcp });
+}
 $("input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!S.controller) send(); }
 });
@@ -1735,6 +1757,67 @@ async function streamReply(body, applyLocal) {
   }
 }
 
+// ---- GPU time, energy and cost (local models), and how much of each prompt the server had cached
+function fmtDuration(s) {
+  if (s < 60) return `${Math.round(s)} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  return `${(s / 3600).toFixed(s < 36000 ? 1 : 0)} h`;
+}
+function fmtEnergy(wh) { return wh >= 1000 ? `${(wh / 1000).toFixed(wh >= 1e4 ? 1 : 2)} kWh` : `${wh >= 10 ? Math.round(wh) : wh.toFixed(1)} Wh`; }
+function fmtMoney(v, cur) { return v > 0 && v < 0.01 ? `<${cur}0.01` : `${cur}${v < 10 ? v.toFixed(2) : Math.round(v).toLocaleString()}`; }
+
+function usagePowerHtml(p, pw, nf) {
+  if (!p) return "";
+  const st = p.settings, cur = st.currency || "$";
+  const devName = id => (p.devices.find(d => d.id === id) || {}).name || "a paired computer";
+  const where = !p.source ? null : p.source === "fixed" ? `a fixed ${nf(st.watts)} W` : p.source === "host" ? "this server's GPU" : `${devName(Number(p.source.split(":")[1]))}'s GPU`;
+  const now = p.reading && p.reading.watts != null ? ` · ${Math.round(p.reading.watts)} W now` : "";
+  const status = where ? `Measuring ${esc(where)}${now}` : st.source === "off" ? "Not measuring power" : "Can't read a GPU's power yet: pick where your models run below";
+  const cost = st.price_kwh != null ? pw.wh / 1000 * st.price_kwh : null;
+  const cloud = (pw.localIn * (st.cloud_input || 0) + pw.localOut * (st.cloud_output || 0)) / 1e6;
+  const cachePct = pw.prompt ? Math.round(pw.cached / pw.prompt * 100) : null;
+  const opt = (v, label) => `<option value="${v}" ${st.source === v ? "selected" : ""}>${label}</option>`;
+  return `<section class="usage-section usage-power"><div class="usage-section-head"><div><h2>Power & cost</h2><p class="sub">${status}. Local models only.</p></div></div>
+    <div class="usage-cards power-cards">
+      <div><span>GPU time</span><strong>${fmtDuration(pw.seconds)}</strong><small>${pw.warmups ? `Includes ${nf(pw.warmups)} cache warm-up${pw.warmups === 1 ? "" : "s"}` : "Answering on your own hardware"}</small></div>
+      <div><span>Energy</span><strong>${pw.metered ? fmtEnergy(pw.wh) : "–"}</strong><small>${pw.metered ? `${nf(pw.metered)} metered request${pw.metered === 1 ? "" : "s"}` : "Nothing metered yet"}</small></div>
+      <div><span>Electricity</span><strong>${cost != null ? fmtMoney(cost, esc(cur)) : "–"}</strong><small>${cost != null ? `At ${esc(cur)}${st.price_kwh}/kWh` : "Set your price per kWh below"}</small></div>
+      <div><span>Same tokens on a cloud API</span><strong>${fmtMoney(cloud, esc(cur))}</strong><small>At ${esc(cur)}${st.cloud_input} in / ${esc(cur)}${st.cloud_output} out per 1M</small></div>
+      <div><span>Prompt cache</span><strong>${cachePct != null ? cachePct + "%" : "–"}</strong><small>${cachePct != null ? `${nf(pw.cached)} of ${nf(pw.prompt)} prompt tokens reused` : "Your server doesn't report it"}</small></div>
+    </div>
+    <details class="power-settings"><summary>Measuring & prices</summary>
+      <div class="power-form">
+        <label>Where your models run<select class="field" id="pwSource">${opt("auto", "Automatic")}${opt("host", "This server's GPU" + (p.host ? "" : " (none found)"))}${opt("device", "A paired computer")}${opt("fixed", "A fixed number of watts")}${opt("off", "Don't measure")}</select></label>
+        <label id="pwDeviceRow" ${st.source === "device" ? "" : "hidden"}>Computer<select class="field" id="pwDevice">${p.devices.map(d => `<option value="${d.id}" ${d.id === st.device ? "selected" : ""}>${esc(d.name)}</option>`).join("") || '<option value="">No paired computers</option>'}</select></label>
+        <label id="pwWattsRow" ${st.source === "fixed" ? "" : "hidden"}>Watts while answering<input class="field" id="pwWatts" type="number" min="1" max="10000" step="1" value="${st.watts ?? ""}" placeholder="e.g. 250"></label>
+        <label>Electricity per kWh<span class="power-money"><input class="field" id="pwCurrency" value="${esc(cur)}" maxlength="4" aria-label="Currency symbol"><input class="field" id="pwPrice" type="number" min="0" max="100" step="0.01" value="${st.price_kwh ?? ""}" placeholder="e.g. 0.15"></span></label>
+        <label>Cloud price per 1M input tokens<input class="field" id="pwCloudIn" type="number" min="0" max="1000" step="0.01" value="${st.cloud_input ?? ""}"></label>
+        <label>Cloud price per 1M output tokens<input class="field" id="pwCloudOut" type="number" min="0" max="1000" step="0.01" value="${st.cloud_output ?? ""}"></label>
+      </div>
+      <p class="sub">Automatic reads the computer chosen under GPU sharing, or else this server's own GPU. A paired computer needs encore agent 1.2 or newer. Energy is the whole GPU's draw while it answers, shared between replies that run at once.</p>
+      <div class="power-actions"><span id="pwMsg" class="sub" role="status"></span><button class="btn primary" id="pwSave">Save</button></div>
+    </details></section>`;
+}
+
+function wireUsagePower(p) {
+  if (!p || !$("pwSave")) return;
+  $("pwSource").onchange = () => {
+    $("pwDeviceRow").hidden = $("pwSource").value !== "device";
+    $("pwWattsRow").hidden = $("pwSource").value !== "fixed";
+  };
+  const num = id => $(id).value.trim() === "" ? null : Number($(id).value);
+  $("pwSave").onclick = async () => {
+    const power = { source: $("pwSource").value, device: $("pwSource").value === "device" && $("pwDevice").value ? Number($("pwDevice").value) : null,
+      watts: num("pwWatts"), price_kwh: num("pwPrice"), currency: $("pwCurrency").value.trim() || "$",
+      cloud_input: num("pwCloudIn"), cloud_output: num("pwCloudOut") };
+    $("pwSave").disabled = true; $("pwMsg").textContent = "";
+    try {
+      S.settings = await api("/api/settings", { method: "PUT", body: { power } });
+      showUsage();
+    } catch (e) { $("pwMsg").textContent = e.message; $("pwSave").disabled = false; }
+  };
+}
+
 let usageRange = 30;
 async function showUsage() {
   setView("usage");
@@ -1752,9 +1835,17 @@ async function showUsage() {
       });
       const byDay = new Map(days.map(d => [d.key, d])), hours = Array(24).fill(0), kinds = {}, models = {};
       let input = 0, output = 0, requests = 0;
+      const pw = { seconds: 0, wh: 0, metered: 0, localIn: 0, localOut: 0, prompt: 0, cached: 0, reported: 0, warmups: 0 };
       for (const e of data.events) {
         const date = new Date(e.created * 1000), day = byDay.get(dayKey(date));
         if (!day) continue;
+        if (e.local) {
+          pw.seconds += e.seconds || 0; pw.localIn += e.prompt_tokens; pw.localOut += e.completion_tokens;
+          if (e.energy_wh != null) { pw.wh += e.energy_wh; pw.metered++; }
+          day.wh = (day.wh || 0) + (e.energy_wh || 0);
+        }
+        if (e.cached_tokens != null) { pw.prompt += e.prompt_tokens; pw.cached += e.cached_tokens; pw.reported++; }
+        if (e.kind === "warmup") { pw.warmups++; continue; }     // GPU time and energy only: the reply counts its tokens
         day.input += e.prompt_tokens; day.output += e.completion_tokens;
         input += e.prompt_tokens; output += e.completion_tokens; requests++;
         hours[zonedParts(date).hour] += e.prompt_tokens + e.completion_tokens;
@@ -1777,9 +1868,11 @@ async function showUsage() {
         return `<div class="usage-activity"><div><span title="${esc(id || "Usage from before models were recorded")}">${esc(modelLabel(id))}</span><strong>${nf(n.input+n.output)} <small>${Math.round(share)}%</small></strong></div><div class="usage-track"><i style="width:${share}%"></i></div><small>${nf(n.requests)} request${n.requests===1?"":"s"} · ${nf(n.input)} in / ${nf(n.output)} out${top ? ` · ${esc(top)}` : ""}</small></div>`;
       }).join("");
       const bars = days.map(d => `<div class="usage-stack" tabindex="0" title="${esc(d.label)} · Input ${nf(d.input)} · Output ${nf(d.output)}" aria-label="${esc(d.label)}: ${nf(d.input)} input, ${nf(d.output)} output tokens"><i class="bar-output" style="height:${d.output/max*100}%"></i><i class="bar-input" style="height:${d.input/max*100}%"></i></div>`).join("");
+      const powerHtml = usagePowerHtml(data.power, pw, nf);
       view.innerHTML = `<div class="usage-page"><div class="usage-heading"><div><h1>Usage</h1></div><button class="icon-btn usage-refresh" id="refreshUsage" title="Refresh usage" aria-label="Refresh usage">${icon("redo")}</button></div>
         <div class="usage-toolbar"><div class="seg" aria-label="Usage period"><button id="usage7" class="${usageRange===7?"on":""}" aria-pressed="${usageRange===7}">7 days</button><button id="usage30" class="${usageRange===30?"on":""}" aria-pressed="${usageRange===30}">30 days</button></div><span>${nf(totals.input_tokens+totals.output_tokens)} lifetime tokens</span></div>
         <div class="usage-cards"><div class="usage-hero"><span>Total tokens</span><strong>${nf(total)}</strong><small>Over the last ${usageRange} days</small></div><div><span><i class="legend-dot input"></i>Input tokens</span><strong>${nf(input)}</strong><small>Prompts & conversation context</small></div><div><span><i class="legend-dot output"></i>Output tokens</span><strong>${nf(output)}</strong><small>Replies & reasoning</small></div><div><span>Model requests</span><strong>${nf(requests)}</strong><small>${nf(activeDays)} active day${activeDays===1?"":"s"}</small></div></div>
+        ${powerHtml}
         ${!requests ? '<div class="usage-zero"><span class="kaomoji" aria-hidden="true">(=^･ω･^=)</span><div><strong>No usage yet</strong></div></div>' : ""}
         <section class="usage-section"><div class="usage-section-head"><div><h2>Token activity</h2></div><div class="usage-legend"><span><i class="legend-dot input"></i>Input</span><span><i class="legend-dot output"></i>Output</span></div></div><div class="usage-chart"><div class="chart-scale"><span>${nf(max===1?0:max)}</span><span>${nf(Math.round((max===1?0:max)/2))}</span><span>0</span></div><div class="usage-bars">${bars}</div></div><div class="usage-axis"><span>${esc(days[0].label)}</span><span>${esc(days[Math.floor(days.length/2)].label)}</span><span>${esc(days.at(-1).label)}</span></div></section>
         <div class="usage-bottom"><section class="usage-section"><div class="usage-section-head"><div><h2>When you use encore</h2></div></div><div class="usage-bars hourly">${hours.map((n,h)=>`<div tabindex="0" title="${esc(fmtClock(`${h}:00`))} · ${nf(n)} tokens" aria-label="${esc(fmtClock(`${h}:00`))}: ${nf(n)} tokens"><i style="height:${n/maxHour*100}%"></i></div>`).join("")}</div><div class="usage-axis"><span>${esc(fmtClock("00:00"))}</span><span>${esc(fmtClock("12:00"))}</span><span>${esc(fmtClock("23:00"))}</span></div><p class="usage-footnote">${esc(userTz() || deviceTz())}</p></section>
@@ -1787,6 +1880,7 @@ async function showUsage() {
         <section class="usage-section"><div class="usage-section-head"><div><h2>By model</h2></div></div><div class="usage-activities usage-models">${modelRows || '<p class="sub">No activity in this period.</p>'}</div></section>
         </div>`;
       $("refreshUsage").onclick = showUsage;
+      wireUsagePower(data.power);
       $("usage7").onclick = () => { usageRange=7; draw(); };
       $("usage30").onclick = () => { usageRange=30; draw(); };
     };
@@ -3440,7 +3534,10 @@ function renderCodeComposer(rebuild = false) {
       (cid, model) => { c.o.connection_id = cid; c.o.model = model; refreshCodePickers(); });
     wireReasoningPicker("csThinkToggle", "csReasoningMenu", level => { c.o.reasoning_level = level; refreshCodePickers(); });
     const input = $("csInput");
-    input.oninput = () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 260) + "px"; renderCodeComposer(); };
+    input.oninput = () => {
+      input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 260) + "px"; renderCodeComposer();
+      if (input.value.trim() && !busyNow()) warmSoon("code:" + c.id, `/api/code/sessions/${c.id}/warm`, { ...c.o });
+    };
     input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("csSend").disabled && !busyNow()) $("csSend").click(); } };
     $("csSend").onclick = async () => {
       const id = c.id, btn = $("csSend");
@@ -3582,6 +3679,9 @@ function codeStepLabel(st) {
     case "process": return [icon("term"), `${a.action === "stop" ? "Stopped" : a.action === "status" ? "Checked" : "Listed"} background process${a.handle ? ` <code>${esc(a.handle)}</code>` : "es"}`];
     case "web_search": return [icon("globe"), `${run ? "Searching" : "Searched"} the web for “${esc(a.query || "")}”`];
     case "open_url": return [icon("page"), `${run ? "Reading" : "Read"} <a href="${esc(st.url || a.url || "")}" target="_blank" rel="noopener">${esc(st.title || host(st.url || a.url || ""))}</a>`];
+    case "browser":
+      if (run) autoOpenBrowser();
+      return [icon("browser"), `${esc(st.label || a.action || "Browser")}${!run && st.url && st.url !== "about:blank" ? ` <span class="faint">${esc(st.title || host(st.url))}</span>` : ""}<button class="view-browser" data-view-browser>View</button>`];
     case "delegate": return [icon("brain"), `${run ? "Helper working on" : st.status === "done" ? "Helper finished" : "Helper"} <span class="faint">${esc(a.title || String(a.task || "").slice(0, 80))}</span>`];
     default: return [icon("plug"), esc(st.tool)];
   }
@@ -3624,6 +3724,8 @@ function renderCodeStep(pe, st) {
   } else if (st.tool === "delegate") {
     const lines = (st.steps || []).map(sub => { const [ic, label] = codeStepLabel(sub); return `<li class="${esc(sub.status)}">${ic}<span>${label}</span>${sub.status === "running" ? '<span class="spin"></span>' : ""}</li>`; }).join("");
     bodyHtml = `<div class="helper-task">${esc(st.args?.task || "")}</div>${lines ? `<ul class="helper-steps">${lines}</ul>` : ""}${st.report ? `<div class="helper-report">${esc(st.report)}</div>` : ""}`;
+  } else if (st.tool === "browser") {
+    if (st.output && st.status !== "running") bodyHtml = `<pre class="term bp-out">${esc(st.output)}</pre>`;
   } else if (st.server) {
     if (st.output && !st.error) bodyHtml = `<pre class="term">${esc(st.output)}</pre>`;
   } else if (st.diff) bodyHtml = diffHtml(st.diff);
@@ -3666,6 +3768,189 @@ function renderCodeStep(pe, st) {
     });
   }
 }
+
+// ------------------------------------------------------------------ browser panel
+// The user's browser runs on the encore server, where agents drive it. This shows its active tab live and
+// sends the user's clicks, scrolls and keys to it, so they can watch and take over at any time.
+const BP = { es: null, vw: 1280, vh: 800, dismissed: false, chain: Promise.resolve(), pending: 0, lastMove: 0, wheel: null, touch: null, lastDown: null };
+const bpOpen = () => !$("browserPane").hidden;
+
+function showBrowser(show = true) {
+  $("browserPane").hidden = !show;
+  $("browserBtn").setAttribute("aria-pressed", String(show));
+  if (show && innerWidth >= 800 && innerWidth < 1500) setSidebar(false);     // make room for the chat beside it
+  if (show && !BP.es) connectBrowser();
+  if (!show && BP.es) { BP.es.close(); BP.es = null; }
+}
+
+// An agent started using the browser: show it, unless the user hid it (or the screen is too small to share).
+function autoOpenBrowser() {
+  if (!bpOpen() && !BP.dismissed && innerWidth >= 800) queueMicrotask(() => showBrowser(true));
+}
+
+function connectBrowser() {
+  const es = BP.es = new EventSource("/api/browser/stream");
+  es.onmessage = (e) => {
+    const ev = JSON.parse(e.data);
+    if (ev.t === "frame") {
+      const img = $("bpImg");
+      img.src = "data:image/jpeg;base64," + ev.d;
+      img.hidden = false;
+    } else if (ev.t === "state") paintBrowser(ev);
+  };
+  es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED && BP.es === es) { BP.es = null; setTimeout(() => { if (bpOpen() && !BP.es) connectBrowser(); }, 3000); }
+  };
+}
+
+function paintBrowser(st) {
+  if (st.viewport) { BP.vw = st.viewport.width; BP.vh = st.viewport.height; }
+  const url = $("bpUrl");
+  if (document.activeElement !== url) url.value = st.open && st.url && st.url !== "about:blank" ? st.url : "";
+  const tabs = st.open ? st.tabs || [] : [];
+  setHTML($("bpTabs"), tabs.length ? tabs.map(t => `<button class="bp-tab ${t.active ? "on" : ""}" data-tab="${t.n}" title="${esc(t.url)}"><span>${esc(t.title || (t.url !== "about:blank" && host(t.url)) || "New tab")}</span>${tabs.length > 1 ? `<i class="x" data-close="${t.n}" title="Close tab">${icon("x")}</i>` : ""}</button>`).join("") +
+    `<button class="bp-tab add" data-newtab title="New tab" aria-label="New tab">${icon("plus")}</button>` : "");
+  $("bpBusy").hidden = !st.busy;
+  if (st.busy) setHTML($("bpBusy"), `<span class="spin"></span><span>encore: ${esc(st.busy)}</span>`);
+  if (!st.open) {
+    $("bpImg").hidden = true;
+    setHTML($("bpEmpty"), st.available === false ? `The browser isn't set up on this encore server.<br><span class="faint">${esc(st.problem || "")}</span>` :
+      "No browser open. Enter an address above, or turn on web access and ask encore to use the browser.");
+  } else setHTML($("bpEmpty"), "");
+}
+
+function bpPoint(e) {
+  const r = $("bpImg").getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * BP.vw, y: (e.clientY - r.top) / r.height * BP.vh };
+}
+
+// Inputs go one at a time, in order; mouse moves are skipped while others are still on their way.
+function bpQueue(body, droppable = false) {
+  if (droppable && BP.pending) return;
+  BP.pending++;
+  BP.chain = BP.chain.then(() => api("/api/browser/input", { body })).catch(e => { if (!droppable) toast(e.message); }).finally(() => { BP.pending--; });
+}
+
+function bpWheel(e, dx, dy) {
+  const w = BP.wheel || (BP.wheel = { dx: 0, dy: 0, ...bpPoint(e) });
+  w.dx += dx; w.dy += dy;
+  if (!BP.wheelTimer) BP.wheelTimer = setTimeout(() => {
+    const w = BP.wheel; BP.wheel = null; BP.wheelTimer = null;
+    bpQueue({ kind: "wheel", x: w.x, y: w.y, dx: w.dx, dy: w.dy });
+  }, 60);
+}
+
+function focusBrowserKeys() { $("bpKeys").focus({ preventScroll: true }); }
+
+(function wireBrowser() {
+  const img = $("bpImg"), keys = $("bpKeys"), view = $("bpView");
+  const buttonName = (e) => ["left", "middle", "right"][e.button] || "left";
+  $("browserBtn").onclick = () => { const show = !bpOpen(); BP.dismissed = !show; showBrowser(show); };
+  $("bpHide").onclick = () => { BP.dismissed = true; showBrowser(false); };
+  $("bpBack").onclick = () => bpQueue({ kind: "back" });
+  $("bpForward").onclick = () => bpQueue({ kind: "forward" });
+  $("bpReload").onclick = () => bpQueue({ kind: "reload" });
+  $("bpKeyboard").onclick = focusBrowserKeys;
+  // Fit the page to the panel, or show it at its real size (on a phone: pan it with a finger, tap to click).
+  $("bpZoom").onclick = () => {
+    const on = !view.classList.contains("zoomed");
+    view.classList.toggle("zoomed", on);
+    $("bpZoom").setAttribute("aria-pressed", String(on));
+    $("bpZoom").title = on ? "Fit to the panel" : "Actual size";
+  };
+  $("bpQuit").onclick = () => api("/api/browser/close", { body: {} }).catch(e => toast(e.message));
+  $("bpUrlForm").onsubmit = (e) => {
+    e.preventDefault();
+    const url = $("bpUrl").value.trim();
+    if (!url) return;
+    bpQueue({ kind: "open", url });
+    $("bpUrl").blur();
+  };
+  $("bpTabs").onclick = (e) => {
+    const close = e.target.closest("[data-close]"), tab = e.target.closest("[data-tab]");
+    if (close) bpQueue({ kind: "close_tab", tab: +close.dataset.close });
+    else if (tab) bpQueue({ kind: "switch_tab", tab: +tab.dataset.tab });
+    else if (e.target.closest("[data-newtab]")) { bpQueue({ kind: "new_tab" }); $("bpUrl").focus(); }
+  };
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("[data-view-browser]")) return;
+    e.preventDefault(); e.stopPropagation();
+    BP.dismissed = false; showBrowser(true);
+  });
+
+  // Mouse: presses, releases and moves as they happen. Touch: a tap clicks and a drag scrolls the page.
+  img.addEventListener("pointerdown", (e) => {
+    if (e.pointerType !== "mouse") {
+      BP.touch = { x: e.clientX, y: e.clientY, moved: false };
+      if (!view.classList.contains("zoomed")) img.setPointerCapture(e.pointerId);
+      return;
+    }
+    e.preventDefault();
+    img.setPointerCapture(e.pointerId);
+    focusBrowserKeys();
+    const p = bpPoint(e), last = BP.lastDown, now = Date.now();
+    const count = last && now - last.t < 450 && Math.hypot(p.x - last.x, p.y - last.y) < 6 ? Math.min(last.count + 1, 3) : 1;
+    BP.lastDown = { ...p, t: now, count };
+    bpQueue({ kind: "down", ...p, button: buttonName(e), count });
+  });
+  img.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "mouse") {
+      const t = BP.touch;
+      if (!t) return;
+      if (view.classList.contains("zoomed")) {      // the finger pans the zoomed view here; a move isn't a tap
+        if (Math.hypot(t.x - e.clientX, t.y - e.clientY) >= 8) t.moved = true;
+        return;
+      }
+      const dx = t.x - e.clientX, dy = t.y - e.clientY;
+      if (!t.moved && Math.hypot(dx, dy) < 8) return;
+      t.moved = true; t.x = e.clientX; t.y = e.clientY;
+      const k = BP.vw / img.getBoundingClientRect().width;
+      bpWheel(e, dx * k, dy * k);
+      return;
+    }
+    const now = Date.now();
+    if (now - BP.lastMove < (e.buttons ? 40 : 120)) return;
+    BP.lastMove = now;
+    bpQueue({ kind: "move", ...bpPoint(e) }, true);
+  });
+  img.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "mouse") bpQueue({ kind: "up", ...bpPoint(e), button: buttonName(e), count: BP.lastDown?.count || 1 });
+    else if (BP.touch && !BP.touch.moved) { const p = bpPoint(e); bpQueue({ kind: "down", ...p }); bpQueue({ kind: "up", ...p }); }
+    BP.touch = null;
+  });
+  img.addEventListener("pointercancel", () => { BP.touch = null; });
+  img.addEventListener("contextmenu", (e) => e.preventDefault());
+  img.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? BP.vh : 1;
+    bpWheel(e, e.deltaX * k, e.deltaY * k);
+  }, { passive: false });
+
+  // Keys: named keys and shortcuts go as key presses; typed text (including phone keyboards and pastes) as text.
+  const NAMED = new Set(["Enter", "Backspace", "Tab", "Escape", "Delete", "Home", "End", "PageUp", "PageDown", "Insert",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+  keys.addEventListener("focus", () => view.classList.add("focused"));
+  keys.addEventListener("blur", () => view.classList.remove("focused"));
+  keys.addEventListener("keydown", (e) => {
+    if (e.isComposing || ["Unidentified", "Process", "Dead", "Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return;     // the paste event sends the text
+    const named = NAMED.has(e.key) || /^F\d{1,2}$/.test(e.key);
+    if (!named && !e.ctrlKey && !e.metaKey && !e.altKey) return;           // ordinary typing: the input event sends it
+    e.preventDefault();
+    const mods = [e.ctrlKey && "Control", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Meta"].filter(Boolean);
+    const key = e.key === " " ? "Space" : e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    bpQueue({ kind: "key", key: [...mods, key].join("+") });
+  });
+  keys.addEventListener("input", (e) => {
+    if (e.inputType === "deleteContentBackward" && !keys.value) bpQueue({ kind: "key", key: "Backspace" });
+    else if (e.inputType === "insertLineBreak") bpQueue({ kind: "key", key: "Enter" });
+    if (keys.value) { bpQueue({ kind: "text", text: keys.value.replace(/\n/g, "") }); keys.value = ""; }
+  });
+  keys.addEventListener("paste", (e) => {
+    const text = e.clipboardData?.getData("text");
+    if (text) { e.preventDefault(); bpQueue({ kind: "text", text }); }
+  });
+})();
 
 // Offline shell; API responses are never cached.
 if ("serviceWorker" in navigator && window.isSecureContext) {

@@ -4,6 +4,7 @@ A session belongs to one device and working folder. Each user prompt starts a tu
 background (closing the dashboard doesn't stop it); the dashboard follows along over Server-Sent Events.
 """
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -13,7 +14,7 @@ import time
 
 import httpx
 
-from . import agent, clock, db, devices, limits, notifications, providers, tasks, usage
+from . import agent, browser, clock, db, devices, limits, notifications, providers, tasks, usage
 from .mcp_manager import manager as mcp
 
 MODES = ("read_only", "ask", "edits", "auto")
@@ -107,7 +108,8 @@ def tool_specs(mode: str, web: bool, apps: tuple[list, dict] = ([], {})) -> list
     specs, mapping = apps
     if mode == "read_only":
         specs = [t for t in specs if _app_read_only(mapping.get(t["function"]["name"]))]
-    return tools + (agent.WEB_TOOLS if web else []) + specs + [DELEGATE_TOOL, agent.PLAN_TOOL, agent.ASK_TOOL]
+    return (tools + (agent.WEB_TOOLS if web else []) + ([browser.TOOL] if web and browser.available() else []) + specs
+            + [DELEGATE_TOOL, agent.PLAN_TOOL, agent.ASK_TOOL])
 
 
 def app_tools(opts: dict) -> tuple[list, dict]:
@@ -461,6 +463,11 @@ def system_prompt(s: dict, device: dict, settings: dict, ctx: dict | None, model
             "- Finish with a concise summary in Markdown: what you changed (files), how you verified it, and anything left to do.")
     if not (info.get("git")):
         text += "\nGit is not installed on this device."
+    if (s.get("options") or {}).get("web") and browser.available():
+        host = info.get("hostname") or device["name"]
+        text += ("\n" + browser.PROMPT + " The browser runs on the encore server, not on this device: localhost in it is "
+                 f"the server. To check a dev server running on the device, start it listening on all interfaces "
+                 f"(e.g. --host 0.0.0.0) and open it by the device's network name or address (its hostname is {host!r}).")
     if (s.get("options") or {}).get("mcp") and mcp.conns:
         text += ("\nYou also have tools from the user's connected apps (MCP servers), named server__tool. They run on the "
                  "encore server, not on the device; use them when the task needs them.")
@@ -499,6 +506,41 @@ def _budget(limit: int | None, shrink: int, system: str, tools: list, model: str
     return max(MIN_HISTORY_CHARS, (limit - reply) * CHARS_PER_TOKEN // shrink - fixed)
 
 
+async def warm(s: dict, options: dict | None = None) -> dict:
+    """Have the model server read this session now, while the user types: the first request of their next turn,
+    built the way _turn and _loop build it, without the new message (see agent.warm_cache)."""
+    if s["id"] in runs:
+        return {"warmed": False, "reason": "running"}
+    opts = {**s["options"], **(options or {})}
+    ctx = opts.get("snapshot")
+    if ctx is None or not s["history"]:
+        return {"warmed": False, "reason": "nothing to warm yet"}     # the first turn takes the project snapshot
+    connection = providers.get(opts.get("connection_id"), s["user_id"], opts.get("model"))
+    device = db.one("SELECT * FROM devices WHERE id=?", s["device_id"])
+    if not device:
+        return {"warmed": False, "reason": "no device"}
+    history = copy.deepcopy(s["history"])
+    last = next((m for m in reversed(s["messages"]) if m.get("role") == "assistant"), None)
+    _repair_history(history)
+    _close_request(history, last)
+    for m in history:
+        m.pop("reasoning_content", None)
+    system = system_prompt({**s, "options": opts}, device, tasks.user_settings(s["user_id"]), ctx, connection["model"] if connection else None)
+    apps = app_tools(opts)
+    tools = tool_specs(s["mode"], bool(opts.get("web")), apps)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
+        if connection is not None and await providers.model_loaded(client, connection) is False:
+            return {"warmed": False, "reason": "model not loaded"}
+        limit = await providers.loaded_context(client, connection) if connection else None
+        _trim(history, _budget(limit, 1, system, tools, connection and connection["model"]))
+        body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history, clock.for_user(s["user_id"])),
+                "stream": True, "temperature": 0.3, "top_p": 0.9, "top_k": 20, "stream_options": {"include_usage": True},
+                "chat_template_kwargs": agent.thinking_options(False, opts.get("reasoning_level"))}
+        if limits.get()["coding"] > 0:
+            body["tools"] = tools
+        return await agent.warm_cache(client, connection, body, f"code:{s['id']}", s["user_id"])
+
+
 async def _turn(run: Run, prompt: str):
     s = run.session
     sid = s["id"]
@@ -522,7 +564,7 @@ async def _turn(run: Run, prompt: str):
         # Reasoning goes back to the model only within the request it was for (as the chat templates of
         # thinking models expect): some APIs reject it on older turns, and it would fill the context.
         m.pop("reasoning_content", None)
-    s["history"].append({"role": "user", "content": prompt})
+    s["history"].append({"role": "user", "content": prompt, "_sent": time.time()})   # its stamp stays (agent.with_clock)
     _maybe_save(run, force=True)
     failed, connection = False, None
     try:
@@ -851,6 +893,8 @@ async def _run_call(run: Run, idx: int, call: dict, allowed: dict) -> str:
     if name == "ask_user" and args is not None and name in allowed:
         return await _ask_user(run, idx, call["id"], args)
     step = {"type": "tool", "id": call["id"], "tool": name, "args": _display_args(name, args or {}), "status": "running"}
+    if name == "browser":
+        step["label"] = browser.describe(s["user_id"], args or {})
     p = _part(run, idx, step)
     t0 = [time.perf_counter()]
 
@@ -978,6 +1022,11 @@ def answer(sid: str, step_id: str, text: str) -> bool:
 
 async def _exec(s: dict, name: str, args: dict, on_progress=None) -> tuple[str, str, dict]:
     """Run a tool on the session's device, or on the web. Returns (status, text for the model, fields to show)."""
+    if name == "browser":
+        shown = {}
+        output = await browser.run_tool(s["user_id"], args, shown)
+        return ("error" if shown.get("error") else "done", output,
+                {k: shown[k] for k in ("url", "title", "error") if shown.get(k)} | {"output": output[:12000]})
     if name in WEB_TOOL_NAMES:
         web_step = {}
         output = await agent._run_tool(name, args, {}, web_step, None)

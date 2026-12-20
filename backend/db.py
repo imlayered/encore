@@ -152,8 +152,14 @@ def init():
         if not c.execute("SELECT 1 FROM server_settings WHERE key='migrated_auto_reasoning'").fetchone():
             c.execute("UPDATE model_connections SET reasoning_mode='auto' WHERE reasoning_mode='none' AND kind<>'anthropic'")
             c.execute("INSERT INTO server_settings(key,data) VALUES('migrated_auto_reasoning','true')")
-        if "model" not in {row[1] for row in c.execute("PRAGMA table_info(usage_events)")}:
-            c.execute("ALTER TABLE usage_events ADD COLUMN model TEXT")
+        usage_columns = {row[1] for row in c.execute("PRAGMA table_info(usage_events)")}
+        for name, definition in {"model": "TEXT",
+                                 "cached_tokens": "INTEGER",   # prompt tokens the server had cached
+                                 "seconds": "REAL",            # how long the request took
+                                 "energy_wh": "REAL",          # the GPU energy it drew (local models)
+                                 "local": "INTEGER"}.items():  # 1 = this machine or the local network
+            if name not in usage_columns:
+                c.execute(f"ALTER TABLE usage_events ADD COLUMN {name} {definition}")
         c.commit()
 
 
