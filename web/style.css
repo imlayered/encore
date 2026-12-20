@@ -16,6 +16,10 @@
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
   font: 15.5px/1.65 ui-sans-serif, -apple-system, "Segoe UI Variable", "Segoe UI", Roboto, sans-serif; }
 button, input, select, textarea { font: inherit; color: inherit; }
+/* Every link takes the theme's color, visited or not: without this, links outside chat replies (tool steps, fetched
+   pages, help text) fell back to the browser's blue, and purple once opened. Any page style beats the browser's own
+   visited color, so this needs no :visited; :where() gives it no weight, so every rule for particular links wins. */
+:where(a) { color: var(--link); }
 [hidden] { display: none !important; }
 #app { display: flex; height: 100%; }
 svg.i { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
@@ -1083,3 +1087,43 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   .bp-bar .icon-btn { padding: 6px; }
   #bpForward { display: none; }
 }
+
+/* ---- check-ins */
+#checkinBadge { margin-left:auto; display:inline-flex; align-items:center; justify-content:center; min-height:20px; line-height:1; }
+#checkinBadge:empty { display:none; }
+#checkinBadge .spin { display:block; margin:0; width:14px; height:14px; }
+.ci-latest { margin-top:14px; }
+.ci-when { color:var(--muted); font-size:12px; display:flex; align-items:center; gap:8px; }
+.ci-when .spin { width:14px; height:14px; margin:0; }
+.ci-summary { margin-top:6px; }
+.ci-summary > :first-child { margin-top:0; } .ci-summary > :last-child { margin-bottom:0; }
+.ci-steps { margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:13px; }
+.ci-steps li.err { color:var(--danger, #e5484d); }
+.ci-what summary, .ci-earlier summary, .ci-closed-head { cursor:pointer; color:var(--muted); font-size:13px; margin-top:8px; }
+.ci-earlier { border-bottom:1px solid var(--border); padding:8px 0; }
+.ci-item p { margin:6px 0; }
+.ci-item.snoozed { opacity:.65; }
+.ci-top { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.ci-kind { font-size:11px; padding:2px 8px; border-radius:999px; background:var(--panel); border:1px solid var(--border); color:var(--muted); white-space:nowrap; }
+.ci-unfinished { color:#d4a72c; border-color:#d4a72c55; }
+.ci-deadline { color:#e5484d; border-color:#e5484d55; }
+.ci-event { color:#3e9bf0; border-color:#3e9bf055; }
+.ci-email { color:#30a46c; border-color:#30a46c55; }
+.ci-meta { color:var(--muted); font-size:12px; }
+.ci-actions { margin-top:10px; flex-wrap:wrap; gap:6px; }
+.ci-closed { display:flex; align-items:center; gap:10px; padding:6px 0; border-bottom:1px solid var(--border); }
+.ci-closed span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ci-closed small { color:var(--muted); }
+.ci-settings h3 { font-size:14px; font-weight:600; margin:18px 0 8px; }
+.ci-settings h3:first-child { margin-top:0; }
+.ci-settings h3 small { color:var(--muted); font-weight:400; margin-left:6px; }
+.ci-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:10px 14px; margin:8px 0; }
+.ci-grid label, .ci-label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+.ci-check { display:flex; align-items:center; gap:8px; margin:6px 0; font-size:14px; flex-wrap:wrap; }
+.ci-check small { color:var(--muted); font-size:12px; flex-basis:100%; margin-left:24px; }
+.ci-checks { display:flex; flex-wrap:wrap; gap:4px 18px; }
+.ci-days { display:flex; flex-wrap:wrap; gap:4px; }
+.ci-grid .ci-days label, .ci-days label { display:flex; flex-direction:row; align-items:center; gap:4px; font-size:13px; color:var(--text); padding:4px 8px; border:1px solid var(--border); border-radius:8px; }
+.ci-cal { display:flex; gap:8px; margin:6px 0; }
+.ci-cal .ci-cal-name { width:9em; flex:none; }
+.ci-cal .ci-cal-url { flex:1; min-width:0; }

@@ -670,7 +670,8 @@ def image_tools(settings: dict, user_id) -> bool:
 def browser_offered(web: bool, user_id: int | None, usage_kind: str = "chat", is_helper: bool = False) -> bool:
     """The browser comes with web access, for a signed-in user's own chats and tasks. Not in incognito (it keeps the
     user's cookies), and not for helpers (they'd fight over the one browser)."""
-    return bool(web) and user_id is not None and usage_kind != "incognito" and not is_helper and browser.available()
+    return (bool(web) and user_id is not None and usage_kind not in ("incognito", "checkin") and not is_helper
+            and browser.available())   # check-ins run unattended and read email: not with the user's signed-in browser
 
 
 def thinking_options(think=False, reasoning_level=None):
@@ -682,8 +683,11 @@ def thinking_options(think=False, reasoning_level=None):
 
 async def run_agent(history: list, *, settings: dict, web: bool, think: bool, use_mcp: bool,
                     budget: int, on_event=None, user_id: int | None = None, use_memory: bool = False, usage_kind: str = "chat", reasoning_level: str | None = None, connection: dict | None = None, shown_notices=frozenset(), affinity: str | None = None,
-                    helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None, warm: bool = False) -> dict:
+                    helpers: bool = False, is_helper: bool = False, images: dict | None = None, ask=None, warm: bool = False,
+                    extra_tools: dict | None = None) -> dict:
     """Run until the model gives a final answer and return that message. `history` starts with the system message.
+
+    extra_tools: {name: (spec, handler)} the caller adds; `await handler(args, step)` returns the result text.
 
     warm: build the first request exactly as a reply would, but only have the server read it (see warm_cache), so
     the reply to the message the user is typing starts from a processed prompt. Returns warm_cache's result.
@@ -718,6 +722,8 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         tools.append(imagegen.tool_for(images["workflow"]))
     if ask is not None and not is_helper:
         tools += [PLAN_TOOL, ASK_TOOL]
+    extra_tools = extra_tools or {}
+    tools += [spec for spec, _ in extra_tools.values()]
     plan_calls, browser_calls = 0, 0
     allowed_tool_names = {tool["function"]["name"] for tool in tools}
     calls_used, tokens, gen_s, think_start = 0, 0, 0.0, None
@@ -913,6 +919,12 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
                     if name not in allowed_tool_names:
                         step.update(type="mcp", server="encore", tool=name, error="Tool unavailable in this conversation")
                         result = "Error: tool unavailable in this conversation"
+                    elif name in extra_tools:
+                        try:
+                            result = await extra_tools[name][1](args, step)
+                        except Exception as exc:  # noqa: BLE001 - the model hears what went wrong and carries on
+                            step["error"] = str(exc)[:300] or type(exc).__name__
+                            result = f"Error: {step['error']}"
                     else:
                         result = await _run_tool(name, args, mcp_map, step, user_id, settings, connection, images)
                     step.pop("pending", None)
