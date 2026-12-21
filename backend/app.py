@@ -1,4 +1,4 @@
-"""FastAPI app: auth, chats (streamed agent replies), background tasks, schedules, MCP connectors, static UI."""
+"""FastAPI app: auth, chats (streamed agent replies), background tasks (one-off and recurring), MCP connectors, static UI."""
 import asyncio
 import hashlib
 import json
@@ -1253,6 +1253,9 @@ class NewTask(BaseModel):
     think: bool = False
     reasoning_level: Literal["off", "low", "high", "xhigh"] | None = None
     mcp: bool = True
+    kind: str | None = None      # None = one-off run; set = a recurring task (a schedule)
+    spec: dict = {}              # schedule spec, required when kind is set
+    enabled: bool = True
 
 
 def _task(tid: int, u):
@@ -1264,9 +1267,8 @@ def _task(tid: int, u):
 
 @app.get("/api/tasks")
 def list_tasks(u=Depends(current_user)):
-    rows = db.all("""SELECT t.id,t.title,t.status,t.created,t.started,t.finished,t.seen,t.schedule_id,s.name schedule_name
-                     FROM tasks t LEFT JOIN schedules s ON s.id=t.schedule_id
-                     WHERE t.user_id=? ORDER BY t.id DESC LIMIT 300""", u["id"])
+    rows = db.all("SELECT * FROM tasks WHERE user_id=? AND kind IS NOT NULL ORDER BY id DESC", u["id"])
+    rows += db.all("SELECT * FROM tasks WHERE user_id=? AND kind IS NULL ORDER BY id DESC LIMIT 300", u["id"])
     for r in rows:
         if r["id"] in tasks.live:
             r["progress"] = len(tasks.live[r["id"]]["steps"])
@@ -1277,9 +1279,18 @@ def list_tasks(u=Depends(current_user)):
 def new_task(t: NewTask, u=Depends(current_user)):
     try:connection = providers.get(t.connection_id,u["id"],t.model)
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
-    if connection is None and not model_manager.desired_loaded:
-        raise HTTPException(400, "Choose a model before starting a background task.")
-    tid = tasks.create_task(u["id"], t.prompt, t.title, {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp, "connection_id": t.connection_id, "model": connection["model"] if connection else None})
+    opts = {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp,
+            "connection_id": t.connection_id, "model": connection["model"] if connection else None}
+    if t.kind:
+        tz = clock.zone(tasks.user_settings(u["id"]))
+        try:tasks.validate_schedule(t.kind, t.spec, tz)
+        except (ValueError, KeyError, TypeError) as e:raise HTTPException(400, f"Invalid schedule: {e}")
+        nxt = tasks.next_run(t.kind, t.spec, tz=tz) if t.enabled else None
+        tid = tasks.create_scheduled(u["id"], (t.title or t.prompt).strip()[:80], t.prompt, opts, t.kind, t.spec, t.enabled, nxt)
+    else:
+        if connection is None and not model_manager.desired_loaded:
+            raise HTTPException(400, "Choose a model before starting a background task.")
+        tid = tasks.create_task(u["id"], t.prompt, t.title, opts)
     return {"id": tid}
 
 
@@ -1331,77 +1342,35 @@ def task_to_chat(tid: int, u=Depends(current_user)):
     return {"id": cid}
 
 
-# ======================================================================= schedules
-class ScheduleIn(BaseModel):
-    connection_id: int | None = Field(default=None, gt=0)
-    model: str | None = Field(default=None, max_length=200)
-    name: str = Field(min_length=1, max_length=80)
-    prompt: str = Field(min_length=1, max_length=20000)
-    kind: str
-    spec: dict
-    web: bool = True
-    think: bool = False
-    reasoning_level: Literal["off", "low", "high", "xhigh"] | None = None
-    mcp: bool = True
-    enabled: bool = True
-
-
-def _sched(sid: int, u):
-    s = db.one("SELECT * FROM schedules WHERE id=? AND user_id=?", sid, u["id"])
-    if not s:
-        raise HTTPException(404, "Schedule not found")
-    return s
-
-
-@app.get("/api/schedules")
-def list_schedules(u=Depends(current_user)):
-    return db.all("SELECT * FROM schedules WHERE user_id=? ORDER BY id DESC", u["id"])
-
-
-def _sched_fields(s: ScheduleIn, user_id: int | None = None):
-    tz = clock.zone(tasks.user_settings(user_id)) if user_id is not None else None
-    try:
-        tasks.validate_schedule(s.kind, s.spec, tz)
-    except (ValueError, KeyError, TypeError) as e:
-        raise HTTPException(400, f"Invalid schedule: {e}")
-    return dict(name=s.name, prompt=s.prompt, kind=s.kind, spec=s.spec,
-                options={"web": s.web, "think": s.think, "reasoning_level": s.reasoning_level, "mcp": s.mcp, "connection_id": s.connection_id, "model": (s.model or "").strip() or None if s.connection_id else None},
-                enabled=int(s.enabled), next_run=tasks.next_run(s.kind, s.spec, tz=tz) if s.enabled else None)
-
-
-@app.post("/api/schedules")
-def add_schedule(s: ScheduleIn, u=Depends(current_user)):
-    try:providers.get(s.connection_id,u["id"],s.model)
+# ======================================================================= recurring tasks (schedules live here now)
+@app.put("/api/tasks/{tid}")
+def task_edit(tid: int, t: NewTask, u=Depends(current_user)):
+    row = _task(tid, u)
+    if not row["kind"]:
+        raise HTTPException(400, "Only recurring tasks can be edited.")
+    if not t.kind:
+        raise HTTPException(400, "A recurring task needs a schedule.")
+    try:connection = providers.get(t.connection_id,u["id"],t.model)
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
-    f = _sched_fields(s, u["id"])
-    sid = db.run("INSERT INTO schedules(user_id,name,prompt,kind,spec,options,enabled,next_run,created) "
-                 "VALUES(?,?,?,?,?,?,?,?,?)", u["id"], f["name"], f["prompt"], f["kind"], f["spec"],
-                 f["options"], f["enabled"], f["next_run"], time.time())
-    return {"id": sid}
-
-
-@app.put("/api/schedules/{sid}")
-def edit_schedule(sid: int, s: ScheduleIn, u=Depends(current_user)):
-    _sched(sid, u)
-    try:providers.get(s.connection_id,u["id"],s.model)
-    except ValueError as exc:raise HTTPException(400,str(exc)) from exc
-    db.update("schedules", sid, **_sched_fields(s, u["id"]))
+    tz = clock.zone(tasks.user_settings(u["id"]))
+    try:tasks.validate_schedule(t.kind, t.spec, tz)
+    except (ValueError, KeyError, TypeError) as e:raise HTTPException(400, f"Invalid schedule: {e}")
+    opts = {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp,
+            "connection_id": t.connection_id, "model": connection["model"] if connection else None}
+    nxt = tasks.next_run(t.kind, t.spec, tz=tz) if t.enabled else None
+    db.update("tasks", tid, title=(t.title or t.prompt).strip()[:80], prompt=t.prompt, options=opts,
+              kind=t.kind, spec=t.spec, enabled=int(t.enabled), next_run=nxt)
     return {"ok": True}
 
 
-@app.delete("/api/schedules/{sid}")
-def delete_schedule(sid: int, u=Depends(current_user)):
-    _sched(sid, u)
-    db.run("DELETE FROM schedules WHERE id=?", sid)
-    return {"ok": True}
-
-
-@app.post("/api/schedules/{sid}/run")
-def run_schedule_now(sid: int, u=Depends(current_user)):
-    s = _sched(sid, u)
-    tid = tasks.create_task(u["id"], s["prompt"], s["name"], s["options"], schedule_id=sid)
-    db.update("schedules", sid, last_run=time.time(), last_task_id=tid)
-    return {"id": tid}
+@app.post("/api/tasks/{tid}/run")
+def task_run_now(tid: int, u=Depends(current_user)):
+    row = _task(tid, u)
+    if not row["kind"]:
+        raise HTTPException(400, "Only recurring tasks can be run on demand.")
+    run_id = tasks.create_task(u["id"], row["prompt"], row["title"], row["options"], parent_id=tid)
+    db.update("tasks", tid, last_run=time.time())
+    return {"id": run_id}
 
 
 # ======================================================================= MCP connectors

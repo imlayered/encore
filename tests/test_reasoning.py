@@ -1,7 +1,7 @@
 import unittest
 from pydantic import ValidationError
 from backend.agent import thinking_options
-from backend.app import Send,NewTask,ScheduleIn,_sched_fields
+from backend.app import Send,NewTask
 
 class ReasoningTest(unittest.TestCase):
     def test_legacy_boolean_defaults(self):
@@ -14,8 +14,12 @@ class ReasoningTest(unittest.TestCase):
             self.assertEqual(options['reasoning_effort'],level)
             self.assertEqual(Send(reasoning_level=level).reasoning_level,level)
         with self.assertRaises(ValidationError):Send(reasoning_level='medium')
-    def test_schedules_persist_level(self):
-        schedule=ScheduleIn(name='Test',prompt='Test',kind='daily',spec={'time':'09:00'},reasoning_level='xhigh')
-        self.assertEqual(_sched_fields(schedule)['options']['reasoning_level'],'xhigh')
+    def test_recurring_task_carries_schedule_and_reasoning_level(self):
+        # Schedules merged into tasks: a recurring task is a NewTask with kind/spec set.
+        task=NewTask(prompt='Test',kind='daily',spec={'time':'09:00'},reasoning_level='xhigh')
+        self.assertEqual(task.kind,'daily')
+        self.assertEqual(task.spec,{'time':'09:00'})
+        self.assertEqual(task.reasoning_level,'xhigh')
+        self.assertTrue(task.enabled)
 
 if __name__=='__main__':unittest.main()

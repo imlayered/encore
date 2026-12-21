@@ -538,9 +538,8 @@ async function route() {
   let m;
   S.editingIndex = -1;
   if (h === "usage") return showUsage();
-  if (h === "tasks") return showTasks();
+  if (h === "tasks" || h === "scheduled") return showTasks();
   if ((m = h.match(/^task\/(\d+)$/))) return showTask(+m[1]);
-  if (h === "scheduled") return showSchedules();
   if (h === "agent" || h === "checkins") return showCheckins();
   if (h === "agents") return showAgents();
   if (h === "share") { history.replaceState(null, "", location.pathname); openSettingsTab("share"); return openChat(null); }
@@ -559,7 +558,6 @@ function setView(v) {
   $("modelBanner").hidden = true;
   $("navTasks").classList.toggle("active", v === "tasks" || v === "task");
   $("navUsage").classList.toggle("active", v === "usage");
-  $("navSched").classList.toggle("active", v === "scheduled");
   $("navCheckins").classList.toggle("active", v === "checkins");
   $("navAgents").classList.toggle("active", v === "agents" || v === "code");
   if (v !== "chat") S.chatId = null;
@@ -738,7 +736,6 @@ window.addEventListener("pageshow", event => { if (event.persisted && S.view ===
 $("newChat").onclick = $("newChat2").onclick = () => { go("#"); setTimeout(() => $("input").focus()); };
 $("navTasks").onclick = () => go("#tasks");
 $("navUsage").onclick = () => go("#usage");
-$("navSched").onclick = () => go("#scheduled");
 $("navCheckins").onclick = () => go("#agent");
 $("navAgents").onclick = () => go("#agents");
 function setSidebar(open, restoreFocus = false) {
@@ -1921,12 +1918,21 @@ async function showTasks() {
   setView("tasks");
   clearTimeout(taskPoll);
   const view = $("view"); view.style.height = "";
-  view.innerHTML = `<div class="page-head"><h1>Tasks</h1><button class="btn sm" id="newTaskBtn">${S.showTaskForm ? "Close" : "New task"}</button></div>
-    
-    <div id="taskForm"></div><div id="taskList"></div>`;
-  $("newTaskBtn").onclick = () => { S.showTaskForm = !S.showTaskForm; showTasks(); };
+  view.innerHTML = `<div class="page-head"><h1>Tasks</h1><div class="row">
+      <button class="btn ghost sm" id="newReminderBtn">New reminder</button>
+      <button class="btn ghost sm" id="newSchedBtn">New schedule</button>
+      <button class="btn sm" id="newTaskBtn">${S.showTaskForm ? "Close" : "New task"}</button></div></div>
+
+    <div id="taskForm"></div><div id="schedForm"></div><div id="reminderForm" hidden></div>
+    <div id="taskList"></div>
+    <section class="reminder-section"><h2>Reminders</h2><div id="reminderList"></div></section>`;
+  $("newTaskBtn").onclick = () => { S.showTaskForm = !S.showTaskForm; if (S.showTaskForm) S.schedEditing = null; showTasks(); };
+  $("newSchedBtn").onclick = () => { S.schedEditing = S.schedEditing === "new" ? null : "new"; if (S.schedEditing) S.showTaskForm = false; showTasks(); };
+  $("newReminderBtn").onclick = renderReminderForm;
   if (S.showTaskForm) renderTaskForm($("taskForm"));
   await refreshTaskList();
+  renderSchedForm();
+  refreshReminders();
 }
 
 function optionToggles(o) {
@@ -2014,18 +2020,51 @@ async function refreshTaskList() {
   if (S.view !== "tasks") return;
   const list = await api("/api/tasks").catch(() => null);
   if (!list || S.view !== "tasks") return;
+  S.tasks = list;
   const el = $("taskList");
-  el.innerHTML = list.length ? list.map(t => `
-    <div class="card click" data-id="${t.id}"><div class="row">
-      ${!t.seen && (t.status === "done" || t.status === "error") ? '<span class="newdot" title="New"></span>' : ""}
-      <div class="grow"><div class="ttl">${esc(t.title)}</div>
-        <div class="meta">${t.schedule_name ? `${icon("clock")} ${esc(t.schedule_name)} · ` : ""}${
-          t.status === "running" ? `running for ${dur(t.started)}${t.progress ? ` · ${t.progress} step${t.progress > 1 ? "s" : ""}` : ""}` :
-          t.status === "queued" ? `queued ${ago(t.created)}` : `${ago(t.finished || t.created)}${t.started && t.finished ? ` · took ${dur(t.started, t.finished)}` : ""}`}</div></div>
-      ${stPill(t.status)}</div></div>`).join("") : `<div class="empty-note">No tasks yet.</div>`;
-  el.querySelectorAll(".card").forEach(c => c.onclick = () => go("#task/" + c.dataset.id));
+  el.innerHTML = list.length ? list.map(t => t.kind ? recurringCard(t) : runCard(t)).join("") : `<div class="empty-note">No tasks yet.</div>`;
+  el.querySelectorAll("[data-a]").forEach(b => b.onclick = async ev => {
+    ev.stopPropagation();
+    const t = list.find(x => x.id == b.closest(".card").dataset.id);
+    if (!t) return;
+    try {
+      if (b.dataset.a === "toggle") { await api(`/api/tasks/${t.id}`, { method: "PUT", body: taskBody(t, { enabled: !t.enabled }) }); refreshTaskList(); }
+      if (b.dataset.a === "run") { const r = await api(`/api/tasks/${t.id}/run`, { body: {} }); toast("Started — click to view", () => go("#task/" + r.id)); refreshTaskList(); }
+      if (b.dataset.a === "edit") { S.schedEditing = t.id; S.showTaskForm = false; showTasks(); }
+      if (b.dataset.a === "del" && await confirmAction(`Delete "${t.title}"?`)) { await api(`/api/tasks/${t.id}`, { method: "DELETE" }); refreshTaskList(); }
+    } catch (e) { toast(e.message); }
+  });
+  el.querySelectorAll(".card.click").forEach(c => c.onclick = () => go("#task/" + c.dataset.id));
   el.querySelectorAll(".meta svg.i").forEach(s => { s.style.width = s.style.height = "13px"; s.style.verticalAlign = "-2px"; });
   if (list.some(t => t.status === "running" || t.status === "queued")) taskPoll = setTimeout(refreshTaskList, 3000);
+}
+
+function recurringCard(t) {
+  return `<div class="card" data-id="${t.id}"><div class="row">
+    <button class="switch ${t.enabled ? "on" : ""}" data-a="toggle" title="${t.enabled ? "Pause" : "Resume"}"></button>
+    <div class="grow"><div class="ttl">${esc(t.title)}</div>
+      <div class="meta">${esc(describeSchedule(t))}${t.enabled && t.next_run ? ` · next ${fmtTime(t.next_run)}` : t.enabled ? "" : " · paused"}${t.last_run ? ` · last run ${ago(t.last_run)}` : ""}</div></div>
+    <button class="icon-btn" data-a="run" title="Run now">${icon("play")}</button>
+    <button class="icon-btn" data-a="edit" title="Edit">${icon("edit")}</button>
+    <button class="icon-btn" data-a="del" title="Delete">${icon("trash")}</button>
+  </div></div>`;
+}
+
+function runCard(t) {
+  return `<div class="card click" data-id="${t.id}"><div class="row">
+    ${!t.seen && (t.status === "done" || t.status === "error") ? '<span class="newdot" title="New"></span>' : ""}
+    <div class="grow"><div class="ttl">${esc(t.title)}</div>
+      <div class="meta">${t.status === "running" ? `running for ${dur(t.started)}${t.progress ? ` · ${t.progress} step${t.progress > 1 ? "s" : ""}` : ""}` :
+        t.status === "queued" ? `queued ${ago(t.created)}` : `${ago(t.finished || t.created)}${t.started && t.finished ? ` · took ${dur(t.started, t.finished)}` : ""}`}</div></div>
+    ${stPill(t.status)}</div></div>`;
+}
+
+// The full NewTask body for an existing recurring task, so a pause/resume or edit resends everything.
+function taskBody(t, overrides = {}) {
+  const o = t.options || {};
+  return { title: t.title, prompt: t.prompt, kind: t.kind, spec: t.spec || {},
+    web: o.web ?? true, think: o.think ?? false, reasoning_level: o.reasoning_level ?? null, mcp: o.mcp ?? true,
+    connection_id: o.connection_id ?? null, model: o.model ?? null, enabled: !!t.enabled, ...overrides };
 }
 
 async function showTask(id) {
@@ -2273,18 +2312,6 @@ async function renderCheckinSettings() {
   };
 }
 
-async function showSchedules() {
-  setView("scheduled");
-  const view = $("view"); view.style.height = "";
-  view.innerHTML = `<div class="page-head"><h1>Scheduled</h1><div class="row"><button class="btn ghost sm" id="newReminderBtn">New reminder</button><button class="btn sm" id="newSchedBtn">New schedule</button></div></div>
-    
-    <div id="reminderForm" hidden></div><div id="schedForm"></div><section class="reminder-section"><h2>Reminders</h2><div id="reminderList"></div></section><section class="reminder-section"><h2>Schedules</h2><div id="schedList"></div></section>`;
-  $("newSchedBtn").onclick = () => { S.schedEditing = S.schedEditing === "new" ? null : "new"; renderSchedForm(); };
-  $("newReminderBtn").onclick = renderReminderForm;
-  renderSchedForm();
-  await Promise.all([refreshSchedules(), refreshReminders()]);
-}
-
 function renderReminderForm() {
   const panel = $("reminderForm"); panel.hidden = !panel.hidden;
   if (panel.hidden) return;
@@ -2322,38 +2349,10 @@ async function refreshReminders() {
   } catch (err) { if (panel.isConnected) panel.textContent = err.message; }
 }
 
-async function refreshSchedules() {
-  const list = await api("/api/schedules").catch(e => { toast(e.message); return []; });
-  S.schedules = list;
-  const el = $("schedList"); if (!el) return;
-  el.innerHTML = list.length ? list.map(s => `
-    <div class="card" data-id="${s.id}"><div class="row">
-      <button class="switch ${s.enabled ? "on" : ""}" data-a="toggle" title="${s.enabled ? "Pause" : "Resume"}"></button>
-      <div class="grow"><div class="ttl">${esc(s.name)}</div>
-        <div class="meta">${esc(describeSchedule(s))}${s.enabled && s.next_run ? ` · next ${fmtTime(s.next_run)}` : s.enabled ? "" : " · paused"}${
-          s.last_task_id ? ` · <a href="#task/${s.last_task_id}" style="color:var(--link)">last run ${ago(s.last_run)}</a>` : ""}</div></div>
-      <button class="icon-btn" data-a="run" title="Run now">${icon("play")}</button>
-      <button class="icon-btn" data-a="edit" title="Edit">${icon("edit")}</button>
-      <button class="icon-btn" data-a="del" title="Delete">${icon("trash")}</button>
-    </div></div>`).join("") : `<div class="empty-note">Nothing scheduled yet.</div>`;
-  el.querySelectorAll("[data-a]").forEach(b => b.onclick = async () => {
-    const s = list.find(x => x.id == b.closest(".card").dataset.id);
-    try {
-      if (b.dataset.a === "toggle") {
-        await api(`/api/schedules/${s.id}`, { method: "PUT", body: { ...s, ...s.options, enabled: !s.enabled } });
-        refreshSchedules();
-      }
-      if (b.dataset.a === "run") { const r = await api(`/api/schedules/${s.id}/run`, { body: {} }); toast("Started — click to view", () => go("#task/" + r.id)); refreshSchedules(); }
-      if (b.dataset.a === "edit") { S.schedEditing = s.id; renderSchedForm(); $("scroll").scrollTop = 0; }
-      if (b.dataset.a === "del" && await confirmAction(`Delete schedule "${s.name}"?`)) { await api(`/api/schedules/${s.id}`, { method: "DELETE" }); refreshSchedules(); }
-    } catch (e) { toast(e.message); }
-  });
-}
-
 function renderSchedForm() {
   const el = $("schedForm"); if (!el) return;
   if (!S.schedEditing) { el.innerHTML = ""; return; }
-  const ex = S.schedEditing === "new" ? null : (S.schedules || []).find(s => s.id === S.schedEditing);
+  const ex = S.schedEditing === "new" ? null : (S.tasks || []).find(t => t.id === S.schedEditing && t.kind);
   const o = { ...defaultComposerOptions(), ...(ex?.options || {}) };
   const kind = ex?.kind || "daily", sp = ex?.spec || {};
   const days = new Set(sp.days || [0, 1, 2, 3, 4]);
@@ -2361,7 +2360,7 @@ function renderSchedForm() {
   const tomorrowAt9 = `${t.year}-${pad(t.month)}-${pad(t.day)}T09:00`;
   const iv = +(sp.minutes || 60), ivUnit = iv % 1440 === 0 ? 1440 : iv % 60 === 0 ? 60 : 1;
   el.innerHTML = `<div class="card"><div class="form-grid">
-    <div><label>Name</label><input class="field" id="sfName" placeholder="Morning briefing" value="${esc(ex?.name || "")}"></div>
+    <div><label>Name</label><input class="field" id="sfName" placeholder="Morning briefing" value="${esc(ex?.title || "")}"></div>
     <div><label>What should encore do?</label><textarea class="field" id="sfPrompt" placeholder="Search for today's top tech and world news and give me a short briefing with links.">${esc(ex?.prompt || "")}</textarea></div>
     <div class="inline">
       <div><label>Repeat</label><select class="field" id="sfKind">
@@ -2392,11 +2391,11 @@ function renderSchedForm() {
     const k = $("sfKind").value;
     const spec = k === "once" ? { at: $("sfAt").value } : k === "interval" ? { minutes: Math.round(+$("sfIv").value * +$("sfIvUnit").value) }
       : k === "daily" ? { time: $("sfTime").value } : { time: $("sfTime").value, days: [...days].sort() };
-    const body = { name: $("sfName").value.trim(), prompt: $("sfPrompt").value.trim(), kind: k, spec, ...o, enabled: ex ? !!ex.enabled : true };
-    if (!body.name) body.name = body.prompt.slice(0, 40);
+    const body = { title: $("sfName").value.trim(), prompt: $("sfPrompt").value.trim(), kind: k, spec, ...o, enabled: ex ? !!ex.enabled : true };
+    if (!body.title) body.title = body.prompt.slice(0, 40);
     try {
-      if (ex) await api(`/api/schedules/${ex.id}`, { method: "PUT", body }); else await api("/api/schedules", { body });
-      S.schedEditing = null; renderSchedForm(); refreshSchedules(); askNotify();
+      if (ex) await api(`/api/tasks/${ex.id}`, { method: "PUT", body }); else await api("/api/tasks", { body });
+      S.schedEditing = null; renderSchedForm(); refreshTaskList(); askNotify();
     } catch (e) { $("sfErr").textContent = e.message; }
   };
   $("sfName").focus();
@@ -2849,8 +2848,7 @@ function generalPreferenceEffects(key) {
   }
   if (["display_name", "suggestions_enabled", "time_format", "timezone"].includes(key)) {
     if (S.view === "chat" && !S.controller) renderChat();
-    else if (S.view === "scheduled") { refreshSchedules(); refreshReminders(); }
-    else if (S.view === "tasks") refreshTaskList();
+    else if (S.view === "tasks") { refreshTaskList(); refreshReminders(); }
     else if (S.view === "usage") showUsage();
     else if (S.view === "task") showTask(S.taskId);
   }
@@ -3297,7 +3295,7 @@ async function health() {
     }
     if (S.view === "tasks") refreshTaskList();
   }
-  if (S.view === "scheduled") refreshReminders();
+  if (S.view === "tasks") refreshReminders();
   S.unseen = h.unseen_tasks;
   if (h.share_pending > (S.sharePending || 0)) {
     const msg = "A buddy wants to use your GPU";

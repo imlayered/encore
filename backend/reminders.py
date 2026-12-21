@@ -57,7 +57,7 @@ async def tick(now=None):
                 continue
         try:
             config = notifications.device_config(reminder["user_id"])
-            await notifications.send_devices(config, "Reminder", reminder["message"], click_path="/#scheduled")
+            await notifications.send_devices(config, "Reminder", reminder["message"], click_path="/#tasks")
         except asyncio.CancelledError:
             db.update("reminders", reminder["id"], status="pending", next_attempt=time.time() + 10)
             raise

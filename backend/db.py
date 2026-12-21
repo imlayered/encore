@@ -52,19 +52,15 @@ CREATE TABLE IF NOT EXISTS chats (
   title TEXT NOT NULL, updated REAL NOT NULL, messages TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS chats_user ON chats(user_id, updated);
-CREATE TABLE IF NOT EXISTS schedules (
-  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  name TEXT NOT NULL, prompt TEXT NOT NULL, kind TEXT NOT NULL, spec TEXT NOT NULL,
-  options TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1,
-  next_run REAL, last_run REAL, last_task_id INTEGER, created REAL NOT NULL
-);
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   title TEXT NOT NULL, prompt TEXT NOT NULL, options TEXT NOT NULL DEFAULT '{}',
-  status TEXT NOT NULL DEFAULT 'queued',            -- queued | running | done | error | cancelled
+  status TEXT NOT NULL DEFAULT 'queued',            -- queued | running | done | error | cancelled | scheduled
   created REAL NOT NULL, started REAL, finished REAL,
   result TEXT, reasoning TEXT, steps TEXT NOT NULL DEFAULT '[]', error TEXT, stats TEXT,
-  schedule_id INTEGER REFERENCES schedules(id) ON DELETE SET NULL, seen INTEGER NOT NULL DEFAULT 0
+  seen INTEGER NOT NULL DEFAULT 0,
+  kind TEXT, spec TEXT, enabled INTEGER, next_run REAL, last_run REAL,   -- recurring task; NULL kind = one-off
+  parent_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL              -- a run of a recurring task
 );
 CREATE INDEX IF NOT EXISTS tasks_user ON tasks(user_id, created);
 CREATE TABLE IF NOT EXISTS devices (
@@ -177,6 +173,28 @@ def init():
                                  "local": "INTEGER"}.items():  # 1 = this machine or the local network
             if name not in usage_columns:
                 c.execute(f"ALTER TABLE usage_events ADD COLUMN {name} {definition}")
+        # Schedules were merged into tasks: a recurring task is a task row with kind set (status 'scheduled'),
+        # and each run is a child task (parent_id). Migrate any old schedules table into that shape, once.
+        task_columns = {row[1] for row in c.execute("PRAGMA table_info(tasks)")}
+        for name, definition in {
+            "kind": "TEXT", "spec": "TEXT", "enabled": "INTEGER", "next_run": "REAL", "last_run": "REAL",
+            "parent_id": "INTEGER REFERENCES tasks(id) ON DELETE SET NULL",
+        }.items():
+            if name not in task_columns:
+                c.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+        c.execute("CREATE INDEX IF NOT EXISTS tasks_schedule ON tasks(enabled, next_run)")
+        if not c.execute("SELECT 1 FROM server_settings WHERE key='migrated_schedules_into_tasks'").fetchone():
+            if c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='schedules'").fetchone():
+                for s in c.execute("SELECT * FROM schedules").fetchall():
+                    tid = c.execute(
+                        "INSERT INTO tasks(user_id,title,prompt,options,status,created,kind,spec,enabled,next_run,last_run) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (s["user_id"], s["name"], s["prompt"], s["options"], "scheduled", s["created"],
+                         s["kind"], s["spec"], s["enabled"], s["next_run"], s["last_run"])).lastrowid
+                    c.execute("UPDATE tasks SET parent_id=? WHERE schedule_id=?", (tid, s["id"]))
+                c.execute("ALTER TABLE tasks DROP COLUMN schedule_id")
+                c.execute("DROP TABLE schedules")
+            c.execute("INSERT INTO server_settings(key,data) VALUES('migrated_schedules_into_tasks','true')")
         c.commit()
 
 
