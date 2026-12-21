@@ -105,23 +105,6 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
   command TEXT, args TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '{}',
   url TEXT, headers TEXT NOT NULL DEFAULT '{}', enabled INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL
 );
-CREATE TABLE IF NOT EXISTS checkin_config (
-  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL DEFAULT '{}', next_run REAL
-);
-CREATE TABLE IF NOT EXISTS checkins (
-  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created REAL NOT NULL, finished REAL, status TEXT NOT NULL DEFAULT 'running',   -- running | done | error
-  trigger TEXT NOT NULL DEFAULT 'manual', summary TEXT, error TEXT, steps TEXT NOT NULL DEFAULT '[]'
-);
-CREATE INDEX IF NOT EXISTS checkins_user ON checkins(user_id, created);
-CREATE TABLE IF NOT EXISTS checkin_items (
-  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  checkin_id INTEGER REFERENCES checkins(id) ON DELETE SET NULL, created REAL NOT NULL, updated REAL NOT NULL,
-  status TEXT NOT NULL DEFAULT 'open',          -- open | snoozed | done | dismissed
-  snooze_until REAL, kind TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL DEFAULT '',
-  due REAL, data TEXT NOT NULL DEFAULT '{}', seen INTEGER NOT NULL DEFAULT 0     -- data: where it came from
-);
-CREATE INDEX IF NOT EXISTS checkin_items_user ON checkin_items(user_id, status);
 """
 
 JSON_COLS = {"messages", "spec", "options", "steps", "args", "env", "headers", "data", "info", "history"}

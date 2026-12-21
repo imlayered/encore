@@ -772,8 +772,8 @@ def image_tools(settings: dict, user_id) -> bool:
 def browser_offered(web: bool, user_id: int | None, usage_kind: str = "chat", is_helper: bool = False) -> bool:
     """The browser comes with web access, for a signed-in user's own chats and tasks. Not in incognito (it keeps the
     user's cookies), and not for helpers (they'd fight over the one browser)."""
-    return (bool(web) and user_id is not None and usage_kind not in ("incognito", "checkin") and not is_helper
-            and browser.available())   # check-ins run unattended and read email: not with the user's signed-in browser
+    return (bool(web) and user_id is not None and usage_kind != "incognito" and not is_helper
+            and browser.available())
 
 
 def thinking_options(think=False, reasoning_level=None):

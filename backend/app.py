@@ -7,7 +7,6 @@ import secrets
 import shlex
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
 from typing import Literal
 
 import httpx
@@ -16,7 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, audit, browser, auth, calendars, checkins, clock, coder, db, devices, imagegen, limits, mailbox, memory, pool, power, share, sysstats, tasks, titles, notifications, reminders, providers
+from . import agent, audit, browser, auth, clock, coder, db, devices, imagegen, limits, memory, pool, power, share, sysstats, tasks, titles, notifications, reminders, providers
 from .auth import admin_user, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -32,7 +31,7 @@ async def lifespan(app):
     titles.clean_existing_titles()
     await model_manager.start()
     bg = [asyncio.create_task(tasks.worker()), asyncio.create_task(tasks.scheduler()), asyncio.create_task(titles.worker()), asyncio.create_task(reminders.worker()),
-          asyncio.create_task(browser.reaper()), asyncio.create_task(checkins.scheduler())]
+          asyncio.create_task(browser.reaper())]
     asyncio.create_task(mcp.start_all())
     asyncio.create_task(browser.probe())
     yield
@@ -530,7 +529,6 @@ async def health(u=Depends(current_user)):
     running = db.one("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND status IN ('queued','running')", u["id"])["n"]
     mcp_tools = sum(len(c.tools) for c in mcp.conns.values() if c.status == "connected")
     return {"model_control": model_manager.snapshot(), "model": model, "unseen_tasks": unseen, "active_tasks": running, "mcp_tools": mcp_tools,
-            "checkins_unseen": checkins.unseen(u["id"]), "checkin_running": checkins.running(u["id"]),
             "busy": busy or bool(coder.runs), "code": coder.counts(u["id"]), "share_pending": share.pending_count(u["id"])}
 
 
@@ -1055,80 +1053,6 @@ chat_questions: dict[str, tuple[int, asyncio.Future]] = {}
 class ChatAnswer(BaseModel):
     step: str = Field(min_length=1, max_length=200)
     answer: str = Field(min_length=1, max_length=4000)
-
-
-# ======================================================================= check-ins
-@app.get("/api/checkins")
-def get_checkins(u=Depends(current_user)):
-    return checkins.overview(u["id"])
-
-
-@app.get("/api/checkins/badge")
-def checkins_badge(u=Depends(current_user)):
-    return {"unseen": checkins.unseen(u["id"]), "running": checkins.running(u["id"])}
-
-
-@app.post("/api/checkins/run")
-async def run_checkin(u=Depends(current_user)):
-    try:
-        return {"id": checkins.start(u["id"], "manual")}
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@app.put("/api/checkins/settings")
-def put_checkin_settings(data: dict, u=Depends(current_user)):
-    try:
-        cfg = checkins.update(u["id"], data, is_admin=bool(u.get("is_admin")))
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return checkins.public(cfg)
-
-
-@app.post("/api/checkins/seen")
-def checkins_seen(u=Depends(current_user)):
-    db.run("UPDATE checkin_items SET seen=1 WHERE user_id=? AND seen=0", u["id"])
-    return {"ok": True}
-
-
-class CheckinItemChange(BaseModel):
-    status: Literal["open", "done", "dismissed", "snoozed"]
-    snooze_hours: float = Field(default=24, ge=0.25, le=24 * 60)
-
-
-@app.post("/api/checkins/items/{iid}")
-def change_checkin_item(iid: int, ch: CheckinItemChange, u=Depends(current_user)):
-    if not db.one("SELECT id FROM checkin_items WHERE id=? AND user_id=?", iid, u["id"]):
-        raise HTTPException(404, "No such item")
-    until = time.time() + ch.snooze_hours * 3600 if ch.status == "snoozed" else None
-    db.run("UPDATE checkin_items SET status=?, snooze_until=?, updated=?, seen=1 WHERE id=?", ch.status, until, time.time(), iid)
-    return {"ok": True}
-
-
-@app.post("/api/checkins/test")
-async def test_checkin_sources(u=Depends(current_user)):
-    """Read the saved mailbox and calendars once, to show the user they work."""
-    cfg = checkins.load(u["id"])
-    out = {}
-    mail = checkins.email_config(cfg)
-    if mail:
-        try:
-            messages = await mailbox.list_messages(mail, days=7, limit=5)
-            out["email"] = {"ok": True, "detail": f"{len(messages)} email{'' if len(messages) == 1 else 's'} in the last week" + (f", newest: {messages[0]['subject'][:80]}" if messages else "")}
-        except Exception as exc:  # noqa: BLE001
-            out["email"] = {"ok": False, "detail": str(exc)[:300] or type(exc).__name__}
-    zone = clock.zone(tasks.user_settings(u["id"]))
-    start = datetime.now(zone).astimezone(zone) if zone else datetime.now().astimezone()
-    out["calendars"] = []
-    for c in cfg.get("calendars") or []:
-        try:
-            text = await calendars.fetch(checkins._secret(c["url"]), allow_private=bool(u.get("is_admin")))
-            events = calendars.events_between(text, start, start + timedelta(days=7), start.tzinfo, c["name"])
-            out["calendars"].append({"name": c["name"], "ok": True, "detail": f"{len(events)} events in the next week"
-                                     + (f", next: {events[0]['title'][:80]}" if events else "")})
-        except Exception as exc:  # noqa: BLE001
-            out["calendars"].append({"name": c["name"], "ok": False, "detail": str(exc)[:300] or type(exc).__name__})
-    return out
 
 
 # ---- cache warm-up: while the user types, the model server reads the conversation so far (agent.warm_cache)
