@@ -38,12 +38,13 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
         mod.app.dependency_overrides[current_user]=lambda:{'id':1}
         response=self.client.put('/api/model-connections/'+str(connection['id']),json=payload|{'base_url':'https://other.test/v1','api_key':None})
         self.assertFalse(response.json()['has_key'])
-    async def test_connections_have_no_saved_model_and_schedules_need_one(self):
+    async def test_connections_have_no_saved_model_and_recurring_tasks_need_one(self):
         connection,_=self.create();self.assertNotIn('model',connection)
-        schedule={'connection_id':connection['id'],'name':'Daily','prompt':'Hi','kind':'daily','spec':{'time':'08:00'}}
-        self.assertEqual(self.client.post('/api/schedules',json=schedule).status_code,400)
-        self.assertEqual(self.client.post('/api/schedules',json=schedule|{'model':'test-model'}).status_code,200)
-        self.assertEqual(db.one('SELECT options FROM schedules')['options']['model'],'test-model')
+        task={'connection_id':connection['id'],'title':'Daily','prompt':'Hi','kind':'daily','spec':{'time':'08:00'},'reasoning_level':'xhigh'}
+        self.assertEqual(self.client.post('/api/tasks',json=task).status_code,400)
+        self.assertEqual(self.client.post('/api/tasks',json=task|{'model':'test-model'}).status_code,200)
+        options=db.one('SELECT options FROM tasks WHERE kind IS NOT NULL')['options']
+        self.assertEqual(options['model'],'test-model');self.assertEqual(options['reasoning_level'],'xhigh')
         legacy=db.run("INSERT INTO model_connections(user_id,name,kind,base_url,model) VALUES(1,'Old','openai','https://example.test/v1','old-model')")
         self.assertEqual(providers.get(legacy,1)['model'],'old-model');self.assertEqual(providers.get(legacy,1,'other')['model'],'other')
     async def test_remote_chat_works_when_local_model_is_unloaded(self):

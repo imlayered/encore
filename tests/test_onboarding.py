@@ -35,6 +35,11 @@ class OnboardingTest(unittest.TestCase):
         later=self.client.put('/api/settings',json={'time_format':'24h'}).json()
         self.assertTrue(later['onboarded']);self.assertEqual(later['default_model'],'glm-4')
         self.assertIsNone(self.client.put('/api/settings',json={'default_connection_id':other}).json()['default_connection_id'])
+    def test_a_time_zone_the_server_does_not_know_does_not_block_setup(self):
+        body={'model':'glm-4','connection_id':self.connect()}
+        saved=self.client.post('/api/onboarding',json=body|{'timezone':'Mars/Olympus'})
+        self.assertEqual(saved.status_code,200);self.assertTrue(saved.json()['onboarded']);self.assertIsNone(saved.json()['timezone'])
+        self.assertEqual(self.client.post('/api/onboarding',json=body|{'timezone':'Europe/London'}).json()['timezone'],'Europe/London')
     def test_existing_accounts_skip_setup(self):
         self.connect()  # a connection made during an unfinished setup does not count
         self.assertFalse(self.client.get('/api/settings').json()['onboarded'])

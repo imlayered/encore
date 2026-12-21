@@ -48,7 +48,7 @@ async def main():
         await page.locator('#settingsModal [data-close]').click()
         await page.locator('#toggleSide').click();await page.locator('#userBtn').click();await page.locator('#navUsage').click()
         await page.get_by_role('heading',name='Usage',exact=True).wait_for();assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        await page.locator('#toggleSide').click();await page.locator('#navSched').click();await page.locator('#newReminderBtn').click()
+        await page.locator('#toggleSide').click();await page.locator('#navTasks').click();await page.locator('#newReminderBtn').click()
         await page.locator('#reminderMessage').wait_for();assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         await page.locator('#toggleSide').click();await page.locator('#newChat').click()
         await page.set_viewport_size({'width':320,'height':568});await page.wait_for_timeout(150);assert await page.evaluate('document.documentElement.scrollWidth <= innerWidth')

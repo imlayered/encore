@@ -32,12 +32,20 @@ def memories_for(user_id: int, settings: dict):
 
 
 def create_task(user_id: int, prompt: str, title: str | None = None, options: dict | None = None,
-                schedule_id: int | None = None) -> int:
+                parent_id: int | None = None) -> int:
     title = (title or prompt).strip().replace("\n", " ")[:80]
-    tid = db.run("INSERT INTO tasks(user_id,title,prompt,options,status,created,schedule_id) VALUES(?,?,?,?,?,?,?)",
-                 user_id, title, prompt, options or {}, "queued", time.time(), schedule_id)
+    tid = db.run("INSERT INTO tasks(user_id,title,prompt,options,status,created,parent_id) VALUES(?,?,?,?,?,?,?)",
+                 user_id, title, prompt, options or {}, "queued", time.time(), parent_id)
     _queue.put_nowait(tid)
     return tid
+
+
+def create_scheduled(user_id: int, title: str, prompt: str, options: dict, kind: str, spec: dict,
+                     enabled: bool, next_run: float | None) -> int:
+    """A recurring task (a schedule). Not queued — the scheduler turns it into runs (child tasks)."""
+    return db.run("INSERT INTO tasks(user_id,title,prompt,options,status,created,kind,spec,enabled,next_run) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                  user_id, title, prompt, options or {}, "scheduled", time.time(), kind, spec, int(enabled), next_run)
 
 
 def cancel_task(tid: int):
@@ -86,7 +94,7 @@ async def _run(tid: int):
         connection = providers.get(opts.get("connection_id"),t["user_id"],opts.get("model"))
         if connection:
             history[0]["content"] = agent.system_prompt(settings,web=opts["web"],mcp_on=opts["mcp"],task_mode=True,budget=tool_budget,memories=memories_for(t["user_id"],settings),model_name=connection["model"],images=agent.image_tools(settings,t["user_id"]),use_browser=agent.browser_offered(opts["web"],t["user_id"],"task"))
-        async with providers.model_lease(connection,scheduled=t.get("schedule_id") is not None):
+        async with providers.model_lease(connection,scheduled=t.get("parent_id") is not None):
             final = await agent.run_agent(history, settings=settings, web=opts["web"], think=opts["think"],
                                           use_mcp=opts["mcp"], budget=tool_budget, on_event=on_event,
                                           user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True)
@@ -159,23 +167,22 @@ def validate_schedule(kind: str, spec: dict, tz=None):
 def reschedule_for(user_id: int):
     """Recompute upcoming runs after the user's time zone changes (intervals keep their pace)."""
     tz = clock.zone(user_settings(user_id))
-    for s in db.all("SELECT * FROM schedules WHERE user_id=? AND enabled=1 AND kind!='interval'", user_id):
+    for t in db.all("SELECT * FROM tasks WHERE user_id=? AND kind IS NOT NULL AND enabled=1 AND kind!='interval'", user_id):
         try:
-            nxt = next_run(s["kind"], s["spec"], tz=tz)
+            nxt = next_run(t["kind"], t["spec"], tz=tz)
         except (ValueError, KeyError, TypeError):
             continue
-        db.update("schedules", s["id"], next_run=nxt, enabled=1 if nxt else 0)
+        db.update("tasks", t["id"], next_run=nxt, enabled=1 if nxt else 0)
 
 
 async def scheduler():
     while True:
         try:
             now = time.time()
-            for s in db.all("SELECT * FROM schedules WHERE enabled=1 AND next_run IS NOT NULL AND next_run <= ?", now):
-                tid = create_task(s["user_id"], s["prompt"], s["name"], s["options"], schedule_id=s["id"])
-                nxt = next_run(s["kind"], s["spec"], now, clock.zone(user_settings(s["user_id"])))
-                db.update("schedules", s["id"], last_run=now, last_task_id=tid, next_run=nxt,
-                          enabled=1 if nxt else 0)
+            for t in db.all("SELECT * FROM tasks WHERE kind IS NOT NULL AND enabled=1 AND next_run IS NOT NULL AND next_run <= ?", now):
+                tid = create_task(t["user_id"], t["prompt"], t["title"], t["options"], parent_id=t["id"])
+                nxt = next_run(t["kind"], t["spec"], now, clock.zone(user_settings(t["user_id"])))
+                db.update("tasks", t["id"], last_run=now, next_run=nxt, enabled=1 if nxt else 0)
         except Exception as e:  # noqa: BLE001
             print("[scheduler]", e, flush=True)
         await asyncio.sleep(20)

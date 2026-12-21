@@ -29,21 +29,11 @@ the docker image includes it (headless chromium, about 300 MB; build with
 `--build-arg INSTALL_BROWSER=false` to leave it out). without docker, install it with
 `python -m playwright install --with-deps chromium`.
 
-## agent
+## reviews
 
-**agent** (in the sidebar) looks over your recent chats, coding sessions and
-tasks, your calendar, your email and folders on a paired computer, and tells you what needs
-finishing or your attention: work left half done, things you said you'd come back to, deadlines,
-events and emails that look like they need a reply. it runs at the times you pick (and on "run
-now"), keeps a list you can continue, snooze or dismiss, remembers what you dismissed, and
-sends a notification when there's something new.
-
-- **calendar:** paste a calendar's secret iCal link (google, outlook, icloud and most others have one).
-- **email:** any IMAP mailbox, usually with an app password. it's opened read-only.
-- **files:** pick a paired computer and the folders it may read.
-
-it can only read: no sending email, writing files, running commands or using your browser,
-because email and web pages can carry instructions meant for it.
+the old check-in agent is gone. to review your recent work, create a scheduled task under
+**Tasks** — e.g. "look over my recent chats and tasks and tell me what needs finishing". for
+email, connect an IMAP MCP server so a task can read your inbox.
 
 ## power, cost and the prompt cache
 

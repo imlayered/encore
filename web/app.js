@@ -538,10 +538,8 @@ async function route() {
   let m;
   S.editingIndex = -1;
   if (h === "usage") return showUsage();
-  if (h === "tasks") return showTasks();
+  if (h === "tasks" || h === "scheduled") return showTasks();
   if ((m = h.match(/^task\/(\d+)$/))) return showTask(+m[1]);
-  if (h === "scheduled") return showSchedules();
-  if (h === "agent" || h === "checkins") return showCheckins();
   if (h === "agents") return showAgents();
   if (h === "share") { history.replaceState(null, "", location.pathname); openSettingsTab("share"); return openChat(null); }
   if ((m = h.match(/^code\/(.+)$/))) return showCodeSession(m[1]);
@@ -559,8 +557,6 @@ function setView(v) {
   $("modelBanner").hidden = true;
   $("navTasks").classList.toggle("active", v === "tasks" || v === "task");
   $("navUsage").classList.toggle("active", v === "usage");
-  $("navSched").classList.toggle("active", v === "scheduled");
-  $("navCheckins").classList.toggle("active", v === "checkins");
   $("navAgents").classList.toggle("active", v === "agents" || v === "code");
   if (v !== "chat") S.chatId = null;
   renderSidebar();
@@ -738,8 +734,6 @@ window.addEventListener("pageshow", event => { if (event.persisted && S.view ===
 $("newChat").onclick = $("newChat2").onclick = () => { go("#"); setTimeout(() => $("input").focus()); };
 $("navTasks").onclick = () => go("#tasks");
 $("navUsage").onclick = () => go("#usage");
-$("navSched").onclick = () => go("#scheduled");
-$("navCheckins").onclick = () => go("#agent");
 $("navAgents").onclick = () => go("#agents");
 function setSidebar(open, restoreFocus = false) {
   const mobile = innerWidth < 800;
@@ -1233,7 +1227,10 @@ S.connStatus = {}; S.connPolicy = { admins_only: false, can_add: true };
 async function loadConnStatus() {
   if (!S.connections.length) return;
   try { S.connStatus = await api("/api/model-connections/status"); } catch { return; }
-  paintConnStatus();
+  // A failed reply marks the connection unavailable until its server answers the status check again.
+  const live = S.connStatus[S.connectionId];
+  if (S.apiFailed && live && live.status !== "offline" && live.status !== "unknown" && !S.controller) S.apiFailed = false;
+  paintConnStatus(); updateStatus();
 }
 const STATUS_LABEL = { ready: "Ready", busy: "Busy", offline: "Offline", unknown: "Checking" };
 function connStatusText(st) {
@@ -1517,7 +1514,7 @@ function setGenerationPhase(phase) {
 function updateStatus() {
   const control = S.health.model_control;
   const remote = S.connectionId !== null;
-  const st = $("status"), unavailable = remote ? S.apiFailed || !selectedConnection() : control?.state !== "loading" && (control?.desired_loaded === false || control?.state === "error" || S.health.model === "offline");
+  const st = $("status"), unavailable = remote ? S.apiFailed || !selectedConnection() || S.connStatus[S.connectionId]?.status === "offline" : control?.state !== "loading" && (control?.desired_loaded === false || control?.state === "error" || S.health.model === "offline");
   const busy = remote ? !!S.controller : !!S.controller || S.health.busy || S.health.active_tasks > 0 || S.health.model !== "ready";
   st.className = "status " + (unavailable ? "bad" : busy ? "wait" : "ok");
   const label = unavailable ? "Unavailable" : busy ? "Busy" : "Ready";
@@ -1878,7 +1875,7 @@ async function showUsage() {
       const activeDays = days.filter(d => d.input + d.output > 0).length;
       const peak = hours.indexOf(Math.max(...hours));
       const activity = Object.entries(kinds).sort((a,b) => b[1].input+b[1].output-a[1].input-a[1].output);
-      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", incognito:"Incognito", code:"Code", checkin:"Agent" };
+      const names = { chat:"Chats", task:"Tasks", title:"Chat titles", suggestions:"Suggestions", incognito:"Incognito", code:"Code" };
       const perModel = Object.entries(models).sort((a,b) => (!a[0]) - (!b[0]) || b[1].input+b[1].output-a[1].input-a[1].output);
       const modelLabel = id => id ? id.split("/").pop() : "Not recorded";
       const modelRows = perModel.map(([id,n]) => {
@@ -1918,12 +1915,21 @@ async function showTasks() {
   setView("tasks");
   clearTimeout(taskPoll);
   const view = $("view"); view.style.height = "";
-  view.innerHTML = `<div class="page-head"><h1>Tasks</h1><button class="btn sm" id="newTaskBtn">${S.showTaskForm ? "Close" : "New task"}</button></div>
-    
-    <div id="taskForm"></div><div id="taskList"></div>`;
-  $("newTaskBtn").onclick = () => { S.showTaskForm = !S.showTaskForm; showTasks(); };
+  view.innerHTML = `<div class="page-head"><h1>Tasks</h1><div class="row">
+      <button class="btn ghost sm" id="newReminderBtn">New reminder</button>
+      <button class="btn ghost sm" id="newSchedBtn">New schedule</button>
+      <button class="btn sm" id="newTaskBtn">${S.showTaskForm ? "Close" : "New task"}</button></div></div>
+
+    <div id="taskForm"></div><div id="schedForm"></div><div id="reminderForm" hidden></div>
+    <div id="taskList"></div>
+    <section class="reminder-section"><h2>Reminders</h2><div id="reminderList"></div></section>`;
+  $("newTaskBtn").onclick = () => { S.showTaskForm = !S.showTaskForm; if (S.showTaskForm) S.schedEditing = null; showTasks(); };
+  $("newSchedBtn").onclick = () => { S.schedEditing = S.schedEditing === "new" ? null : "new"; if (S.schedEditing) S.showTaskForm = false; showTasks(); };
+  $("newReminderBtn").onclick = renderReminderForm;
   if (S.showTaskForm) renderTaskForm($("taskForm"));
   await refreshTaskList();
+  renderSchedForm();
+  refreshReminders();
 }
 
 function optionToggles(o) {
@@ -2011,18 +2017,51 @@ async function refreshTaskList() {
   if (S.view !== "tasks") return;
   const list = await api("/api/tasks").catch(() => null);
   if (!list || S.view !== "tasks") return;
+  S.tasks = list;
   const el = $("taskList");
-  el.innerHTML = list.length ? list.map(t => `
-    <div class="card click" data-id="${t.id}"><div class="row">
-      ${!t.seen && (t.status === "done" || t.status === "error") ? '<span class="newdot" title="New"></span>' : ""}
-      <div class="grow"><div class="ttl">${esc(t.title)}</div>
-        <div class="meta">${t.schedule_name ? `${icon("clock")} ${esc(t.schedule_name)} · ` : ""}${
-          t.status === "running" ? `running for ${dur(t.started)}${t.progress ? ` · ${t.progress} step${t.progress > 1 ? "s" : ""}` : ""}` :
-          t.status === "queued" ? `queued ${ago(t.created)}` : `${ago(t.finished || t.created)}${t.started && t.finished ? ` · took ${dur(t.started, t.finished)}` : ""}`}</div></div>
-      ${stPill(t.status)}</div></div>`).join("") : `<div class="empty-note">No tasks yet.</div>`;
-  el.querySelectorAll(".card").forEach(c => c.onclick = () => go("#task/" + c.dataset.id));
+  el.innerHTML = list.length ? list.map(t => t.kind ? recurringCard(t) : runCard(t)).join("") : `<div class="empty-note">No tasks yet.</div>`;
+  el.querySelectorAll("[data-a]").forEach(b => b.onclick = async ev => {
+    ev.stopPropagation();
+    const t = list.find(x => x.id == b.closest(".card").dataset.id);
+    if (!t) return;
+    try {
+      if (b.dataset.a === "toggle") { await api(`/api/tasks/${t.id}`, { method: "PUT", body: taskBody(t, { enabled: !t.enabled }) }); refreshTaskList(); }
+      if (b.dataset.a === "run") { const r = await api(`/api/tasks/${t.id}/run`, { body: {} }); toast("Started — click to view", () => go("#task/" + r.id)); refreshTaskList(); }
+      if (b.dataset.a === "edit") { S.schedEditing = t.id; S.showTaskForm = false; showTasks(); }
+      if (b.dataset.a === "del" && await confirmAction(`Delete "${t.title}"?`)) { await api(`/api/tasks/${t.id}`, { method: "DELETE" }); refreshTaskList(); }
+    } catch (e) { toast(e.message); }
+  });
+  el.querySelectorAll(".card.click").forEach(c => c.onclick = () => go("#task/" + c.dataset.id));
   el.querySelectorAll(".meta svg.i").forEach(s => { s.style.width = s.style.height = "13px"; s.style.verticalAlign = "-2px"; });
   if (list.some(t => t.status === "running" || t.status === "queued")) taskPoll = setTimeout(refreshTaskList, 3000);
+}
+
+function recurringCard(t) {
+  return `<div class="card" data-id="${t.id}"><div class="row">
+    <button class="switch ${t.enabled ? "on" : ""}" data-a="toggle" title="${t.enabled ? "Pause" : "Resume"}"></button>
+    <div class="grow"><div class="ttl">${esc(t.title)}</div>
+      <div class="meta">${esc(describeSchedule(t))}${t.enabled && t.next_run ? ` · next ${fmtTime(t.next_run)}` : t.enabled ? "" : " · paused"}${t.last_run ? ` · last run ${ago(t.last_run)}` : ""}</div></div>
+    <button class="icon-btn" data-a="run" title="Run now">${icon("play")}</button>
+    <button class="icon-btn" data-a="edit" title="Edit">${icon("edit")}</button>
+    <button class="icon-btn" data-a="del" title="Delete">${icon("trash")}</button>
+  </div></div>`;
+}
+
+function runCard(t) {
+  return `<div class="card click" data-id="${t.id}"><div class="row">
+    ${!t.seen && (t.status === "done" || t.status === "error") ? '<span class="newdot" title="New"></span>' : ""}
+    <div class="grow"><div class="ttl">${esc(t.title)}</div>
+      <div class="meta">${t.status === "running" ? `running for ${dur(t.started)}${t.progress ? ` · ${t.progress} step${t.progress > 1 ? "s" : ""}` : ""}` :
+        t.status === "queued" ? `queued ${ago(t.created)}` : `${ago(t.finished || t.created)}${t.started && t.finished ? ` · took ${dur(t.started, t.finished)}` : ""}`}</div></div>
+    ${stPill(t.status)}</div></div>`;
+}
+
+// The full NewTask body for an existing recurring task, so a pause/resume or edit resends everything.
+function taskBody(t, overrides = {}) {
+  const o = t.options || {};
+  return { title: t.title, prompt: t.prompt, kind: t.kind, spec: t.spec || {},
+    web: o.web ?? true, think: o.think ?? false, reasoning_level: o.reasoning_level ?? null, mcp: o.mcp ?? true,
+    connection_id: o.connection_id ?? null, model: o.model ?? null, enabled: !!t.enabled, ...overrides };
 }
 
 async function showTask(id) {
@@ -2100,188 +2139,6 @@ function describeSchedule(s) {
   return `Every ${d.map(i => DAYS[i]).join(", ")} at ${fmtClock(sp.time)}`;
 }
 
-// ---- check-ins: an agent that looks over your recent work, calendar, email and files and says what needs you
-const CI_KINDS = { unfinished: "Unfinished", follow_up: "Follow up", deadline: "Deadline", event: "Coming up", email: "Email", fyi: "FYI" };
-const CI_SOURCES = { chat: "a chat", code: "a coding session", task: "a task", email: "your email", event: "your calendar", file: "your files", web: "the web" };
-const CI_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-let ciPoll = null;
-
-async function showCheckins() {
-  setView("checkins");
-  const view = $("view"); view.style.height = "";
-  setPageTitle("Agent");
-  view.innerHTML = `<div class="page-head"><h1>Agent</h1><div class="row"><button class="btn ghost sm" id="ciSettingsBtn">${icon("gear")} Settings</button><button class="btn sm" id="ciRun">${icon("play")} Run now</button></div></div>
-    <p class="sub" id="ciSchedule"></p><div id="ciSettings" hidden></div><div id="ciBody"><div class="usage-loading"><p>Loading…</p></div></div>`;
-  $("ciSettingsBtn").onclick = () => { const p = $("ciSettings"); p.hidden = !p.hidden; if (!p.hidden) renderCheckinSettings(); };
-  $("ciRun").onclick = async () => {
-    $("ciRun").disabled = true;
-    try { await api("/api/checkins/run", { body: {} }); } catch (e) { toast(e.message); }
-    refreshCheckins();
-  };
-  await refreshCheckins();
-}
-
-async function refreshCheckins() {
-  clearTimeout(ciPoll);
-  let data;
-  try { data = await api("/api/checkins"); } catch (e) { if ($("ciBody")) $("ciBody").innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
-  if (S.view !== "checkins") return;
-  S.checkins = data;
-  const st = data.settings;
-  const times = st.times.map(t => fmtClock(t)).join(", ");
-  const days = st.days.length === 7 ? "every day" : st.days.length === 5 && st.days.every(d => d < 5) ? "on weekdays" : "on " + st.days.map(d => CI_DAYS[d]).join(", ");
-  $("ciSchedule").innerHTML = st.enabled ? `Runs at ${esc(times)} ${esc(days)}${data.next_run ? ` · next ${esc(fmtTime(data.next_run))}` : ""}.`
-    : `The agent isn't on a schedule. <a href="#" id="ciTurnOn">Set one up</a> or run it now.`;
-  if ($("ciTurnOn")) $("ciTurnOn").onclick = e => { e.preventDefault(); $("ciSettings").hidden = false; renderCheckinSettings(); };
-  $("ciRun").disabled = data.running;
-  const latest = data.checkins[0];
-  const stepsHtml = c => (c.steps || []).filter(s => s.label).slice(-8).map(s => `<li class="${s.error ? "err" : ""}">${esc(s.label)}</li>`).join("");
-  let head = "";
-  if (latest?.status === "running") head = `<div class="card ci-latest"><div class="ci-when"><span class="spin"></span> Looking things over…</div><ul class="ci-steps">${stepsHtml(latest)}</ul></div>`;
-  else if (latest) head = `<div class="card ci-latest"><div class="ci-when">${esc(ago(latest.created))}${latest.trigger === "schedule" ? " · scheduled" : ""}</div>${latest.status === "error"
-    ? `<p class="err">The agent failed: ${esc(latest.error || "unknown error")}</p>` : `<div class="ci-summary content">${markdown(latest.summary || "Nothing needs you right now.")}</div>`}
-    ${(latest.steps || []).length ? `<details class="ci-what"><summary>What it looked at</summary><ul class="ci-steps">${stepsHtml(latest)}</ul></details>` : ""}</div>`;
-  else head = `<div class="card ci-latest"><p>The agent hasn't run yet. It will look over your recent chats, coding sessions and tasks${st.calendars.length ? ", calendar" : ""}${st.email ? ", email" : ""}${st.device ? " and files" : ""}, and tell you what needs finishing or your attention.</p></div>`;
-  const items = data.items.map(ciItemHtml).join("");
-  const closed = data.closed.map(i => `<div class="ci-closed"><span>${esc(i.title)}</span><small>${i.status === "done" ? "done" : "dismissed"} ${esc(ago(i.updated))}</small><button class="btn ghost sm" data-ci-act="open" data-ci-id="${i.id}">Reopen</button></div>`).join("");
-  const earlier = data.checkins.slice(1).filter(c => c.status !== "running").map(c => `<details class="ci-earlier"><summary>${esc(fmtTime(c.created))}${c.status === "error" ? " · failed" : ""}</summary>${c.status === "error" ? `<p class="err">${esc(c.error || "")}</p>` : `<div class="ci-summary content">${markdown(c.summary || "")}</div>`}</details>`).join("");
-  $("ciBody").innerHTML = `${head}
-    <section class="reminder-section"><h2>Needs your attention</h2>${items || '<p class="sub">Nothing open.</p>'}</section>
-    ${earlier ? `<section class="reminder-section"><h2>Earlier runs</h2>${earlier}</section>` : ""}
-    ${closed ? `<section class="reminder-section"><details><summary class="ci-closed-head">Closed in the last 30 days (${data.closed.length})</summary>${closed}</details></section>` : ""}`;
-  $("ciBody").querySelectorAll("[data-ci-act]").forEach(b => b.onclick = () => ciAct(b.dataset.ciAct, Number(b.dataset.ciId)));
-  if (data.running) ciPoll = setTimeout(() => { if (S.view === "checkins") refreshCheckins(); }, 2500);
-  else if (data.items.some(i => !i.seen)) api("/api/checkins/seen", { body: {} }).then(() => { $("checkinBadge").innerHTML = ""; }).catch(() => {});
-}
-
-function ciItemHtml(i) {
-  const src = i.data || {};
-  const due = i.due ? ` · due ${fmtTime(i.due)}` : "";
-  const snoozed = i.status === "snoozed" ? ` · snoozed until ${fmtTime(i.snooze_until)}` : "";
-  return `<div class="card ci-item${i.status === "snoozed" ? " snoozed" : ""}">
-    <div class="ci-top"><span class="ci-kind ci-${esc(i.kind)}">${esc(CI_KINDS[i.kind] || i.kind)}</span><strong>${esc(i.title)}</strong></div>
-    ${i.detail ? `<p>${esc(i.detail)}</p>` : ""}
-    <div class="ci-meta">${CI_SOURCES[src.type] ? `From ${esc(CI_SOURCES[src.type])} · ` : ""}raised ${esc(ago(i.created))}${esc(due)}${esc(snoozed)}</div>
-    <div class="row ci-actions"><button class="btn sm" data-ci-act="continue" data-ci-id="${i.id}">${icon("chat")} ${src.type === "code" ? "Continue the session" : src.type === "chat" ? "Continue the chat" : "Start a chat"}</button>
-      <button class="btn ghost sm" data-ci-act="done" data-ci-id="${i.id}">${icon("check")} Done</button>
-      <button class="btn ghost sm" data-ci-act="snoozed" data-ci-id="${i.id}">${icon("clock")} Tomorrow</button>
-      <button class="btn ghost sm" data-ci-act="dismissed" data-ci-id="${i.id}">${icon("x")} Dismiss</button></div></div>`;
-}
-
-async function ciAct(act, id) {
-  const item = [...(S.checkins?.items || []), ...(S.checkins?.closed || [])].find(i => i.id === id);
-  if (!item) return;
-  if (act === "continue") {
-    const src = item.data || {}, text = item.prompt || item.title;
-    if (src.type === "code" && src.id) { go("#code/" + src.id); prefillWhenReady("csInput", text); }
-    else { go(src.type === "chat" && src.id ? "#c/" + src.id : "#"); prefillWhenReady("input", text); }
-    return;
-  }
-  try { await api(`/api/checkins/items/${id}`, { body: { status: act, snooze_hours: 24 } }); } catch (e) { toast(e.message); }
-  refreshCheckins();
-}
-
-function prefillWhenReady(inputId, text, tries = 0) {
-  const el = $(inputId);
-  const ready = el && (inputId === "input" ? S.view === "chat" && !$("composerWrap").hidden : S.view === "code");
-  if (!ready) { if (tries < 40) setTimeout(() => prefillWhenReady(inputId, text, tries + 1), 100); return; }
-  el.value = text; el.dispatchEvent(new Event("input")); el.focus();
-}
-
-async function renderCheckinSettings() {
-  const panel = $("ciSettings"), st = S.checkins?.settings;
-  if (!st) return;
-  const devices = await api("/api/devices").catch(() => []);
-  const mail = st.email || {};
-  // A row with a switch; a switch with data-reveal shows that block only while it's on.
-  const sw = (id, on, label, hint = "", reveal = "") => `<div class="ci-row"><div><span id="${id}L">${label}</span>${hint ? `<small>${hint}</small>` : ""}</div><button type="button" class="switch ${on ? "on" : ""}" id="${id}" role="switch" aria-checked="${!!on}" aria-labelledby="${id}L" ${reveal ? `data-reveal="${reveal}"` : ""}></button></div>`;
-  const more = (id, on, html) => `<div class="ci-more" id="${id}" ${on ? "" : "hidden"}>${html}</div>`;
-  const calRow = c => `<div class="ci-cal" data-keep="${c.keep ?? ""}"><input class="field ci-cal-name" value="${esc(c.name)}" placeholder="Name" aria-label="Calendar name"><input class="field ci-cal-url" placeholder="${c.site ? `Saved (${esc(c.site)}), paste to replace` : "iCal link (https:// or webcal://)"}" aria-label="Calendar link"><button class="icon-btn ci-cal-x" title="Remove" type="button">${icon("x")}</button></div>`;
-  panel.innerHTML = `<div class="card ci-settings">
-    <h3>When</h3>
-    ${sw("ciEnabled", st.enabled, "Run on a schedule", "", "ciWhen")}
-    ${more("ciWhen", st.enabled, `<div class="ci-fields"><label>Times<input class="field" id="ciTimes" value="${esc(st.times.join(", "))}" placeholder="09:00, 17:00"></label></div>
-      <div class="seg ci-days">${CI_DAYS.map((d, n) => `<button type="button" data-day="${n}" class="${st.days.includes(n) ? "on" : ""}" aria-pressed="${st.days.includes(n)}">${d}</button>`).join("")}</div>`)}
-    ${sw("ciNotify", st.notify, "Notify me when there's something new", S.checkins.notifications ? "" : "Turn on phone & laptop notifications in Settings first")}
-    <h3>Instructions</h3>
-    <textarea class="field" id="ciInstructions" rows="3" maxlength="4000" placeholder="What should it look out for? e.g. Keep me on track with VaultLedger before launch. Flag anything from my landlord. Ignore newsletters.">${esc(st.instructions || "")}</textarea>
-    <h3>What it looks at</h3>
-    ${sw("ciChats", st.chats, "Recent chats")}${sw("ciCode", st.code, "Coding sessions")}${sw("ciTasks", st.tasks, "Tasks & reminders")}${sw("ciWeb", st.web, "Web search")}${sw("ciApps", st.apps, "Connected apps")}
-    ${sw("ciFiles", !!st.device, "Files on a computer", "Read-only", "ciFilesMore")}
-    ${more("ciFilesMore", !!st.device, `<div class="ci-fields"><label>Computer<select class="field" id="ciDevice">${devices.map(d => `<option value="${d.id}" ${d.id === st.device ? "selected" : ""}>${esc(d.name)}${d.online ? "" : " (offline)"}</option>`).join("") || `<option value="">No computers paired</option>`}</select></label>
-      <label>Folders, one per line<textarea class="field mono" id="ciFolders" rows="2" placeholder="${esc((devices.find(d => d.id === st.device)?.info?.roots || ["~/projects"])[0])}">${esc(st.folders.join("\n"))}</textarea></label></div>`)}
-    ${sw("ciMail", !!st.email, "Email", "Read-only, over IMAP. Usually needs an app password; Proton Mail needs Proton Mail Bridge.", "ciMailMore")}
-    ${more("ciMailMore", !!st.email, `<div class="ci-fields"><label>Server<input class="field" id="ciMailHost" value="${esc(mail.host || "")}" placeholder="imap.gmail.com"></label>
-      <label>Username<input class="field" id="ciMailUser" value="${esc(mail.username || "")}" placeholder="you@example.com" autocomplete="off"></label>
-      <label>Password<input class="field" id="ciMailPass" type="password" autocomplete="new-password" placeholder="${mail.has_password ? "Saved, type to replace" : "App password"}"></label>
-      <label>Port<input class="field" id="ciMailPort" type="number" min="1" max="65535" value="${esc(mail.port || 993)}"></label>
-      <label>Security<select class="field" id="ciMailSec">${[["ssl", "SSL/TLS"], ["starttls", "STARTTLS"], ["none", "None"]].map(([v, l]) => `<option value="${v}" ${(mail.security || "ssl") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-      <label>Folder<input class="field" id="ciMailFolder" value="${esc(mail.folder || "INBOX")}"></label></div>
-      ${sw("ciMailSelf", mail.verify === false, "Accept its own certificate", "For a bridge on your network, like Proton Mail Bridge")}`)}
-    ${sw("ciCal", st.calendars.length > 0, "Calendars", "Paste each calendar's secret iCal link", "ciCalMore")}
-    ${more("ciCalMore", st.calendars.length > 0, `<div id="ciCals">${st.calendars.map((c, n) => calRow({ ...c, keep: n })).join("")}</div>
-      <button class="btn ghost sm" id="ciAddCal" type="button">${icon("plus")} Add a calendar</button>`)}
-    <div class="power-actions"><span id="ciMsg" class="sub" role="status"></span>${st.email || st.calendars.length ? `<button class="btn ghost sm" id="ciTest" type="button">Test</button>` : ""}<button class="btn" id="ciSave">Save</button></div>
-  </div>`;
-  const on = id => $(id).classList.contains("on");
-  panel.querySelectorAll(".switch").forEach(b => b.onclick = () => {
-    const v = !b.classList.contains("on");
-    b.classList.toggle("on", v); b.setAttribute("aria-checked", v);
-    if (b.dataset.reveal) $(b.dataset.reveal).hidden = !v;
-    if (b.id === "ciCal" && v && !$("ciCals").children.length) $("ciAddCal").click();
-  });
-  $("ciMailPort").oninput = () => { const p = Number($("ciMailPort").value); if (p === 993) $("ciMailSec").value = "ssl"; else if (p === 143 || p === 1143) $("ciMailSec").value = "starttls"; };
-  panel.querySelectorAll(".ci-days button").forEach(b => b.onclick = () => { b.classList.toggle("on"); b.setAttribute("aria-pressed", b.classList.contains("on")); });
-  const wireCal = row => { row.querySelector(".ci-cal-x").onclick = () => row.remove(); };
-  panel.querySelectorAll(".ci-cal").forEach(wireCal);
-  $("ciAddCal").onclick = () => { $("ciCals").insertAdjacentHTML("beforeend", calRow({ name: "Calendar" })); wireCal($("ciCals").lastElementChild); };
-  if ($("ciTest")) $("ciTest").onclick = async () => {
-    $("ciMsg").textContent = "Testing…";
-    try {
-      const r = await api("/api/checkins/test", { body: {} });
-      const parts = [...(r.email ? [`Email: ${r.email.detail}`] : []), ...r.calendars.map(c => `${c.name}: ${c.detail}`)];
-      $("ciMsg").textContent = parts.join(" · ") || "Nothing to test.";
-    } catch (e) { $("ciMsg").textContent = e.message; }
-  };
-  $("ciSave").onclick = async () => {
-    const host = $("ciMailHost").value.trim();
-    const body = {
-      enabled: on("ciEnabled"), notify: on("ciNotify"), instructions: $("ciInstructions").value,
-      times: $("ciTimes").value.split(/[,\s]+/).filter(Boolean).map(t => t.length === 4 ? "0" + t : t),
-      days: [...panel.querySelectorAll(".ci-days button.on")].map(b => Number(b.dataset.day)),
-      chats: on("ciChats"), code: on("ciCode"), tasks: on("ciTasks"), web: on("ciWeb"), apps: on("ciApps"),
-      device: on("ciFiles") && $("ciDevice").value ? Number($("ciDevice").value) : null,
-      folders: $("ciFolders").value.split("\n").map(f => f.trim()).filter(Boolean),
-      email: on("ciMail") && host ? { host, port: Number($("ciMailPort").value) || 993, username: $("ciMailUser").value.trim(), folder: $("ciMailFolder").value.trim() || "INBOX",
-        security: $("ciMailSec").value, verify: !on("ciMailSelf"),
-        ...($("ciMailPass").value ? { password: $("ciMailPass").value } : {}) } : null,
-      calendars: on("ciCal") ? [...panel.querySelectorAll(".ci-cal")].map(r => {
-        const url = r.querySelector(".ci-cal-url").value.trim(), keep = r.dataset.keep;
-        return { name: r.querySelector(".ci-cal-name").value.trim() || "Calendar", ...(url ? { url } : keep !== "" ? { keep: Number(keep) } : {}) };
-      }).filter(c => c.url || c.keep !== undefined) : [],
-    };
-    $("ciSave").disabled = true; $("ciMsg").textContent = "";
-    try {
-      await api("/api/checkins/settings", { method: "PUT", body });
-      $("ciSave").disabled = false;
-      await refreshCheckins(); renderCheckinSettings();
-      $("ciMsg").textContent = "Saved.";
-    } catch (e) { $("ciMsg").textContent = e.message; $("ciSave").disabled = false; }
-  };
-}
-
-async function showSchedules() {
-  setView("scheduled");
-  const view = $("view"); view.style.height = "";
-  view.innerHTML = `<div class="page-head"><h1>Scheduled</h1><div class="row"><button class="btn ghost sm" id="newReminderBtn">New reminder</button><button class="btn sm" id="newSchedBtn">New schedule</button></div></div>
-    
-    <div id="reminderForm" hidden></div><div id="schedForm"></div><section class="reminder-section"><h2>Reminders</h2><div id="reminderList"></div></section><section class="reminder-section"><h2>Schedules</h2><div id="schedList"></div></section>`;
-  $("newSchedBtn").onclick = () => { S.schedEditing = S.schedEditing === "new" ? null : "new"; renderSchedForm(); };
-  $("newReminderBtn").onclick = renderReminderForm;
-  renderSchedForm();
-  await Promise.all([refreshSchedules(), refreshReminders()]);
-}
-
 function renderReminderForm() {
   const panel = $("reminderForm"); panel.hidden = !panel.hidden;
   if (panel.hidden) return;
@@ -2319,38 +2176,10 @@ async function refreshReminders() {
   } catch (err) { if (panel.isConnected) panel.textContent = err.message; }
 }
 
-async function refreshSchedules() {
-  const list = await api("/api/schedules").catch(e => { toast(e.message); return []; });
-  S.schedules = list;
-  const el = $("schedList"); if (!el) return;
-  el.innerHTML = list.length ? list.map(s => `
-    <div class="card" data-id="${s.id}"><div class="row">
-      <button class="switch ${s.enabled ? "on" : ""}" data-a="toggle" title="${s.enabled ? "Pause" : "Resume"}"></button>
-      <div class="grow"><div class="ttl">${esc(s.name)}</div>
-        <div class="meta">${esc(describeSchedule(s))}${s.enabled && s.next_run ? ` · next ${fmtTime(s.next_run)}` : s.enabled ? "" : " · paused"}${
-          s.last_task_id ? ` · <a href="#task/${s.last_task_id}" style="color:var(--link)">last run ${ago(s.last_run)}</a>` : ""}</div></div>
-      <button class="icon-btn" data-a="run" title="Run now">${icon("play")}</button>
-      <button class="icon-btn" data-a="edit" title="Edit">${icon("edit")}</button>
-      <button class="icon-btn" data-a="del" title="Delete">${icon("trash")}</button>
-    </div></div>`).join("") : `<div class="empty-note">Nothing scheduled yet.</div>`;
-  el.querySelectorAll("[data-a]").forEach(b => b.onclick = async () => {
-    const s = list.find(x => x.id == b.closest(".card").dataset.id);
-    try {
-      if (b.dataset.a === "toggle") {
-        await api(`/api/schedules/${s.id}`, { method: "PUT", body: { ...s, ...s.options, enabled: !s.enabled } });
-        refreshSchedules();
-      }
-      if (b.dataset.a === "run") { const r = await api(`/api/schedules/${s.id}/run`, { body: {} }); toast("Started — click to view", () => go("#task/" + r.id)); refreshSchedules(); }
-      if (b.dataset.a === "edit") { S.schedEditing = s.id; renderSchedForm(); $("scroll").scrollTop = 0; }
-      if (b.dataset.a === "del" && await confirmAction(`Delete schedule "${s.name}"?`)) { await api(`/api/schedules/${s.id}`, { method: "DELETE" }); refreshSchedules(); }
-    } catch (e) { toast(e.message); }
-  });
-}
-
 function renderSchedForm() {
   const el = $("schedForm"); if (!el) return;
   if (!S.schedEditing) { el.innerHTML = ""; return; }
-  const ex = S.schedEditing === "new" ? null : (S.schedules || []).find(s => s.id === S.schedEditing);
+  const ex = S.schedEditing === "new" ? null : (S.tasks || []).find(t => t.id === S.schedEditing && t.kind);
   const o = { ...defaultComposerOptions(), ...(ex?.options || {}) };
   const kind = ex?.kind || "daily", sp = ex?.spec || {};
   const days = new Set(sp.days || [0, 1, 2, 3, 4]);
@@ -2358,7 +2187,7 @@ function renderSchedForm() {
   const tomorrowAt9 = `${t.year}-${pad(t.month)}-${pad(t.day)}T09:00`;
   const iv = +(sp.minutes || 60), ivUnit = iv % 1440 === 0 ? 1440 : iv % 60 === 0 ? 60 : 1;
   el.innerHTML = `<div class="card"><div class="form-grid">
-    <div><label>Name</label><input class="field" id="sfName" placeholder="Morning briefing" value="${esc(ex?.name || "")}"></div>
+    <div><label>Name</label><input class="field" id="sfName" placeholder="Morning briefing" value="${esc(ex?.title || "")}"></div>
     <div><label>What should encore do?</label><textarea class="field" id="sfPrompt" placeholder="Search for today's top tech and world news and give me a short briefing with links.">${esc(ex?.prompt || "")}</textarea></div>
     <div class="inline">
       <div><label>Repeat</label><select class="field" id="sfKind">
@@ -2389,11 +2218,11 @@ function renderSchedForm() {
     const k = $("sfKind").value;
     const spec = k === "once" ? { at: $("sfAt").value } : k === "interval" ? { minutes: Math.round(+$("sfIv").value * +$("sfIvUnit").value) }
       : k === "daily" ? { time: $("sfTime").value } : { time: $("sfTime").value, days: [...days].sort() };
-    const body = { name: $("sfName").value.trim(), prompt: $("sfPrompt").value.trim(), kind: k, spec, ...o, enabled: ex ? !!ex.enabled : true };
-    if (!body.name) body.name = body.prompt.slice(0, 40);
+    const body = { title: $("sfName").value.trim(), prompt: $("sfPrompt").value.trim(), kind: k, spec, ...o, enabled: ex ? !!ex.enabled : true };
+    if (!body.title) body.title = body.prompt.slice(0, 40);
     try {
-      if (ex) await api(`/api/schedules/${ex.id}`, { method: "PUT", body }); else await api("/api/schedules", { body });
-      S.schedEditing = null; renderSchedForm(); refreshSchedules(); askNotify();
+      if (ex) await api(`/api/tasks/${ex.id}`, { method: "PUT", body }); else await api("/api/tasks", { body });
+      S.schedEditing = null; renderSchedForm(); refreshTaskList(); askNotify();
     } catch (e) { $("sfErr").textContent = e.message; }
   };
   $("sfName").focus();
@@ -2846,8 +2675,7 @@ function generalPreferenceEffects(key) {
   }
   if (["display_name", "suggestions_enabled", "time_format", "timezone"].includes(key)) {
     if (S.view === "chat" && !S.controller) renderChat();
-    else if (S.view === "scheduled") { refreshSchedules(); refreshReminders(); }
-    else if (S.view === "tasks") refreshTaskList();
+    else if (S.view === "tasks") { refreshTaskList(); refreshReminders(); }
     else if (S.view === "usage") showUsage();
     else if (S.view === "task") showTask(S.taskId);
   }
@@ -3281,7 +3109,6 @@ async function health() {
   if (S.view === "chat" && !S.controller && oldControl !== screenKey(control) && (wasUnavailable || modelUnavailable())) renderChat();
   updateStatus();
   $("taskBadge").innerHTML = h.unseen_tasks ? `<span class="badge">${h.unseen_tasks}</span>` : h.active_tasks ? `<span class="spin"></span>` : "";
-  $("checkinBadge").innerHTML = h.checkins_unseen && S.view !== "checkins" ? `<span class="badge">${h.checkins_unseen}</span>` : h.checkin_running ? `<span class="spin"></span>` : "";
   if (S.unseen !== null && h.unseen_tasks > S.unseen) {
     const tasks = await api("/api/tasks").catch(() => []);
     const t = tasks.find(x => !x.seen && (x.status === "done" || x.status === "error"));
@@ -3294,7 +3121,7 @@ async function health() {
     }
     if (S.view === "tasks") refreshTaskList();
   }
-  if (S.view === "scheduled") refreshReminders();
+  if (S.view === "tasks") refreshReminders();
   S.unseen = h.unseen_tasks;
   if (h.share_pending > (S.sharePending || 0)) {
     const msg = "A buddy wants to use your GPU";
