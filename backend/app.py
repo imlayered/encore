@@ -231,6 +231,10 @@ def finish_onboarding(data: Onboarding, u=Depends(current_user)):
     payload = data.model_dump(exclude={"connection_id", "model"})
     payload.update(display_name=data.display_name.strip(), default_connection_id=data.connection_id,
                    default_model=data.model.strip(), onboarded=True)
+    # The zone is detected from the device, not typed in, so one this server doesn't know shouldn't block setup.
+    # Left unset, the app offers it again on the next visit.
+    if payload.get("timezone") and not clock.valid(payload["timezone"]):
+        payload["timezone"] = None
     return put_settings(payload, u)
 
 
