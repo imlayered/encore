@@ -36,7 +36,7 @@ tasks, your calendar, your email and folders on a paired computer, and tells you
 finishing or your attention: work left half done, things you said you'd come back to, deadlines,
 events and emails that look like they need a reply. it runs at the times you pick (and on "run
 now"), keeps a list you can continue, snooze or dismiss, remembers what you dismissed, and
-sends a notification when there's something new.
+sends a notification when it finishes — listing anything new, or telling you it's all clear.
 
 - **calendar:** paste a calendar's secret iCal link (google, outlook, icloud and most others have one).
 - **email:** any IMAP mailbox, usually with an app password. it's opened read-only.

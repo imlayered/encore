@@ -2205,7 +2205,7 @@ async function renderCheckinSettings() {
     ${sw("ciEnabled", st.enabled, "Run on a schedule", "", "ciWhen")}
     ${more("ciWhen", st.enabled, `<div class="ci-fields"><label>Times<input class="field" id="ciTimes" value="${esc(st.times.join(", "))}" placeholder="09:00, 17:00"></label></div>
       <div class="seg ci-days">${CI_DAYS.map((d, n) => `<button type="button" data-day="${n}" class="${st.days.includes(n) ? "on" : ""}" aria-pressed="${st.days.includes(n)}">${d}</button>`).join("")}</div>`)}
-    ${sw("ciNotify", st.notify, "Notify me when there's something new", S.checkins.notifications ? "" : "Turn on phone & laptop notifications in Settings first")}
+    ${sw("ciNotify", st.notify, "Notify me when the agent finishes", S.checkins.notifications ? "" : "Turn on phone & laptop notifications in Settings first")}
     <h3>Instructions</h3>
     <textarea class="field" id="ciInstructions" rows="3" maxlength="4000" placeholder="What should it look out for? e.g. Keep me on track with VaultLedger before launch. Flag anything from my landlord. Ignore newsletters.">${esc(st.instructions || "")}</textarea>
     <h3>What it looks at</h3>

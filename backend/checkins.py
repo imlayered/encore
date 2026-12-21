@@ -509,7 +509,7 @@ async def _run(user_id: int, cid: int, trigger: str):
         db.run("UPDATE checkins SET status='done', finished=?, summary=?, steps=? WHERE id=?", time.time(), summary,
                json.dumps([{"label": s.get("label") or s.get("query") or s.get("type"), "error": s.get("error")}
                            for s in final.get("steps") or []]), cid)
-        if added and cfg["notify"]:
+        if cfg["notify"]:
             await _notify(user_id, summary, added)
     except asyncio.CancelledError:
         db.run("UPDATE checkins SET status='error', finished=?, error='Stopped' WHERE id=?", time.time(), cid)
@@ -525,11 +525,15 @@ async def _notify(user_id: int, summary: str, added: list[int]):
     config = notifications.device_config(user_id)
     if not config.get("enabled"):
         return
-    titles = [r["title"] for r in db.all(f"SELECT title FROM checkin_items WHERE id IN ({','.join('?' * len(added))})", *added)]
-    body = summary if config.get("include_preview") and summary else "\n".join("• " + t for t in titles)
+    titles = [r["title"] for r in db.all(f"SELECT title FROM checkin_items WHERE id IN ({','.join('?' * len(added))})", *added)] if added else []
+    if titles:
+        title = f"Agent: {len(titles)} thing{'s' if len(titles) != 1 else ''} for you"
+        body = summary if config.get("include_preview") and summary else "\n".join("• " + t for t in titles)
+    else:
+        title = "Agent: all clear"
+        body = summary if config.get("include_preview") and summary else "Nothing new."
     try:
-        await notifications.send_devices(config, f"Agent: {len(titles)} thing{'s' if len(titles) != 1 else ''} for you",
-                                         body, click_path="/#agent")
+        await notifications.send_devices(config, title, body, click_path="/#agent")
     except Exception:  # noqa: BLE001
         logging.exception("Could not send the check-in notification")
 

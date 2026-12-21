@@ -6,7 +6,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from backend import agent, calendars, checkins, db
@@ -198,6 +198,48 @@ class RunTest(_Db):
         titles = [i["title"] for i in db.all("SELECT title FROM checkin_items ORDER BY id")]
         self.assertEqual(titles, ["Called after the budget", "VaultLedger analytics still showing $0.00"])
         self.assertEqual(db.one("SELECT summary FROM checkins WHERE id=?", cid)["summary"], "Two things.\n\nThat's all.")
+
+    async def test_finish_notifies_even_with_no_items(self):
+        """The agent pings the phone on every finish, even when it raises nothing."""
+        rounds = []
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def lease(connection, **kwargs):
+            yield
+
+        config = {"enabled": True, "topic": "t", "include_preview": False, "base_url": ""}
+        with patch.object(agent.providers, "stream", scripted(["Nothing to report."], rounds)), \
+             patch.object(checkins.providers, "model_lease", lease), \
+             patch.object(checkins.notifications, "device_config", return_value=config), \
+             patch.object(checkins.notifications, "send_devices", AsyncMock()) as send:
+            checkins.start(1, "manual")
+            await checkins._running[1]
+        send.assert_awaited_once()
+        self.assertEqual(send.call_args.args[1], "Agent: all clear")
+        self.assertEqual(send.call_args.args[2], "Nothing new.")
+
+    async def test_finish_notifies_with_the_raised_items(self):
+        """When the agent raises items, the notification lists them (unchanged behavior)."""
+        rounds = []
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def lease(connection, **kwargs):
+            yield
+
+        replies = [[("add_item", {"title": "Call the bank", "detail": "About the charge", "kind": "follow_up"})],
+                   "One thing: call the bank."]
+        config = {"enabled": True, "topic": "t", "include_preview": False, "base_url": ""}
+        with patch.object(agent.providers, "stream", scripted(replies, rounds)), \
+             patch.object(checkins.providers, "model_lease", lease), \
+             patch.object(checkins.notifications, "device_config", return_value=config), \
+             patch.object(checkins.notifications, "send_devices", AsyncMock()) as send:
+            checkins.start(1, "manual")
+            await checkins._running[1]
+        send.assert_awaited_once()
+        self.assertEqual(send.call_args.args[1], "Agent: 1 thing for you")
+        self.assertEqual(send.call_args.args[2], "• Call the bank")
 
 
 
