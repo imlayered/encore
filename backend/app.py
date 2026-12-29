@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from . import agent, approvals, audit, backups, browser, auth, clock, coder, db, devices, imagegen, limits, memory, pool, power, share, sysstats, tasks, titles, previews, notifications, reminders, providers, twofactor
+from . import agent, approvals, audit, backups, browser, auth, clock, coder, db, devices, imagegen, limits, memory, monitoring, pool, power, share, sysstats, tasks, titles, previews, notifications, reminders, providers, twofactor
 from .auth import admin_user, confirmed_admin, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -711,6 +711,11 @@ async def health(u=Depends(current_user)):
     return {"model_control": model_manager.snapshot(), "model": model, "unseen_tasks": unseen, "active_tasks": running, "mcp_tools": mcp_tools,
             "busy": busy or bool(coder.runs), "code": coder.counts(u["id"]), "share_pending": share.pending_count(u["id"]),
             "approvals": approvals.list_for(u["id"])}
+
+
+@app.get("/api/monitoring")
+def monitoring_stats(_=Depends(monitoring.require_token)):
+    return monitoring.snapshot()
 
 
 @app.get("/api/about")

@@ -56,6 +56,14 @@ docker compose restart encore
 the current data is saved first, and everyone has to log in again. a backup holds everyone's chats and
 api keys, so keep it private. on windows, saved api keys only work on the computer that made the backup.
 
+## monitoring
+
+to show encore on a dashboard, set `ENCORE_MONITORING_TOKEN` in `.env` to a long random value and restart.
+`GET /api/monitoring` with the header `Authorization: Bearer <token>` then returns counts for the whole
+server: tasks, coding agents, tokens, devices and connectors. there are no names, prompts or replies in
+it, and it's off without a token. `status` is `ok`, `busy`, or `problem` when a task failed in the last 24
+hours or a connector is down.
+
 ## reviews
 
 the old check-in agent is gone. to review your recent work, create a scheduled task under
