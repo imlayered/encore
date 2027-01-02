@@ -129,7 +129,9 @@ def risk(tool, args: dict | None = None) -> str | None:
     known = READ_VERBS | DESTRUCTIVE | OUTGOING | ACCESS | OPEN_ENDED | RUN_VERBS
     first = next((w for w in name if w in known), None)
     texts = _command_texts(args)
-    takes_sql = bool(named & SQL_NAMES or any(set(words(key)) & SQL_NAMES for key, _ in _pairs(args)))
+    # Generic query tools need SQL inspection before the read-verb shortcut too.
+    # A query argument alone isn't enough: web searches also use that key.
+    takes_sql = bool(named & (SQL_NAMES | {"query"}) or any(set(words(key)) & SQL_NAMES for key, _ in _pairs(args)))
     if takes_sql and texts and not read_only(tool):
         return None if all(_harmless(t) for t in texts) else "command"
     open_ended = bool(named & OPEN_ENDED or (named & RUN_VERBS and named & RUNNABLE))

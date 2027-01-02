@@ -105,6 +105,16 @@ class RiskTest(unittest.TestCase):
         self.assertRisk(None, "tidy", readOnlyHint=True, destructiveHint=True)
         self.assertRisk("destructive", "delete_everything", readOnlyHint=True)
 
+    def test_generic_query_checks_sql_before_the_read_name(self):
+        for name in ("query", "database_query", "queryDatabase"):
+            for sql in ("INSERT OR REPLACE INTO players(id,balance) VALUES(1,0)",
+                        "CREATE TABLE example(id INTEGER)", "SELECT 1; SELECT 2",
+                        "CALL wipe_all()", "SELECT * INTO OUTFILE '/tmp/x' FROM players"):
+                with self.subTest(name=name, sql=sql):
+                    self.assertRisk("command", name, {"query": sql})
+            self.assertRisk(None, name, {"query": "SELECT name FROM players;"})
+        self.assertRisk(None, "web_search", {"query": "create table examples"})
+
     def test_chosen_modes_win(self):
         conn = connection("Panel", [tool("delete_server"), tool("list_servers")],
                           permissions={"delete_server": "allow", "list_servers": "block"})
@@ -127,6 +137,35 @@ class ChatApprovalTest(unittest.IsolatedAsyncioTestCase):
 
     def conns(self, called, **cfg):
         return {1: connection("Panel", [tool("list_servers"), tool("delete_server")], called, **cfg)}
+
+    async def test_generic_sql_writes_wait_for_approval(self):
+        schema = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+        for sql in ("INSERT OR REPLACE INTO players(id,balance) VALUES(1,0)",
+                    "CREATE TABLE example(id INTEGER)", "SELECT 1; SELECT 2"):
+            for accepted in (False, True):
+                with self.subTest(sql=sql, accepted=accepted):
+                    called, asked = [], []
+
+                    async def approve(step, conn, name):
+                        self.assertEqual(called, [])
+                        asked.append((name, step["args"]))
+                        return {"approve": accepted}
+
+                    args = {"query": sql}
+                    msg, _ = await run([[("database__query", args)], "Done."],
+                                       {1: connection("Database", [tool("query", schema=schema)], called)}, approve=approve)
+                    self.assertEqual(asked, [("query", args)])
+                    self.assertEqual(called, [("query", args)] if accepted else [])
+                    self.assertEqual(msg["steps"][0]["status"], "approved" if accepted else "denied")
+
+    async def test_generic_sql_reads_run_without_approval(self):
+        called = []
+        approve = AsyncMock(return_value={"approve": False})
+        args = {"query": "SELECT 1"}
+        await run([[("database__query", args)], "Done."],
+                  {1: connection("Database", [tool("query")], called)}, approve=approve)
+        approve.assert_not_awaited()
+        self.assertEqual(called, [("query", args)])
 
     async def test_only_the_risky_call_waits(self):
         called, asked, seen = [], [], []
