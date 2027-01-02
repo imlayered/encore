@@ -203,12 +203,18 @@ header .title small { font-weight: 400; color: var(--muted); font-size: 14px; }
 .suggest span { color: var(--muted); font-size: 13.5px; }
 
 /* ---------- Composer ---------- */
-.composer-wrap { padding: 0 24px 12px; position: relative; }
+.composer-wrap { flex-shrink: 0; padding: 0 24px 12px; position: relative; }
 #toBottom { position: absolute; left: 50%; top: -48px; transform: translateX(-50%); width: 36px; height: 36px; border-radius: 50%;
   border: 1px solid var(--border); background: var(--bg); cursor: pointer; display: none; align-items: center; justify-content: center; box-shadow: var(--shadow); }
 #toBottom.show { display: flex; }
 .composer { max-width: 780px; margin: 0 auto; background: var(--panel); border-radius: 28px; padding: 12px 12px 10px 14px; box-shadow: 0 0 0 1px var(--border) inset; }
-.composer textarea { width: 100%; resize: none; border: 0; outline: 0; background: transparent; max-height: 240px; padding: 2px 8px 6px; display: block; }
+.composer textarea {
+  --input-padding-top: 2px;
+  --input-padding-bottom: 6px;
+  width: 100%; resize: none; border: 0; outline: 0; background: transparent;
+  min-height: calc(1lh + var(--input-padding-top) + var(--input-padding-bottom));
+  max-height: 240px; padding: var(--input-padding-top) 8px var(--input-padding-bottom); display: block;
+}
 .composer textarea::placeholder { color: var(--muted); }
 .comp-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .toggle { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); background: none; border-radius: 99px;
@@ -572,9 +578,9 @@ button,a,input,textarea,select { -webkit-tap-highlight-color:transparent; }
   .suggest { grid-template-columns:1fr 1fr; gap:8px; }
   .suggest button { padding:12px; min-height:76px; border-radius:15px; }
   .suggest b { font-size:13px; }.suggest span { font-size:11px; line-height:1.45; display:block; margin-top:3px; }
-  .composer-wrap { flex-shrink:0; padding:8px 10px calc(8px + env(safe-area-inset-bottom)); }
+  .composer-wrap { padding:8px 10px calc(8px + env(safe-area-inset-bottom)); }
   .composer { padding:11px 10px 8px; border-radius:23px; }
-  .composer textarea { font-size:16px; max-height:min(160px,28dvh); padding:3px 6px 10px; }
+  .composer textarea { --input-padding-top:3px; --input-padding-bottom:10px; font-size:16px; max-height:min(160px,28dvh); padding-inline:6px; }
   .comp-row { gap:6px; }
   .composer-plus,.comp-row .send { width:44px; height:44px; }
   #thinkToggle { min-height:40px; font-size:13px; padding:7px 11px; }
@@ -653,7 +659,10 @@ button,a,input,textarea,select { -webkit-tap-highlight-color:transparent; }
 
 .composer-input-row { display:flex; align-items:flex-start; gap:8px; }
 .composer-input-row textarea { flex:1; min-width:0; width:0; resize:none; }
-.composer-input-row textarea:placeholder-shown { overflow:hidden; white-space:nowrap; -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent); mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent); }
+.composer .composer-input-row { flex-wrap:wrap; }
+.composer .composer-input-row textarea { flex-basis:8rem; }
+.composer .composer-input-row textarea:placeholder-shown { overflow:hidden; white-space:nowrap; }
+.cs-composer .composer-input-row textarea:placeholder-shown { overflow:hidden; white-space:nowrap; -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent); mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent); }
 .composer-input-row textarea::placeholder { overflow:hidden; }
 .model-selector { display:inline-flex; align-items:center; justify-content:center; gap:5px; flex:none; background:none; color:var(--muted); border:0; border-radius:9px; padding:5px 8px; cursor:pointer; font-size:12px; min-height:30px; margin-top:-1px; }
 .model-selector .i { width:13px; height:13px; transform:rotate(90deg); }
