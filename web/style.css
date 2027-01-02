@@ -451,11 +451,12 @@ button { transition:background-color .16s ease,color .16s ease,border-color .16s
 /* ---------- Usage ---------- */
 .wrapw:has(.usage-page) { max-width:1060px; }
 .usage-page { padding:22px 4px; }
-.usage-heading { display:flex; justify-content:space-between; align-items:center; }
+.usage-heading { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:18px; }
+.usage-heading-actions { display:flex; align-items:center; gap:8px; }
 .usage-heading h1 { font-size:32px; font-weight:550; letter-spacing:-1px; line-height:1.2; margin:8px 0; }
 .usage-heading p { color:var(--muted); font-size:13px; margin:0; }
 .usage-refresh { border:1px solid var(--border); border-radius:50%; padding:10px; }
-.usage-toolbar { display:flex; justify-content:space-between; align-items:center; gap:12px; margin:26px 0 18px; }
+.usage-toolbar { display:flex; justify-content:space-between; align-items:center; gap:12px; margin:0 0 18px; }
 .usage-toolbar > span { font-size:11px; color:var(--muted); }
 .usage-page .seg button { font-size:12px; padding:5px 12px; }
 .usage-page .usage-cards { margin:0 0 22px; gap:12px; }
@@ -1132,3 +1133,22 @@ header .incognito-options { position:absolute; left:50%; top:50%; transform:tran
   .bp-bar .icon-btn { padding: 6px; }
   #bpForward { display: none; }
 }
+
+.spend-banner {
+  color:var(--text);
+  --spend-accent:var(--border);
+  background:color-mix(in srgb,var(--panel) 22%,var(--bg));
+  flex-wrap:wrap;
+}
+.spend-banner[data-state="paused"] { --spend-accent:var(--amber); }
+.spend-banner[data-state="disabled"] { --spend-accent:var(--red); }
+.spend-banner:is([data-state="paused"], [data-state="disabled"]) {
+  background:color-mix(in srgb,var(--spend-accent) 12%,var(--bg));
+  border-bottom-color:color-mix(in srgb,var(--spend-accent) 55%,var(--border));
+}
+.spend-banner #spendBannerUsage {
+  border-color:color-mix(in srgb,var(--spend-accent) 55%,var(--border));
+}
+.spend-banner span { flex:1 1 200px; }
+.usage-page .spend-cards { grid-template-columns:repeat(auto-fit,minmax(min(100%, 175px),1fr)); }
+.spend-fields { grid-template-columns:repeat(auto-fit,minmax(min(100%, 170px),1fr)); }

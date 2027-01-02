@@ -929,6 +929,7 @@ async def run_agent(history: list, *, settings: dict, web: bool, think: bool, us
         if loading:
             await emit("loading", connection["model"])
         while True:
+            usage.check_model_access(user_id, usage_kind)
             offer_tools = tools and calls_used < budget
             _trim_context(history)
             messages = with_clock(history, settings, sent)

@@ -6,7 +6,7 @@ import json
 import logging
 import time
 
-from . import agent, db, memory, providers, titles
+from . import usage, agent, db, memory, providers, titles
 
 IDLE_SECONDS = 300
 MAX_CHANGES = 4       # per review, so one odd reply can't rewrite everything
@@ -154,6 +154,9 @@ async def tick(now=None, remote_only=False):
         uid = chat["user_id"]
         if uid not in allowed:
             allowed[uid] = _allowed(tasks.user_settings(uid))
+        spend = usage.spend_status(uid)
+        if spend["system"] or spend["access"]:
+            continue
         # Chats from while it was off count as looked at, so turning it on doesn't go through them.
         if not allowed[uid] or not any(m["role"] == "user" for m in chat["messages"][_new_from(chat):]):
             _done(chat)

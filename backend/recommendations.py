@@ -33,6 +33,9 @@ async def tick(remote_only=False):
         settings = tasks.user_settings(uid)
         if not settings.get("suggestions_enabled", True) or not settings.get("system_tasks", True):
             continue
+        spend = usage.spend_status(uid)
+        if spend["system"] or spend["access"]:
+            continue
         if _retry_after.get(uid, 0) > now:
             continue
         previous = db.one("SELECT * FROM recommendations WHERE user_id=?", uid)

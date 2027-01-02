@@ -255,6 +255,7 @@ async function boot() {
   if (!st.user) return showAuth(st.needs_setup);
   S.user = st.user;
   $("auth").hidden = true;
+  updateSpendBanner(await api("/api/usage/spend-limits").catch(() => null));
   // Load everything first so "Choose a model" never flashes.
   const [settings, chats] = await Promise.all([api("/api/settings"), api("/api/chats"), loadModelConnections()]);
   S.settings = settings;
@@ -577,6 +578,7 @@ async function route() {
   let m;
   S.editingIndex = -1;
   if (h === "usage") return showUsage();
+  if (h === "usage/limits") return showUsageLimits();
   if (h === "tasks" || h === "scheduled") return showTasks();
   if ((m = h.match(/^task\/(\d+)$/))) return showTask(+m[1]);
   if (h === "agents") return showAgents();
@@ -1647,8 +1649,8 @@ function updateComposer() {
   $("modelSelector").disabled = busy;
   updateStatus();
   $("send").innerHTML = busy ? '<span class="stopsq"></span>' : icon("up");
-  $("send").disabled = !busy && (modelUnavailable() || S.readingImages || S.readingDocs || (!$("input").value.trim() && !S.images.length && !S.documents.length));
-  $("send").title = busy ? "Stop generating" : prefs.bg ? "Start background task" : "Send";
+  $("send").disabled = !busy && (S.spendPaused || modelUnavailable() || S.readingImages || S.readingDocs || (!$("input").value.trim() && !S.images.length && !S.documents.length));
+  $("send").title = busy ? "Stop generating" : S.spendPaused ? "Monthly spend limit reached" : prefs.bg ? "Start background task" : "Send";
   $("attachImage").disabled = busy || S.readingImages;
   $("attachDoc").disabled = busy || S.readingDocs;
   for (const [id, value] of [["webToggle", prefs.web], ["mcpToggle", prefs.mcp && !S.incognito], ["thinkToggle", prefs.think && supportsReasoning], ["bgToggle", prefs.bg]])
@@ -1670,7 +1672,8 @@ function updateComposer() {
   $("mcpToggle").classList.toggle("on", prefs.mcp && !S.incognito);
   $("mcpToggle").hidden = !(S.health.mcp_tools > 0);
   $("bgToggle").classList.toggle("on", prefs.bg);
-  $("input").placeholder = S.incognito ? "Ask anything privately" : busy ? "Draft your next message…" : prefs.bg ? "Describe a task to run in the background…" : "Ask anything";
+  $("input").readOnly = !!S.spendPaused;
+  $("input").placeholder = S.spendPaused ? "Sending is paused. Review your limit in Usage." : S.incognito ? "Ask anything privately" : busy ? "Draft your next message…" : prefs.bg ? "Describe a task to run in the background…" : "Ask anything";
 }
 for (const [id, k] of [["webToggle", "web"], ["mcpToggle", "mcp"], ["bgToggle", "bg"]])
   $(id).onclick = () => { prefs[k] = !prefs[k]; savePrefs(); updateComposer(); };
@@ -1728,6 +1731,7 @@ $("input").addEventListener("input", () => { autosize(); updateComposer(); warmC
 // decides whether it's worth it (local models only, not twice for the same conversation); this only says when.
 const warmedAt = new Map();
 function warmSoon(key, path, body) {
+  if (S.spendPaused) return;
   const last = warmedAt.get(key) || 0;
   if (Date.now() - last < 60_000) return;
   warmedAt.set(key, Date.now());
@@ -1749,9 +1753,11 @@ function stopReply() {
 }
 
 async function send() {
+  if (S.spendPaused) return;
   if (S.incognito) prefs.bg = false;
   if (modelUnavailable()) { toast("An admin must load encore before sending a message."); return; }
   if (!await ensureModelPicked()) { toast("This connection didn't list any models. Check it in Settings → API models."); return; }
+  if (S.spendPaused) return;
   const text = $("input").value.trim();
   if ((!text && !S.images.length && !S.documents.length) || S.controller || S.readingImages || S.readingDocs) return;
   if (prefs.bg) {
@@ -1785,6 +1791,10 @@ function watchReplySilence(onStall, onText) {
 }
 
 async function streamReply(body, applyLocal, resumeId = null) {
+  if (S.spendPaused && !resumeId) {
+    toast("Sending is paused. Review your monthly spend limit in Usage.", () => go("#usage/limits"));
+    return;
+  }
   const privateMode = S.incognito, session = S.chatSession, connectionId = S.connectionId, modelName = currentModel();
   S.apiFailed = false;
   applyLocal();
@@ -1911,25 +1921,28 @@ function fmtDuration(s) {
   return `${(s / 3600).toFixed(s < 36000 ? 1 : 0)} h`;
 }
 function fmtEnergy(wh) { return wh >= 1000 ? `${(wh / 1000).toFixed(wh >= 1e4 ? 1 : 2)} kWh` : `${wh >= 10 ? Math.round(wh) : wh.toFixed(1)} Wh`; }
-function fmtMoney(v, cur) { return v > 0 && v < 0.01 ? `<${cur}0.01` : `${cur}${v < 10 ? v.toFixed(2) : Math.round(v).toLocaleString()}`; }
+function fmtMoney(v, cur) { return v > 0 && v < 0.01 ? `&lt;${cur}0.01` : `${cur}${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`; }
 
-function usagePowerHtml(p, pw, nf) {
+function usagePowerHtml(p, pw, nf, input, output) {
   if (!p) return "";
   const st = p.settings, cur = st.currency || "$";
   const devName = id => (p.devices.find(d => d.id === id) || {}).name || "a paired computer";
   const where = !p.source ? null : p.source === "fixed" ? `a fixed ${nf(st.watts)} W` : p.source === "host" ? "this server's GPU" : `${devName(Number(p.source.split(":")[1]))}'s GPU`;
   const now = p.reading && p.reading.watts != null ? ` · ${Math.round(p.reading.watts)} W now` : "";
   const status = where ? `Measuring ${esc(where)}${now}` : st.source === "off" ? "Not measuring power" : "Can't read a GPU's power yet: pick where your models run below";
-  const cost = st.price_kwh != null ? pw.wh / 1000 * st.price_kwh : null;
-  const cloud = (pw.localIn * (st.cloud_input || 0) + pw.localOut * (st.cloud_output || 0)) / 1e6;
+  const cost = st.price_kwh != null && pw.metered ? pw.wh / 1000 * st.price_kwh : null;
+  const cloud = st.cloud_input != null || st.cloud_output != null
+    ? (input * (st.cloud_input ?? 0) + output * (st.cloud_output ?? 0)) / 1e6
+    : null;
+  const cloudRate = value => value == null ? "–" : `${esc(cur)}${value}`;
   const cachePct = pw.prompt ? Math.round(pw.cached / pw.prompt * 100) : null;
   const opt = (v, label) => `<option value="${v}" ${st.source === v ? "selected" : ""}>${label}</option>`;
-  return `<section class="usage-section usage-power"><div class="usage-section-head"><div><h2>Power & cost</h2><p class="sub">${status}. Local models only.</p></div></div>
+  return `<section class="usage-section usage-power"><div class="usage-section-head"><div><h2>Power & cost</h2><p class="sub">${status}. GPU time and electricity cover local models.</p></div></div>
     <div class="usage-cards power-cards">
       <div><span>GPU time</span><strong>${fmtDuration(pw.seconds)}</strong><small>${pw.warmups ? `Includes ${nf(pw.warmups)} cache warm-up${pw.warmups === 1 ? "" : "s"}` : "Answering on your own hardware"}</small></div>
       <div><span>Energy</span><strong>${pw.metered ? fmtEnergy(pw.wh) : "–"}</strong><small>${pw.metered ? `${nf(pw.metered)} metered request${pw.metered === 1 ? "" : "s"}` : "Nothing metered yet"}</small></div>
-      <div><span>Electricity</span><strong>${cost != null ? fmtMoney(cost, esc(cur)) : "–"}</strong><small>${cost != null ? `At ${esc(cur)}${st.price_kwh}/kWh` : "Set your price per kWh below"}</small></div>
-      <div><span>Same tokens on a cloud API</span><strong>${fmtMoney(cloud, esc(cur))}</strong><small>At ${esc(cur)}${st.cloud_input} in / ${esc(cur)}${st.cloud_output} out per 1M</small></div>
+      <div><span>Electricity</span><strong>${cost != null ? fmtMoney(cost, esc(cur)) : "–"}</strong><small>${cost != null ? `At ${esc(cur)}${st.price_kwh}/kWh` : st.price_kwh == null ? "Set your price per kWh below" : "Nothing metered yet"}</small></div>
+      <div><span>Cloud cost for all tokens</span><strong>${cloud == null ? "–" : fmtMoney(cloud, esc(cur))}</strong><small>${cloudRate(st.cloud_input)} input / ${cloudRate(st.cloud_output)} output per 1M</small></div>
       <div><span>Prompt cache</span><strong>${cachePct != null ? cachePct + "%" : "–"}</strong><small>${cachePct != null ? `${nf(pw.cached)} of ${nf(pw.prompt)} prompt tokens reused` : "Your server doesn't report it"}</small></div>
     </div>
     <details class="power-settings"><summary>Measuring & prices</summary>
@@ -1938,8 +1951,8 @@ function usagePowerHtml(p, pw, nf) {
         <label id="pwDeviceRow" ${st.source === "device" ? "" : "hidden"}>Computer<select class="field" id="pwDevice">${p.devices.map(d => `<option value="${d.id}" ${d.id === st.device ? "selected" : ""}>${esc(d.name)}</option>`).join("") || '<option value="">No paired computers</option>'}</select></label>
         <label id="pwWattsRow" ${st.source === "fixed" ? "" : "hidden"}>Watts while answering<input class="field" id="pwWatts" type="number" min="1" max="10000" step="1" value="${st.watts ?? ""}" placeholder="e.g. 250"></label>
         <label>Electricity per kWh<span class="power-money"><input class="field" id="pwCurrency" value="${esc(cur)}" maxlength="4" aria-label="Currency symbol"><input class="field" id="pwPrice" type="number" min="0" max="100" step="0.01" value="${st.price_kwh ?? ""}" placeholder="e.g. 0.15"></span></label>
-        <label>Cloud price per 1M input tokens<input class="field" id="pwCloudIn" type="number" min="0" max="1000" step="0.01" value="${st.cloud_input ?? ""}"></label>
-        <label>Cloud price per 1M output tokens<input class="field" id="pwCloudOut" type="number" min="0" max="1000" step="0.01" value="${st.cloud_output ?? ""}"></label>
+        <label>Cloud price per 1M input tokens<input class="field" id="pwCloudIn" type="number" min="0" max="1000" step="0.0001" value="${st.cloud_input ?? ""}"></label>
+        <label>Cloud price per 1M output tokens<input class="field" id="pwCloudOut" type="number" min="0" max="1000" step="0.0001" value="${st.cloud_output ?? ""}"></label>
       </div>
       <p class="sub">Automatic reads the computer chosen under GPU sharing, or else this server's own GPU. A paired computer needs encore agent 1.2 or newer. Energy is the whole GPU's draw while it answers, shared between replies that run at once.</p>
       <div class="power-actions"><span id="pwMsg" class="sub" role="status"></span><button class="btn primary" id="pwSave">Save</button></div>
@@ -1965,14 +1978,143 @@ function wireUsagePower(p) {
   };
 }
 
+const usd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+const spendMoney = value => value > 0 && value < 0.01 ? `< ${usd.format(0.01)}` : usd.format(value);
+
+$("spendBannerUsage").onclick = () => go("#usage/limits");
+
+function updateSpendBanner(spend) {
+  if (!spend?.settings) return;
+  const changed = S.spendPaused !== spend.access;
+  S.spendPaused = spend.access;
+  const banner = $("spendBanner");
+  banner.hidden = !(spend.notice || spend.system || spend.access);
+  banner.dataset.state = spend.access ? "disabled" : spend.system ? "paused" : "warning";
+  let message;
+  if (spend.access) {
+    message = `You’ve reached your monthly spend limit of ${spendMoney(spend.settings.access)}, change limits or wait until ${spendResetDate(spend)} for more usage.`;
+  } else if (spend.system) {
+    message = `You’ve spent ${spendMoney(spend.settings.system)} this month. Automatic titles, suggestions, and memory reviews are temporarily paused`;
+  } else {
+    message = `You're almost at your ${spendMoney(spend.settings.access ?? spend.settings.system ?? spend.settings.notice)} spend limit!`;
+  }
+  if ($("spendBannerText").textContent !== message) $("spendBannerText").textContent = message;
+  if (changed && !$("app").hidden) {
+    updateComposer();
+    if (S.view === "code" && $("csComposer") && S.code?.session) renderCodeComposer();
+    if ($("pwSave")) $("pwSave").disabled = S.spendPaused;
+  }
+}
+
+function spendResetDate(spend) {
+  return new Date(spend.reset_date).toLocaleDateString(undefined, {
+    month: "long", day: "numeric", timeZone: "UTC",
+  });
+}
+
+function spendLimitsHtml(spend) {
+  if (!spend?.settings) return "";
+  const field = (key, label, min, step, placeholder) => `<label>${label}
+    <input class="field" name="${key}" type="number" min="${min}" max="1000000" step="${step}" value="${spend.settings[key] ?? ""}" placeholder="${esc(placeholder)}">
+  </label>`;
+  const reset = spendResetDate(spend);
+  const ratePlaceholder = direction => spend.remote_rates?.[direction] ?? "No USD rate";
+  const amount = value => value == null ? "–" : esc(spendMoney(value));
+  const hasEstimate = spend.remote_spend != null || spend.electricity_spend != null;
+  return `<section class="usage-section">
+    <div class="usage-section-head"><div><h2>Monthly spend limits</h2>
+      <p class="sub">Leave a limit blank to turn it off.</p></div></div>
+    <div class="usage-cards spend-cards">
+      <div class="usage-hero"><span>Estimated spend this month</span><strong>${amount(hasEstimate ? spend.spend : null)}</strong><small>Resets ${esc(reset)}</small></div>
+      <div><span>Remote model usage</span><strong>${amount(spend.remote_spend)}</strong><small>Estimated from recorded remote tokens</small></div>
+      <div><span>Local electricity</span><strong>${amount(spend.electricity_spend)}</strong><small>Measured energy at your USD electricity rate</small></div>
+    </div>
+    <form id="spendLimitsForm">
+      <div class="power-form spend-fields">
+        ${field("notice", "Show a page notice ($)", "0.01", "0.01", "Off")}
+        ${field("system", "Pause system tasks ($)", "0.01", "0.01", "Off")}
+        ${field("access", "Pause new activity ($)", "0.01", "0.01", "Off")}
+      </div>
+      <p class="sub">System tasks include automatic titles, suggestions, and memory review.</p>
+      <details class="power-settings" ${spend.settings.remote_input != null || spend.settings.remote_output != null ? "open" : ""}>
+        <summary>Remote model rates</summary>
+        <div class="power-form spend-fields">
+          ${field("remote_input", "Input ($ per 1M tokens)", "0", "0.0001", ratePlaceholder("input"))}
+          ${field("remote_output", "Output ($ per 1M tokens)", "0", "0.0001", ratePlaceholder("output"))}
+        </div>
+        <p class="sub">Blank fields use the USD cloud prices under Power &amp; cost. Changing rates recalculates this month’s estimate.</p>
+      </details>
+      <div class="power-actions"><span id="spendLimitsResult" class="sub" role="status"></span><button class="btn primary" type="submit">Save limits</button></div>
+    </form>
+  </section>`;
+}
+
+function wireSpendLimits() {
+  const form = $("spendLimitsForm");
+  if (!form) return;
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const body = Object.fromEntries([...new FormData(form)].map(([key, value]) => [key, value === "" ? null : Number(value)]));
+    const submit = form.querySelector("button");
+    const result = $("spendLimitsResult");
+    submit.disabled = true;
+    try {
+      const spend = await api("/api/usage/spend-limits", { method: "PUT", body });
+      updateSpendBanner(spend);
+      if (form.isConnected) {
+        $("usagePanel").innerHTML = spendLimitsHtml(spend);
+        wireSpendLimits();
+        $("spendLimitsResult").textContent = "Saved";
+      }
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  };
+}
+
+function usagePage(section, refresh) {
+  setView("usage");
+  const view = $("view");
+  view.style.height = "";
+  view.innerHTML = `<div class="usage-page">
+    <div class="usage-heading"><h1>Usage</h1><div class="usage-heading-actions">
+      <nav class="seg" aria-label="Usage pages">
+        <button id="usageOverviewTab" class="${section === "usage" ? "on" : ""}" ${section === "usage" ? 'aria-current="page"' : ""}>Usage</button>
+        <button id="usageLimitsTab" class="${section === "limits" ? "on" : ""}" ${section === "limits" ? 'aria-current="page"' : ""}>Limits</button>
+      </nav>
+      <button class="icon-btn usage-refresh" id="refreshUsage" title="Refresh ${section}" aria-label="Refresh ${section}">${icon("redo")}</button>
+    </div></div>
+    <div id="usagePanel" aria-busy="true"><div class="usage-loading"><span class="empty-kaomoji" aria-hidden="true">(=･ω･=)</span><p>Loading ${section}…</p></div></div>
+  </div>`;
+  $("usageOverviewTab").onclick = () => go("#usage");
+  $("usageLimitsTab").onclick = () => go("#usage/limits");
+  $("refreshUsage").onclick = refresh;
+  return $("usagePanel");
+}
+
+async function showUsageLimits() {
+  const panel = usagePage("limits", showUsageLimits);
+  try {
+    const spend = await api("/api/usage/spend-limits");
+    if (!panel.isConnected) return;
+    updateSpendBanner(spend);
+    panel.innerHTML = spendLimitsHtml(spend);
+    wireSpendLimits();
+  } catch (error) {
+    panel.textContent = error.message;
+  } finally {
+    panel.removeAttribute("aria-busy");
+  }
+}
+
 let usageRange = 30;
 async function showUsage() {
-  setView("usage");
-  const view = $("view"); view.style.height = "";
-  view.innerHTML = '<div class="usage-loading"><span class="empty-kaomoji" aria-hidden="true">(=･ω･=)</span><p>Loading usage…</p></div>';
+  const panel = usagePage("usage", showUsage);
   try {
     const data = await api("/api/usage");
-    if (S.view !== "usage") return;
+    if (!panel.isConnected) return;
     const draw = () => {
       const { totals } = data, nf = n => Number(n || 0).toLocaleString();
       const dayKey = d => { const p = zonedParts(d); return `${p.year}-${p.month}-${p.day}`; };
@@ -1982,12 +2124,12 @@ async function showUsage() {
       });
       const byDay = new Map(days.map(d => [d.key, d])), hours = Array(24).fill(0), kinds = {}, models = {};
       let input = 0, output = 0, requests = 0;
-      const pw = { seconds: 0, wh: 0, metered: 0, localIn: 0, localOut: 0, prompt: 0, cached: 0, reported: 0, warmups: 0 };
+      const pw = { seconds: 0, wh: 0, metered: 0, prompt: 0, cached: 0, reported: 0, warmups: 0 };
       for (const e of data.events) {
         const date = new Date(e.created * 1000), day = byDay.get(dayKey(date));
         if (!day) continue;
         if (e.local) {
-          pw.seconds += e.seconds || 0; pw.localIn += e.prompt_tokens; pw.localOut += e.completion_tokens;
+          pw.seconds += e.seconds || 0;
           if (e.energy_wh != null) { pw.wh += e.energy_wh; pw.metered++; }
           day.wh = (day.wh || 0) + (e.energy_wh || 0);
         }
@@ -2015,9 +2157,8 @@ async function showUsage() {
         return `<div class="usage-activity"><div><span title="${esc(id || "Usage from before models were recorded")}">${esc(modelLabel(id))}</span><strong>${nf(n.input+n.output)} <small>${Math.round(share)}%</small></strong></div><div class="usage-track"><i style="width:${share}%"></i></div><small>${nf(n.requests)} request${n.requests===1?"":"s"} · ${nf(n.input)} in / ${nf(n.output)} out${top ? ` · ${esc(top)}` : ""}</small></div>`;
       }).join("");
       const bars = days.map(d => `<div class="usage-stack" tabindex="0" title="${esc(d.label)} · Input ${nf(d.input)} · Output ${nf(d.output)}" aria-label="${esc(d.label)}: ${nf(d.input)} input, ${nf(d.output)} output tokens"><i class="bar-output" style="height:${d.output/max*100}%"></i><i class="bar-input" style="height:${d.input/max*100}%"></i></div>`).join("");
-      const powerHtml = usagePowerHtml(data.power, pw, nf);
-      view.innerHTML = `<div class="usage-page"><div class="usage-heading"><div><h1>Usage</h1></div><button class="icon-btn usage-refresh" id="refreshUsage" title="Refresh usage" aria-label="Refresh usage">${icon("redo")}</button></div>
-        <div class="usage-toolbar"><div class="seg" aria-label="Usage period"><button id="usage7" class="${usageRange===7?"on":""}" aria-pressed="${usageRange===7}">7 days</button><button id="usage30" class="${usageRange===30?"on":""}" aria-pressed="${usageRange===30}">30 days</button></div><span>${nf(totals.input_tokens+totals.output_tokens)} lifetime tokens</span></div>
+      const powerHtml = usagePowerHtml(data.power, pw, nf, input, output);
+      panel.innerHTML = `<div class="usage-toolbar"><div class="seg" aria-label="Usage period"><button id="usage7" class="${usageRange===7?"on":""}" aria-pressed="${usageRange===7}">7 days</button><button id="usage30" class="${usageRange===30?"on":""}" aria-pressed="${usageRange===30}">30 days</button></div><span>${nf(totals.input_tokens+totals.output_tokens)} lifetime tokens</span></div>
         <div class="usage-cards"><div class="usage-hero"><span>Total tokens</span><strong>${nf(total)}</strong><small>Over the last ${usageRange} days</small></div><div><span><i class="legend-dot input"></i>Input tokens</span><strong>${nf(input)}</strong><small>Prompts & conversation context</small></div><div><span><i class="legend-dot output"></i>Output tokens</span><strong>${nf(output)}</strong><small>Replies & reasoning</small></div><div><span>Model requests</span><strong>${nf(requests)}</strong><small>${nf(activeDays)} active day${activeDays===1?"":"s"}</small></div></div>
         ${powerHtml}
         ${!requests ? '<div class="usage-zero"><span class="kaomoji" aria-hidden="true">(=^･ω･^=)</span><div><strong>No usage yet</strong></div></div>' : ""}
@@ -2025,14 +2166,18 @@ async function showUsage() {
         <div class="usage-bottom"><section class="usage-section"><div class="usage-section-head"><div><h2>When you use encore</h2></div></div><div class="usage-bars hourly">${hours.map((n,h)=>`<div tabindex="0" title="${esc(fmtClock(`${h}:00`))} · ${nf(n)} tokens" aria-label="${esc(fmtClock(`${h}:00`))}: ${nf(n)} tokens"><i style="height:${n/maxHour*100}%"></i></div>`).join("")}</div><div class="usage-axis"><span>${esc(fmtClock("00:00"))}</span><span>${esc(fmtClock("12:00"))}</span><span>${esc(fmtClock("23:00"))}</span></div><p class="usage-footnote">${esc(userTz() || deviceTz())}</p></section>
         <section class="usage-section"><div class="usage-section-head"><div><h2>Where tokens go</h2></div></div><div class="usage-activities">${activity.map(([kind,n])=>`<div class="usage-activity"><div><span>${esc(names[kind]||kind)}</span><strong>${nf(n.input+n.output)} <small>${Math.round((n.input+n.output)/Math.max(1,total)*100)}%</small></strong></div><div class="usage-track"><i style="width:${(n.input+n.output)/Math.max(1,total)*100}%"></i></div><small>${nf(n.requests)} requests · ${nf(n.input)} in / ${nf(n.output)} out</small></div>`).join("") || '<p class="sub">No activity in this period.</p>'}</div></section></div>
         <section class="usage-section"><div class="usage-section-head"><div><h2>By model</h2></div></div><div class="usage-activities usage-models">${modelRows || '<p class="sub">No activity in this period.</p>'}</div></section>
-        </div>`;
-      $("refreshUsage").onclick = showUsage;
+        `;
       wireUsagePower(data.power);
+      if ($("pwSave")) $("pwSave").disabled = !!S.spendPaused;
       $("usage7").onclick = () => { usageRange=7; draw(); };
       $("usage30").onclick = () => { usageRange=30; draw(); };
     };
     draw();
-  } catch (e) { if (S.view === "usage") view.textContent = e.message; }
+  } catch (error) {
+    panel.textContent = error.message;
+  } finally {
+    panel.removeAttribute("aria-busy");
+  }
 }
 
 // =====================================================================
@@ -2829,7 +2974,7 @@ function generalPreferenceEffects(key) {
   if (["display_name", "suggestions_enabled", "time_format", "timezone"].includes(key)) {
     if (S.view === "chat" && !S.controller) renderChat();
     else if (S.view === "tasks") { refreshTaskList(); refreshReminders(); }
-    else if (S.view === "usage") showUsage();
+    else if (S.view === "usage") location.hash === "#usage/limits" ? showUsageLimits() : showUsage();
     else if (S.view === "task") showTask(S.taskId);
   }
 }
@@ -3462,6 +3607,8 @@ function approvalHealth(list) {
 }
 
 async function health() {
+  const spend = await api("/api/usage/spend-limits").catch(() => null);
+  updateSpendBanner(spend);
   loadConnStatus();
   let h;
   try { h = await api("/api/health"); } catch { S.health.model = "offline"; updateStatus(); return; }
@@ -3945,6 +4092,7 @@ function renderCodeComposer(rebuild = false) {
       btn.disabled = false;
     };
     $("csSend").onclick = async () => {
+      if (S.spendPaused) return;
       const written = input.value, prompt = written.trim(), images = [...c.pics.list], working = busyNow();
       if (c.sending || c.pics.reading || (!prompt && !images.length)) return;
       c.sending = true; renderCodeComposer();
@@ -3962,8 +4110,9 @@ function renderCodeComposer(rebuild = false) {
   const written = !!$("csInput").value.trim() || c.pics.list.length > 0;
   $("csStop").hidden = !busy;
   $("csSend").hidden = busy && !written && !c.pics.reading;
-  $("csSend").disabled = !written || c.pics.reading || !!c.sending;
-  $("csInput").placeholder = busy ? "Message the agent while it works" : "Reply, or give the agent a follow-up task";
+  $("csSend").disabled = S.spendPaused || !written || c.pics.reading || !!c.sending;
+  $("csInput").readOnly = !!S.spendPaused;
+  $("csInput").placeholder = S.spendPaused ? "Sending is paused. Review your limit in Usage." : busy ? "Message the agent while it works" : "Reply, or give the agent a follow-up task";
   const d = s.device;
   $("csHint").textContent = !d ? "This session's device was removed" : !d.online ? `${d.name} is offline` : busy ? (s.status === "waiting" ? (waitingQuestion() ? "Waiting for your answer" : "Waiting for your approval") : "Working…") : "";
 }

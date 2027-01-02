@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from . import agent, approvals, audit, backups, browser, auth, clock, coder, db, devices, imagegen, limits, memory, monitoring, pool, power, share, sysstats, tasks, titles, previews, notifications, reminders, providers, twofactor
+from . import agent, approvals, audit, backups, browser, auth, clock, coder, db, devices, imagegen, limits, memory, monitoring, pool, power, share, sysstats, tasks, titles, previews, notifications, reminders, providers, twofactor, usage
 from .auth import admin_user, confirmed_admin, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
@@ -755,6 +755,26 @@ def suggestions(u=Depends(current_user)):
         return {"items": [], "generated": None}
     row = db.one("SELECT data,generated FROM recommendations WHERE user_id=?", u["id"])
     return {"items": row["data"] if row else [], "generated": row["generated"] if row else None}
+
+
+class SpendLimitsIn(BaseModel):
+    notice: float | None = Field(default=None, ge=0.01, le=1_000_000)
+    system: float | None = Field(default=None, ge=0.01, le=1_000_000)
+    access: float | None = Field(default=None, ge=0.01, le=1_000_000)
+    remote_input: float | None = Field(default=None, ge=0, le=1_000_000)
+    remote_output: float | None = Field(default=None, ge=0, le=1_000_000)
+
+
+@app.get("/api/usage/spend-limits")
+def get_spend_limits(u=Depends(current_user)):
+    return usage.spend_status(u["id"], display=True)
+
+
+@app.put("/api/usage/spend-limits")
+def put_spend_limits(data: SpendLimitsIn, u=Depends(current_user)):
+    db.run("INSERT INTO spend_limits(user_id,data) VALUES(?,?) "
+           "ON CONFLICT(user_id) DO UPDATE SET data=excluded.data", u["id"], data.model_dump())
+    return usage.spend_status(u["id"], display=True)
 
 
 @app.get("/api/usage")

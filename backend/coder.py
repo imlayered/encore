@@ -777,6 +777,7 @@ async def _loop(run: Run, idx: int, system: str, connection: dict | None):
         use_backup(None)
     async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
         while True:
+            usage.check_model_access(s["user_id"], "code")
             if _deliver(run):
                 repeats.clear()
                 tool_budget = calls_used + limits.get()["coding"]
@@ -1291,6 +1292,7 @@ async def _delegate(run: Run, idx: int, p: int, step: dict, args: dict, finish) 
         async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=10)) as client:
             shrink, retries, cutoffs = 1, 0, 0
             while True:
+                usage.check_model_access(s["user_id"], "code")
                 limit = await providers.loaded_context(client, connection) if connection else None
                 _trim(history, _budget(limit, shrink, system, tools, model_name))
                 body = {"messages": agent.with_clock([{"role": "system", "content": system}] + history, clock.for_user(s["user_id"]), sent), "stream": True,

@@ -13,7 +13,7 @@
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="icon" id="favicon" href="/icons/favicon.svg" type="image/svg+xml">
 <link rel="alternate icon" href="/icons/icon-192.png" type="image/png">
-<link rel="stylesheet" href="/style.css?v=live-2">
+<link rel="stylesheet" href="/style.css?v=live-8">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute">
@@ -146,6 +146,10 @@
       <button class="icon-btn" id="newChat2" title="New chat (Ctrl+Shift+O)"><svg class="i"><use href="#i-new"/></svg></button>
     <div class="incognito-options" id="incognitoOptions" hidden><button class="incognito-personalization" id="incognitoPersonalization" role="switch" aria-checked="false" aria-label="Include saved personalization in incognito" title="Include memories, display name and custom instructions"><svg class="i"><use href="#i-user"/></svg><span>Personalization</span><span id="incognitoPersonalizationValue">Off</span></button></div>
     </header>
+    <div id="spendBanner" class="model-banner spend-banner" hidden>
+      <span id="spendBannerText" role="status"></span>
+      <button class="pill" id="spendBannerUsage">Usage</button>
+    </div>
     <div id="modelBanner" class="model-banner" hidden><span>Choose a model to keep chatting</span><button class="pill" id="bannerLoad">Load model</button></div>
     <div id="scroll"><div class="wrapw" id="view"></div></div>
     <div class="composer-wrap" id="composerWrap">
@@ -251,6 +255,6 @@
 </dialog>
 <div id="imageDropZone" class="image-drop-zone" hidden><div><svg class="i"><use href="#i-plus"/></svg><strong>Drop images to attach</strong><span>PNG, JPEG, WebP or GIF · Up to 4 images, 5 MB each</span></div></div>
 <div id="toasts"></div>
-<script src="/app.js?v=live-2"></script>
+<script src="/app.js?v=live-8"></script>
 </body>
 </html>

@@ -4,7 +4,7 @@ import json
 import time
 from datetime import datetime, timedelta
 
-from . import agent, approvals, clock, db, limits, memory, notifications, providers, runs
+from . import agent, approvals, clock, db, limits, memory, notifications, providers, runs, usage
 from .model_manager import manager as model_manager
 
 live: dict[int, dict] = {}          # task id -> in-progress message
@@ -62,6 +62,9 @@ def cancel_task(tid: int):
 async def _run(tid: int):
     t = db.one("SELECT * FROM tasks WHERE id=?", tid)
     if not t or t["status"] != "queued":
+        return
+    if usage.spend_status(t["user_id"])["access"]:
+        db.update("tasks", tid, status="cancelled", finished=time.time(), error=usage.ACCESS_LIMIT)
         return
     opts = {"web": True, "think": False, "mcp": True, "remember": False, "notify": "always", **t["options"]}
     settings = user_settings(t["user_id"])
@@ -199,7 +202,9 @@ async def scheduler():
         try:
             now = time.time()
             for t in db.all("SELECT * FROM tasks WHERE kind IS NOT NULL AND enabled=1 AND next_run IS NOT NULL AND next_run <= ?", now):
-                tid = create_task(t["user_id"], t["prompt"], t["title"], t["options"], parent_id=t["id"])
+                if usage.spend_status(t["user_id"])["access"]:
+                    continue
+                create_task(t["user_id"], t["prompt"], t["title"], t["options"], parent_id=t["id"])
                 nxt = next_run(t["kind"], t["spec"], now, clock.zone(user_settings(t["user_id"])))
                 db.update("tasks", t["id"], last_run=now, next_run=nxt, enabled=1 if nxt else 0)
         except Exception as e:  # noqa: BLE001

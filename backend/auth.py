@@ -8,7 +8,7 @@ from collections import defaultdict, deque
 
 from fastapi import HTTPException, Request
 
-from . import db
+from . import db, usage
 
 COOKIE = "qsession"
 SESSION_DAYS = 30
@@ -95,10 +95,27 @@ def end_other_sessions(user_id: int, current: str | None):
     db.run("DELETE FROM sessions WHERE user_id=? AND token<>?", user_id, current or "")
 
 
+# Keep recovery, viewing progress, and stopping existing work available during a spend pause.
+SPEND_PAUSE_ACTIONS = {
+    ("PUT", "/api/usage/spend-limits"),
+    ("POST", "/api/chats/{cid}/stop"),
+    ("POST", "/api/tasks/{tid}/seen"),
+    ("POST", "/api/tasks/{tid}/cancel"),
+    ("POST", "/api/code/sessions/{sid}/stop"),
+    ("POST", "/api/browser/close"),
+    ("POST", "/api/share/leases/{rid}/end"),
+}
+
+
 def current_user(request: Request):
     u = user_from_request(request)
     if not u:
         raise HTTPException(401, "Not logged in")
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        route = request.scope.get("route")
+        action = (request.method, getattr(route, "path", request.url.path))
+        if action not in SPEND_PAUSE_ACTIONS and usage.spend_status(u["id"])["access"]:
+            raise HTTPException(403, usage.ACCESS_LIMIT)
     return u
 
 

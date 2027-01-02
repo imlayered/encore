@@ -106,12 +106,13 @@ async def tick(now=None, remote_only=False):
         uid = chat["user_id"]
         if uid not in system_tasks:
             system_tasks[uid] = tasks.user_settings(uid).get("system_tasks", True)
-        if not system_tasks[uid]:
-            # System tasks are off: name the chat after its first message, once, and never ask a model.
+        spend = usage.spend_status(uid)
+        if not system_tasks[uid] or spend["system"] or spend["access"]:
+            # A paused system model still allows a title based on the first message.
             if not chat["title_initial"] and chat["id"] not in active and (title := plain_title(chat["messages"])):
                 db.run("UPDATE chats SET title=?, title_initial=1 WHERE id=? AND title_manual=0 AND title_initial=0", title, chat["id"])
             continue
-        if remote_only and chat.get("connection_id") is None and not providers.system_model_set(chat["user_id"]):continue
+        if remote_only and chat.get("connection_id") is None and not providers.system_model_set(uid):continue
         phase = title_phase(chat, now)
         if not phase or _retry_after.get(chat["id"], 0) > now:
             continue
