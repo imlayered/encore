@@ -4,7 +4,7 @@ import json
 import time
 from datetime import datetime, timedelta
 
-from . import agent, clock, db, limits, memory, notifications, providers
+from . import agent, approvals, clock, db, limits, memory, notifications, providers, runs
 from .model_manager import manager as model_manager
 
 live: dict[int, dict] = {}          # task id -> in-progress message
@@ -18,9 +18,10 @@ def user_settings(user_id: int) -> dict:
     onboarded = bool(row) or bool(db.one("SELECT 1 FROM chats WHERE user_id=? LIMIT 1", user_id))
     return {"onboarded": onboarded, "default_connection_id": None, "default_model": "",
             "system_connection_id": None, "system_model": "",
+            "backup_connection_id": None, "backup_model": "",
             "helper_connection_id": None, "helper_model": "",   # coding agents' helpers; None = the session's model
             "custom": "", "temp": 0.7, "memory": True, "auto_memory": True, "display_name": "", "default_reasoning": "off",
-            "default_web": True, "default_apps": True, "auto_scroll": True, "suggestions_enabled": True, "show_metrics": True,
+            "default_web": True, "default_apps": True, "auto_scroll": True, "auto_preview": True, "suggestions_enabled": True, "show_metrics": True,
             "system_tasks": True,   # chat titles and suggestions written by the System model
             "time_format": "system", "timezone": None, "comfyui_url": "", "image_workflow": None, "image_workflow_name": "",   # IANA name; "" = the server's zone; None = not chosen yet (the app sets the device's)
             **(row["data"] if row else {})}
@@ -62,8 +63,10 @@ async def _run(tid: int):
     t = db.one("SELECT * FROM tasks WHERE id=?", tid)
     if not t or t["status"] != "queued":
         return
-    opts = {"web": True, "think": False, "mcp": True, **t["options"]}
+    opts = {"web": True, "think": False, "mcp": True, "remember": False, "notify": "always", **t["options"]}
     settings = user_settings(t["user_id"])
+    prompt, judged = runs.prepare(t, opts, settings)
+    never = bool(t.get("parent_id")) and opts["notify"] == "never"
     db.update("tasks", tid, status="running", started=time.time())
     tool_budget = limits.get()["task"]
     history = [
@@ -71,7 +74,7 @@ async def _run(tid: int):
                                                            task_mode=True, budget=tool_budget,
                                                            memories=memories_for(t["user_id"], settings),
                                                            use_browser=agent.browser_offered(opts["web"], t["user_id"], "task"))},
-        {"role": "user", "content": t["prompt"]},
+        {"role": "user", "content": prompt},
     ]
     msg = live[tid] = {"role": "assistant", "content": "", "reasoning": "", "steps": []}
     last_save = 0.0
@@ -90,25 +93,41 @@ async def _run(tid: int):
             last_save = time.time()
             db.update("tasks", tid, steps=msg["steps"])
 
+    unanswered = False
+
+    async def approve(step, conn, tool):
+        nonlocal unanswered
+        if unanswered:
+            return {"approve": False, "expired": True}
+        decision = await approvals.request(t["user_id"], step, conn, tool, title=t["title"], path=f"/#task/{tid}",
+                                           notify=True, timeout=approvals.TASK_WAIT_SECONDS)
+        unanswered = unanswered or decision["expired"]
+        return decision
+
     try:
-        connection = providers.get(opts.get("connection_id"),t["user_id"],opts.get("model"))
+        connection = providers.get_or_default(opts.get("connection_id"),t["user_id"],opts.get("model"))
         if connection:
             history[0]["content"] = agent.system_prompt(settings,web=opts["web"],mcp_on=opts["mcp"],task_mode=True,budget=tool_budget,memories=memories_for(t["user_id"],settings),model_name=connection["model"],images=agent.image_tools(settings,t["user_id"]),use_browser=agent.browser_offered(opts["web"],t["user_id"],"task"))
         async with providers.model_lease(connection,scheduled=t.get("parent_id") is not None):
             final = await agent.run_agent(history, settings=settings, web=opts["web"], think=opts["think"],
                                           use_mcp=opts["mcp"], budget=tool_budget, on_event=on_event,
-                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True)
-        db.update("tasks", tid, status="done", finished=time.time(), result=final["content"],
-                  reasoning=final.get("reasoning") or None, steps=final["steps"], stats=final.get("stats"), seen=0)
+                                          user_id=t["user_id"], use_memory=settings.get("memory", True), usage_kind="task", reasoning_level=opts.get("reasoning_level"), connection=connection, affinity=f"task:{tid}", helpers=True, approve=approve, backup=providers.backup_connection(t["user_id"], connection), must_finish=True)
+        result, news, summary = runs.verdict(final["content"]) if judged else (final["content"], None, "")
+        quiet = news is False and not unanswered
+        db.update("tasks", tid, status="done", finished=time.time(), result=result or summary,
+                  reasoning=final.get("reasoning") or None, steps=final["steps"], stats=final.get("stats"),
+                  seen=int(quiet or never), quiet=int(quiet), summary=summary or None)
     except asyncio.CancelledError:
         db.update("tasks", tid, status="cancelled", finished=time.time(), result=msg["content"] or None,
                   steps=msg["steps"])
     except Exception as e:  # noqa: BLE001
         db.update("tasks", tid, status="error", finished=time.time(), error=str(e)[:1000],
-                  result=msg["content"] or None, steps=msg["steps"], seen=0)
-        await notifications.task_finished(t, settings, failed=True, result=str(e))
+                  result=msg["content"] or None, steps=msg["steps"], seen=int(never))
+        if not never:
+            await notifications.task_finished(t, settings, failed=True, result=str(e))
     else:
-        await notifications.task_finished(t, settings, result=final["content"])
+        if not quiet and not never:
+            await notifications.task_finished(t, settings, result="\n\n".join(x for x in (summary, result) if x))
     finally:
         live.pop(tid, None)
 

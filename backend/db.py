@@ -80,6 +80,11 @@ CREATE TABLE IF NOT EXISTS code_sessions (
   created REAL NOT NULL, updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS code_sessions_user ON code_sessions(user_id, updated);
+CREATE TABLE IF NOT EXISTS code_previews (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES code_sessions(id) ON DELETE CASCADE,
+  path TEXT NOT NULL, code TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}', created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS code_previews_session ON code_previews(session_id, path, id);
 CREATE TABLE IF NOT EXISTS share_settings (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL DEFAULT '{}'
 );
@@ -107,7 +112,7 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 );
 """
 
-JSON_COLS = {"messages", "spec", "options", "steps", "args", "env", "headers", "data", "info", "history"}
+JSON_COLS = {"messages", "spec", "options", "steps", "args", "env", "headers", "data", "info", "history", "permissions"}
 
 
 def connect():
@@ -133,6 +138,12 @@ def init():
         }.items():
             if name not in columns:
                 c.execute(f"ALTER TABLE chats ADD COLUMN {name} {definition}")
+        # What the automatic memory check has read. Chats from before it existed count as read.
+        if "memory_checked" not in columns:
+            c.execute("ALTER TABLE chats ADD COLUMN memory_checked REAL NOT NULL DEFAULT 0")
+            c.execute("ALTER TABLE chats ADD COLUMN memory_seen INTEGER NOT NULL DEFAULT 0")
+            c.execute("UPDATE chats SET memory_checked=updated, memory_seen="
+                      "CASE WHEN json_valid(messages) THEN json_array_length(messages) ELSE 0 END")
         columns = {row[1] for row in c.execute("PRAGMA table_info(model_connections)")}
         for name, definition in {
             "keep_loaded": "INTEGER NOT NULL DEFAULT 0",
@@ -148,6 +159,12 @@ def init():
         if not c.execute("SELECT 1 FROM server_settings WHERE key='migrated_auto_reasoning'").fetchone():
             c.execute("UPDATE model_connections SET reasoning_mode='auto' WHERE reasoning_mode='none' AND kind<>'anthropic'")
             c.execute("INSERT INTO server_settings(key,data) VALUES('migrated_auto_reasoning','true')")
+        session_columns = {row[1] for row in c.execute("PRAGMA table_info(sessions)")}
+        for name, definition in {"agent": "TEXT NOT NULL DEFAULT ''", "ip": "TEXT NOT NULL DEFAULT ''", "last_seen": "REAL"}.items():
+            if name not in session_columns:
+                c.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
+        if "permissions" not in {row[1] for row in c.execute("PRAGMA table_info(mcp_servers)")}:
+            c.execute("ALTER TABLE mcp_servers ADD COLUMN permissions TEXT NOT NULL DEFAULT '{}'")
         usage_columns = {row[1] for row in c.execute("PRAGMA table_info(usage_events)")}
         for name, definition in {"model": "TEXT",
                                  "cached_tokens": "INTEGER",   # prompt tokens the server had cached
@@ -162,6 +179,7 @@ def init():
         for name, definition in {
             "kind": "TEXT", "spec": "TEXT", "enabled": "INTEGER", "next_run": "REAL", "last_run": "REAL",
             "parent_id": "INTEGER REFERENCES tasks(id) ON DELETE SET NULL",
+            "quiet": "INTEGER NOT NULL DEFAULT 0", "summary": "TEXT",
         }.items():
             if name not in task_columns:
                 c.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")

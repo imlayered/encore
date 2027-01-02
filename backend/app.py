@@ -5,8 +5,9 @@ import json
 import os
 import secrets
 import shlex
+import sqlite3
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Literal
 
 import httpx
@@ -14,9 +15,10 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
-from . import agent, audit, browser, auth, clock, coder, db, devices, imagegen, limits, memory, pool, power, share, sysstats, tasks, titles, notifications, reminders, providers
-from .auth import admin_user, current_user
+from . import agent, approvals, audit, backups, browser, auth, clock, coder, db, devices, imagegen, limits, memory, monitoring, pool, power, share, sysstats, tasks, titles, previews, notifications, reminders, providers, twofactor
+from .auth import admin_user, confirmed_admin, current_user
 from .model_manager import manager as model_manager
 from .mcp_manager import manager as mcp
 
@@ -26,12 +28,13 @@ STARTED_AT = time.monotonic()
 
 @asynccontextmanager
 async def lifespan(app):
+    backups.apply_pending()
     db.init()
     coder.init()
     titles.clean_existing_titles()
     await model_manager.start()
     bg = [asyncio.create_task(tasks.worker()), asyncio.create_task(tasks.scheduler()), asyncio.create_task(titles.worker()), asyncio.create_task(reminders.worker()),
-          asyncio.create_task(browser.reaper())]
+          asyncio.create_task(browser.reaper()), asyncio.create_task(backups.worker())]
     asyncio.create_task(mcp.start_all())
     asyncio.create_task(browser.probe())
     yield
@@ -67,25 +70,34 @@ def auth_status(request: Request):
 
 
 @app.post("/api/auth/setup")
-def setup(c: Creds, response: Response):
+def setup(c: Creds, request: Request, response: Response):
     if db.one("SELECT COUNT(*) n FROM users")["n"]:
         raise HTTPException(400, "Already set up")
     auth.validate_new(c.username, c.password)
     uid = db.run("INSERT INTO users(username,pw_hash,is_admin,created) VALUES(?,?,1,?)",
                  c.username, auth.hash_password(c.password), time.time())
-    auth.set_cookie(response, auth.create_session(uid))
+    auth.set_cookie(response, auth.create_session(uid, request))
     return {"ok": True}
 
 
+class LoginIn(Creds):
+    code: str = Field(default="", max_length=60)
+
+
 @app.post("/api/auth/login")
-def login(c: Creds, request: Request, response: Response):
+def login(c: LoginIn, request: Request, response: Response):
     ip = request.client.host if request.client else "?"
     auth.check_rate(ip)
     u = db.one("SELECT * FROM users WHERE username=?", c.username)
     if not u or not auth.verify_password(c.password, u["pw_hash"]):
         auth.record_fail(ip)
         raise HTTPException(401, "Wrong username or password")
-    auth.set_cookie(response, auth.create_session(u["id"]))
+    if twofactor.is_on(u["id"]):
+        if not c.code.strip():
+            return {"ok": False, "needs_code": True}
+        if _check_code(u, c.code, ip) == "recovery":
+            audit.log(u["id"], "Recovery code used", f"from {ip}")
+    auth.set_cookie(response, auth.create_session(u["id"], request))
     audit.log(u["id"], "Signed in", f"from {ip}")
     return {"ok": True}
 
@@ -95,6 +107,72 @@ def logout(request: Request, response: Response):
     if tok := request.cookies.get(auth.COOKIE):
         db.run("DELETE FROM sessions WHERE token=?", tok)
     response.delete_cookie(auth.COOKIE, path="/")
+    return {"ok": True}
+
+
+def _check_code(u, code: str, ip: str | None = None) -> str:
+    key = f"code:{u['id']}"
+    auth.check_rate(key)
+    used = twofactor.check(u["id"], code)
+    if not used:
+        auth.record_fail(key)
+        if ip:
+            auth.record_fail(ip)
+        raise HTTPException(401 if ip else 400, twofactor.WRONG)
+    return used
+
+
+class PasswordIn(BaseModel):
+    password: str
+
+
+class CodeIn(BaseModel):
+    code: str = Field(max_length=60)
+
+
+class PasswordAndCode(PasswordIn):
+    code: str = Field(max_length=60)
+
+
+@app.get("/api/auth/2fa")
+def two_factor_status(u=Depends(current_user)):
+    return twofactor.status(u["id"])
+
+
+@app.post("/api/auth/2fa/start")
+def two_factor_start(p: PasswordIn, u=Depends(current_user)):
+    auth.check_password(u, p.password)
+    try:
+        return twofactor.begin(u["id"], u["username"])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/auth/2fa/enable")
+def two_factor_enable(c: CodeIn, request: Request, u=Depends(current_user)):
+    try:
+        codes = twofactor.finish(u["id"], c.code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    auth.end_other_sessions(u["id"], request.cookies.get(auth.COOKIE))
+    audit.log(u["id"], "Two-factor turned on")
+    return {"codes": codes}
+
+
+@app.post("/api/auth/2fa/codes")
+def two_factor_codes(p: PasswordAndCode, u=Depends(current_user)):
+    auth.check_password(u, p.password)
+    _check_code(u, p.code)
+    audit.log(u["id"], "New recovery codes")
+    return {"codes": twofactor.new_codes(u["id"])}
+
+
+@app.post("/api/auth/2fa/disable")
+def two_factor_disable(p: PasswordAndCode, u=Depends(current_user)):
+    auth.check_password(u, p.password)
+    _check_code(u, p.code)
+    twofactor.turn_off(u["id"])
+    audit.log(u["id"], "Two-factor turned off")
     return {"ok": True}
 
 
@@ -110,8 +188,28 @@ def change_password(p: PwChange, request: Request, u=Depends(current_user)):
         raise HTTPException(400, "Current password is wrong")
     auth.validate_new(u["username"], p.new)
     db.update("users", u["id"], pw_hash=auth.hash_password(p.new))
-    db.run("DELETE FROM sessions WHERE user_id=? AND token<>?", u["id"], request.cookies.get(auth.COOKIE))
+    auth.end_other_sessions(u["id"], request.cookies.get(auth.COOKIE))
     audit.log(u["id"], "Password changed", "")
+    return {"ok": True}
+
+
+@app.get("/api/auth/sessions")
+def list_sessions(request: Request, u=Depends(current_user)):
+    return auth.list_sessions(u["id"], request.cookies.get(auth.COOKIE))
+
+
+@app.delete("/api/auth/sessions")
+def end_other_sessions(request: Request, u=Depends(current_user)):
+    auth.end_other_sessions(u["id"], request.cookies.get(auth.COOKIE))
+    audit.log(u["id"], "Logged out other devices")
+    return {"ok": True}
+
+
+@app.delete("/api/auth/sessions/{sid}")
+def end_session(sid: str, u=Depends(current_user)):
+    if not auth.end_session(u["id"], sid):
+        raise HTTPException(404, "That device is already logged out.")
+    audit.log(u["id"], "Logged out a device")
     return {"ok": True}
 
 
@@ -127,7 +225,8 @@ class NewUser(Creds):
 
 @app.get("/api/users")
 def list_users(_=Depends(admin_user)):
-    return db.all("SELECT id, username, is_admin, created FROM users ORDER BY id")
+    return db.all("SELECT id, username, is_admin, created, "
+                  "EXISTS(SELECT 1 FROM two_factor t WHERE t.user_id=users.id AND t.enabled=1) AS two_factor FROM users ORDER BY id")
 
 
 @app.post("/api/users")
@@ -145,6 +244,81 @@ def delete_user(uid: int, u=Depends(admin_user)):
     if uid == u["id"]:
         raise HTTPException(400, "You can't delete yourself")
     db.run("DELETE FROM users WHERE id=?", uid)
+    return {"ok": True}
+
+
+@app.delete("/api/users/{uid}/2fa")
+def reset_two_factor(uid: int, u=Depends(admin_user)):
+    if uid == u["id"]:
+        raise HTTPException(400, "Turn off your own two-factor login with a code.")
+    target = db.one("SELECT username FROM users WHERE id=?", uid)
+    if not target:
+        raise HTTPException(404, "User not found")
+    twofactor.turn_off(uid)
+    audit.log(uid, "Two-factor turned off", f"by {u['username']}")
+    audit.log(u["id"], "Two-factor turned off", f"for {target['username']}")
+    return {"ok": True}
+
+
+@app.get("/api/backups")
+def list_backups(request: Request, _=Depends(admin_user)):
+    return {**backups.status(), "confirmed": auth.is_confirmed(request)}
+
+
+@app.post("/api/backups/confirm")
+def confirm_backups(p: PasswordIn, request: Request, u=Depends(admin_user)):
+    auth.check_password(u, p.password)
+    auth.confirm_session(request)
+    return {"ok": True}
+
+
+@app.post("/api/backups/download")
+def prepare_backup(u=Depends(confirmed_admin)):
+    try:
+        backups.prepare_download(u["id"])
+    except (OSError, sqlite3.Error) as exc:
+        raise HTTPException(500, f"Couldn't make the backup: {exc}") from exc
+    return {"ok": True}
+
+
+@app.get("/api/backups/download")
+def download_backup(u=Depends(confirmed_admin)):
+    path = backups.download_path(u["id"])
+    if not path:
+        raise HTTPException(404, "Prepare the backup again.")
+    audit.log(u["id"], "Backup downloaded")
+    return FileResponse(path, media_type="application/zip", filename=f"encore-backup-{time.strftime('%Y-%m-%d')}.zip",
+                        background=BackgroundTask(path.unlink, missing_ok=True))
+
+
+@app.post("/api/backups/upload")
+async def upload_backup(request: Request, u=Depends(confirmed_admin)):
+    try:
+        await backups.receive(request.stream())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(500, f"Couldn't read the backup: {exc}") from exc
+    audit.log(u["id"], "Restore prepared", "from an uploaded file")
+    return {"ok": True}
+
+
+@app.post("/api/backups/{name}/restore")
+def restore_backup(name: str, u=Depends(confirmed_admin)):
+    try:
+        backups.stage_kept(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(500, f"Couldn't read the backup: {exc}") from exc
+    audit.log(u["id"], "Restore prepared", name)
+    return {"ok": True}
+
+
+@app.delete("/api/backups/restore")
+def cancel_restore(u=Depends(admin_user)):
+    backups.cancel_restore()
+    audit.log(u["id"], "Restore cancelled")
     return {"ok": True}
 
 
@@ -171,7 +345,7 @@ def put_settings(data: dict, u=Depends(current_user)):
         raise HTTPException(400, "Unknown time zone")
     clean.update(display_name=str(data.get("display_name") or "").strip()[:64],
                  default_reasoning=reasoning, time_format=time_format, timezone=timezone)
-    for key in ("default_web", "default_apps", "auto_scroll", "suggestions_enabled", "show_metrics", "system_tasks"):
+    for key in ("default_web", "default_apps", "auto_scroll", "auto_preview", "suggestions_enabled", "show_metrics", "system_tasks"):
         if not isinstance(data.get(key), bool):
             raise HTTPException(400, f"{key} must be true or false")
         clean[key] = data[key]
@@ -194,6 +368,8 @@ def put_settings(data: dict, u=Depends(current_user)):
     clean.update(system_connection_id=system["default_connection_id"], system_model=system["default_model"])
     helper = _default_model_fields({"default_connection_id": data.get("helper_connection_id"), "default_model": data.get("helper_model")}, u["id"])
     clean.update(helper_connection_id=helper["default_connection_id"], helper_model=helper["default_model"])
+    backup = _default_model_fields({"default_connection_id": data.get("backup_connection_id"), "default_model": data.get("backup_model")}, u["id"])
+    clean.update(backup_connection_id=backup["default_connection_id"] if backup["default_model"] else None, backup_model=backup["default_model"])
     db.run("INSERT INTO user_settings(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
            u["id"], clean)
     if (timezone or "") != (previous.get("timezone") or ""):
@@ -428,7 +604,7 @@ def get_image(name: str, u=Depends(current_user)):
     path = imagegen.path_for(u["id"], name)
     if not path:
         raise HTTPException(404, "Image not found")
-    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=31536000, immutable"})
+    return FileResponse(path, media_type=imagegen.media_type(name), headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 # ======================================================================= memory
@@ -533,7 +709,13 @@ async def health(u=Depends(current_user)):
     running = db.one("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND status IN ('queued','running')", u["id"])["n"]
     mcp_tools = sum(len(c.tools) for c in mcp.conns.values() if c.status == "connected")
     return {"model_control": model_manager.snapshot(), "model": model, "unseen_tasks": unseen, "active_tasks": running, "mcp_tools": mcp_tools,
-            "busy": busy or bool(coder.runs), "code": coder.counts(u["id"]), "share_pending": share.pending_count(u["id"])}
+            "busy": busy or bool(coder.runs), "code": coder.counts(u["id"]), "share_pending": share.pending_count(u["id"]),
+            "approvals": approvals.list_for(u["id"])}
+
+
+@app.get("/api/monitoring")
+def monitoring_stats(_=Depends(monitoring.require_token)):
+    return monitoring.snapshot()
 
 
 @app.get("/api/about")
@@ -809,9 +991,6 @@ async def chat(s: Send, u=Depends(current_user)):
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
     if connection is None and not model_manager.desired_loaded:
         raise HTTPException(400, "Choose a model to chat with.")
-    import base64
-    import binascii
-    import re
     if s.incognito and s.chat_id:
         raise HTTPException(400, "Incognito chats cannot reference saved chats")
     if s.chat_id and s.chat_id in live_replies:
@@ -825,14 +1004,10 @@ async def chat(s: Send, u=Depends(current_user)):
         if sum(len(m["content"]) for m in private_messages) > 100000 or sum(len(image) for m in private_messages for image in m["images"]) > 56000000:
             raise HTTPException(400, "This incognito conversation is too large. Start a new chat.")
     for image in s.images + [image for message in private_messages for image in message["images"]]:
-        if len(image) > 7_000_000 or not re.fullmatch(r"data:image/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+", image):
-            raise HTTPException(400, "Invalid image attachment")
         try:
-            raw = base64.b64decode(image.split(",", 1)[1], validate=True)
-        except (ValueError, binascii.Error):
-            raise HTTPException(400, "Invalid image attachment")
-        if len(raw) > 5 * 1024 * 1024:
-            raise HTTPException(400, "Each image must be 5 MB or smaller")
+            imagegen.read_upload(image)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     documents = _prepare_documents([d.model_dump() for d in s.documents])
     for message in private_messages:
         if message.get("documents"):
@@ -894,6 +1069,9 @@ async def chat(s: Send, u=Depends(current_user)):
             await queue.put({"t": "loading", "model": payload})
         elif kind == "loaded":
             await queue.put({"t": "loaded"})
+        elif kind == "model":
+            partial["model"] = payload
+            await queue.put({"t": "model", "v": payload})
         elif kind == "context":
             partial["context"] = payload
             await queue.put({"t": "context", "v": payload})
@@ -910,6 +1088,9 @@ async def chat(s: Send, u=Depends(current_user)):
         finally:
             chat_questions.pop(step["id"], None)
 
+    async def approve(step, conn, tool):
+        return await approvals.request(u["id"], step, conn, tool, title=c["title"], path=f"/#c/{c['id']}", notify=not live.subs)
+
     async def work():
         try:
             async with providers.model_lease(connection):
@@ -918,7 +1099,8 @@ async def chat(s: Send, u=Depends(current_user)):
                                               user_id=None if s.incognito else u["id"], use_memory=not s.incognito and settings.get("memory", True),
                                               usage_kind="incognito" if s.incognito else "chat", reasoning_level=s.reasoning_level, connection=connection,
                                               shown_notices={st.get("text") for m in messages for st in (m.get("steps") or []) if st.get("type") == "notice"},
-                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images, ask=ask)
+                                              affinity=f"chat:{c['id']}" if c["id"] else None, helpers=True, images=images, ask=ask, approve=approve,
+                                              backup=None if s.incognito else providers.backup_connection(u["id"], connection))
             await queue.put({"t": "done", "message": final})
         except asyncio.CancelledError:
             raise
@@ -1171,6 +1353,35 @@ async def incognito_chat(s: Send, u=Depends(current_user)):
     return await chat(s, u)
 
 
+class ApprovalDecision(BaseModel):
+    approve: bool
+    always: bool = False
+    note: str = Field(default="", max_length=2000)
+
+
+@app.post("/api/approvals/{aid}/decide")
+async def decide_approval(aid: str, d: ApprovalDecision, u=Depends(current_user)):
+    entry = approvals.find(u["id"], aid)
+    if not entry:
+        raise HTTPException(409, "That action is no longer waiting for approval")
+    if d.approve and d.always:
+        if not u["is_admin"]:
+            raise HTTPException(403, "Only admins can always allow a tool")
+        mcp.set_permission(entry.server_id, entry.tool, "allow")
+        audit.log(u["id"], "App tool always allowed", f"{entry.server}: {entry.tool}")
+    approvals.settle(entry, d.approve, d.note)
+    return {"ok": True}
+
+
+@app.post("/api/approvals/{aid}/answer")
+async def answer_approval(aid: str, token: str, approve: bool):
+    entry = approvals.find_with_token(aid, token)
+    if not entry:
+        raise HTTPException(404, "That action is no longer waiting for approval")
+    approvals.settle(entry, approve)
+    return {"ok": True}
+
+
 # ======================================================================= tasks
 class NewTask(BaseModel):
     connection_id: int | None = Field(default=None, gt=0)
@@ -1184,6 +1395,14 @@ class NewTask(BaseModel):
     kind: str | None = None      # None = one-off run; set = a recurring task (a schedule)
     spec: dict = {}              # schedule spec, required when kind is set
     enabled: bool = True
+    remember: bool = False
+    notify: Literal["always", "changes", "never"] = "always"
+
+
+def _task_options(t: NewTask, connection) -> dict:
+    opts = {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp,
+            "connection_id": t.connection_id, "model": connection["model"] if connection else None}
+    return {**opts, "remember": t.remember, "notify": t.notify} if t.kind else opts
 
 
 def _task(tid: int, u):
@@ -1197,7 +1416,9 @@ def _task(tid: int, u):
 def list_tasks(u=Depends(current_user)):
     rows = db.all("SELECT * FROM tasks WHERE user_id=? AND kind IS NOT NULL ORDER BY id DESC", u["id"])
     rows += db.all("SELECT * FROM tasks WHERE user_id=? AND kind IS NULL ORDER BY id DESC LIMIT 300", u["id"])
+    waiting = {a["path"] for a in approvals.list_for(u["id"])}
     for r in rows:
+        r["waiting"] = f"/#task/{r['id']}" in waiting
         if r["id"] in tasks.live:
             r["progress"] = len(tasks.live[r["id"]]["steps"])
     return rows
@@ -1207,8 +1428,7 @@ def list_tasks(u=Depends(current_user)):
 def new_task(t: NewTask, u=Depends(current_user)):
     try:connection = providers.get(t.connection_id,u["id"],t.model)
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
-    opts = {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp,
-            "connection_id": t.connection_id, "model": connection["model"] if connection else None}
+    opts = _task_options(t, connection)
     if t.kind:
         tz = clock.zone(tasks.user_settings(u["id"]))
         try:tasks.validate_schedule(t.kind, t.spec, tz)
@@ -1278,13 +1498,15 @@ def task_edit(tid: int, t: NewTask, u=Depends(current_user)):
         raise HTTPException(400, "Only recurring tasks can be edited.")
     if not t.kind:
         raise HTTPException(400, "A recurring task needs a schedule.")
-    try:connection = providers.get(t.connection_id,u["id"],t.model)
+    # Pausing or renaming a task still works after its connection was removed; runs then use the default model.
+    removed = (t.connection_id is not None and t.connection_id == row["options"].get("connection_id")
+               and not providers.find(t.connection_id, u["id"]))
+    try:connection = {"model": t.model} if removed else providers.get(t.connection_id,u["id"],t.model)
     except ValueError as exc:raise HTTPException(400,str(exc)) from exc
     tz = clock.zone(tasks.user_settings(u["id"]))
     try:tasks.validate_schedule(t.kind, t.spec, tz)
     except (ValueError, KeyError, TypeError) as e:raise HTTPException(400, f"Invalid schedule: {e}")
-    opts = {"web": t.web, "think": t.think, "reasoning_level": t.reasoning_level, "mcp": t.mcp,
-            "connection_id": t.connection_id, "model": connection["model"] if connection else None}
+    opts = _task_options(t, connection)
     nxt = tasks.next_run(t.kind, t.spec, tz=tz) if t.enabled else None
     db.update("tasks", tid, title=(t.title or t.prompt).strip()[:80], prompt=t.prompt, options=opts,
               kind=t.kind, spec=t.spec, enabled=int(t.enabled), next_run=nxt)
@@ -1361,6 +1583,21 @@ async def edit_mcp(sid: int, m: McpIn, _=Depends(admin_user)):
     db.update("mcp_servers", sid, **_mcp_fields(m))
     await mcp.reload(sid)
     return _mcp_out(db.one("SELECT * FROM mcp_servers WHERE id=?", sid), True)
+
+
+class McpPermission(BaseModel):
+    tool: str = Field(min_length=1, max_length=200)
+    mode: Literal["auto", "allow", "ask", "block"]
+
+
+@app.put("/api/mcp/{sid}/permissions")
+async def set_mcp_permission(sid: int, p: McpPermission, u=Depends(admin_user)):
+    row = db.one("SELECT * FROM mcp_servers WHERE id=?", sid)
+    if not row:
+        raise HTTPException(404, "Not found")
+    mcp.set_permission(sid, p.tool, p.mode)
+    audit.log(u["id"], "App tool permission changed", f"{row['name']}: {p.tool} → {p.mode}")
+    return {"ok": True}
 
 
 @app.post("/api/mcp/{sid}/restart")
@@ -1638,12 +1875,14 @@ class CodeOptions(BaseModel):
 class NewCodeSession(CodeOptions):
     device_id: int
     cwd: str = Field(default="", max_length=4000)
-    prompt: str = Field(min_length=1, max_length=50000)
+    prompt: str = Field(default="", max_length=50000)
+    images: list[str] = Field(default_factory=list, max_length=4)
     mode: Literal["read_only", "ask", "edits", "auto"] = "edits"
 
 
 class CodeMessage(CodeOptions):
-    prompt: str = Field(min_length=1, max_length=50000)
+    prompt: str = Field(default="", max_length=50000)
+    images: list[str] = Field(default_factory=list, max_length=4)
 
 
 class CodePatch(BaseModel):
@@ -1667,6 +1906,22 @@ def _code_options(o: CodeOptions, user_id: int) -> dict:
         raise HTTPException(400, "Choose a model for the coding agent.")
     return {"connection_id": o.connection_id, "model": connection["model"] if connection else None,
             "reasoning_level": o.reasoning_level, "web": o.web, "mcp": o.mcp}
+
+
+@contextmanager
+def _code_message(data, user_id: int):
+    prompt = data.prompt.strip() or ("Look at the attached image." if data.images else "")
+    if not prompt:
+        raise HTTPException(400, "Write a message first")
+    try:
+        names = imagegen.save_uploads(user_id, data.images)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        yield prompt, names
+    except Exception:
+        imagegen.remove(user_id, names)
+        raise
 
 
 def _code_session(sid: str, u):
@@ -1696,8 +1951,9 @@ async def new_code_session(data: NewCodeSession, u=Depends(current_user)):
         if not res["ok"]:
             raise HTTPException(400, res["output"].removeprefix("Error: "))
         cwd = res["display"]["browse"]["path"]
-    s = coder.create(u["id"], device["id"], cwd, data.mode, options)
-    coder.start_turn(s, data.prompt)
+    with _code_message(data, u["id"]) as (prompt, images):
+        s = coder.create(u["id"], device["id"], cwd, data.mode, options)
+        coder.start_turn(s, prompt, images=images)
     return {"id": s["id"]}
 
 
@@ -1706,11 +1962,35 @@ def get_code_session(sid: str, u=Depends(current_user)):
     return coder.public(_code_session(sid, u))
 
 
+@app.get("/api/code/sessions/{sid}/preview")
+async def preview_code_file(sid: str, path: str, u=Depends(current_user)):
+    s = _code_session(sid, u)
+    if not s["device_id"]:
+        raise HTTPException(400, "This session's device was removed")
+    try:
+        return previews.remember(sid, await previews.build(s["device_id"], s["cwd"], path[:4000]))
+    except (devices.DeviceOffline, TimeoutError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/code/sessions/{sid}/preview/{version}")
+def saved_code_preview(sid: str, version: int, u=Depends(current_user)):
+    _code_session(sid, u)
+    page = previews.saved(sid, version)
+    if not page:
+        raise HTTPException(404, "That version is no longer saved")
+    return page
+
+
 @app.post("/api/code/sessions/{sid}/messages")
 async def code_message(sid: str, data: CodeMessage, u=Depends(current_user)):
     s = _code_session(sid, u)
     try:
-        coder.start_turn(s, data.prompt, _code_options(data, u["id"]))
+        with _code_message(data, u["id"]) as (prompt, images):
+            if not coder.steer(s, prompt, images):
+                coder.start_turn(s, prompt, _code_options(data, u["id"]), images)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     return {"ok": True}
@@ -1737,7 +2017,7 @@ async def stop_code_session(sid: str, u=Depends(current_user)):
 @app.post("/api/code/sessions/{sid}/decide")
 async def decide_code_step(sid: str, d: CodeDecision, u=Depends(current_user)):
     _code_session(sid, u)
-    if not coder.decide(sid, d.step, d.approve, d.always, d.note):
+    if not coder.decide(sid, d.step, d.approve, d.always, d.note, admin=bool(u["is_admin"])):
         raise HTTPException(409, "That step is no longer waiting for approval")
     return {"ok": True}
 
@@ -1757,8 +2037,9 @@ async def answer_code_question(sid: str, d: CodeAnswer, u=Depends(current_user))
 
 @app.delete("/api/code/sessions/{sid}")
 async def delete_code_session(sid: str, u=Depends(current_user)):
-    _code_session(sid, u)
+    s = _code_session(sid, u)
     coder.stop(sid)
+    imagegen.remove(u["id"], coder.image_names(s))
     db.run("DELETE FROM code_sessions WHERE id=? AND user_id=?", sid, u["id"])
     return {"ok": True}
 

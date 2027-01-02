@@ -8,6 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="encore">
+<meta http-equiv="Content-Security-Policy" content="frame-src 'none'">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="icon" id="favicon" href="/icons/favicon.svg" type="image/svg+xml">
@@ -69,7 +70,9 @@
     <input class="field" id="authUser" placeholder="Username" autocomplete="username" required>
     <input class="field" id="authPass" type="password" placeholder="Password" autocomplete="current-password" required>
     <input class="field" id="authPass2" type="password" placeholder="Confirm password" autocomplete="new-password" hidden>
+    <input class="field" id="authCode" placeholder="Code" aria-label="Two-factor or recovery code" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="60" hidden>
     <button class="btn" id="authBtn">Log in</button>
+    <button class="btn ghost" type="button" id="authBack" hidden>Back</button>
     <div class="err" id="authErr"></div>
     <footer class="project-credit"><a href="https://encore.auri.lol/" target="_blank" rel="noopener noreferrer"><span>Encore is open source.</span><span>Copyright 2026 auri &amp; contributors</span></a></footer>
   </form>
@@ -190,6 +193,22 @@
       <div class="bp-empty" id="bpEmpty"></div>
       <textarea id="bpKeys" class="bp-keys" aria-label="Keyboard input for the browser" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
     </div>
+  </aside>
+  <aside id="previewPane" aria-label="Preview" hidden>
+    <div class="bp-bar">
+      <span class="pv-title" id="pvTitle">Preview</span>
+      <span class="pv-versions" id="pvVersions" hidden>
+        <button class="icon-btn" id="pvOlder" title="Older version" aria-label="Older version"><svg class="i"><use href="#i-back"/></svg></button>
+        <span id="pvCount" role="status"></span>
+        <button class="icon-btn pv-newer" id="pvNewer" title="Newer version" aria-label="Newer version"><svg class="i"><use href="#i-back"/></svg></button>
+      </span>
+      <button class="icon-btn" id="pvSave" title="Download" aria-label="Download this page"><svg class="i"><use href="#i-down"/></svg></button>
+      <button class="icon-btn" id="pvReload" title="Restart" aria-label="Restart the preview"><svg class="i"><use href="#i-redo"/></svg></button>
+      <button class="icon-btn" id="pvHide" title="Close" aria-label="Close the preview"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="bp-busy" id="pvNet" hidden><span>This page uses files from the internet, which are blocked. Allowing them also lets the page send out anything written in it.</span><button class="btn ghost sm" id="pvAllow">Allow</button></div>
+    <div class="bp-busy" id="pvNote" role="status" hidden></div>
+    <div class="pv-view" id="pvView"></div>
   </aside>
   <button id="sidebarBackdrop" class="sidebar-backdrop" aria-label="Close navigation" tabindex="-1" hidden></button>
 </div>

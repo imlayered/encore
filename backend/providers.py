@@ -22,6 +22,46 @@ CONTEXT_IN_ERROR = re.compile(r"(?:available context size|context length(?: is| 
 KEEP_LOADED_SECONDS = 30 * 86400   # idle TTL before LM Studio unloads the model
 
 
+class ModelError(RuntimeError):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+LOAD_FAILED = re.compile(r"(fail\w*|unable|could ?n.t|cannot) to load|not (loaded|found)|no models? (are )?loaded|does not exist|crashed", re.I)
+DOWN_SECONDS = 60
+_down = {}
+
+
+def unavailable(exc) -> bool:
+    if isinstance(exc, httpx.TransportError):
+        return True
+    if not isinstance(exc, ModelError):
+        return False
+    return exc.status is None or exc.status >= 500 or exc.status in (401, 402, 403, 404, 408, 429) or bool(LOAD_FAILED.search(str(exc)))
+
+
+def _down_key(connection):
+    return (connection["base_url"], connection["model"]) if connection else None
+
+
+def mark_down(connection):
+    _down[_down_key(connection)] = time.monotonic() + DOWN_SECONDS
+
+
+def is_down(connection) -> bool:
+    return _down.get(_down_key(connection), 0) > time.monotonic()
+
+
+def backup_note(failed, backup, exc) -> str:
+    name = failed["model"] if failed else "The built-in model"
+    if exc is None or isinstance(exc, httpx.TransportError):
+        why = f"{name} couldn't be reached"
+    else:
+        why = f"{name} failed ({str(exc)[:200].rstrip('.')})"
+    return f"{why}, so your backup model {backup['model']} took over."
+
+
 def policy():
     """Server-wide rules for model connections. admins_only: only admins add them, and everyone uses the shared ones."""
     row = db.one("SELECT data FROM server_settings WHERE key='connections'")
@@ -66,15 +106,18 @@ def can_edit(row, user_id):
     return row["user_id"] == user_id and (not policy()["admins_only"] or _is_admin(user_id))
 
 
+TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _own_network(url):
-    """True for servers on this machine or the local network, which ignore request fields they don't know."""
+    """True for servers on this machine, the local network or Tailscale, which ignore request fields they don't know."""
     host = (urlsplit(url).hostname or "").lower()
     try:
         address = ipaddress.ip_address(host)
-        return address.is_private or address.is_loopback or address.is_link_local
+        return address.is_private or address.is_loopback or address.is_link_local or address in TAILSCALE
     except ValueError:
         # localhost, mDNS and home-network names, and Docker service names such as "ollama"
-        return host == "localhost" or "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".home.arpa"))
+        return host == "localhost" or "." not in host or host.endswith((".local", ".lan", ".home", ".internal", ".home.arpa", ".ts.net"))
 
 
 def share_proxy():
@@ -144,6 +187,20 @@ def get(connection_id, user_id, model=None, *, need_model=True):
     if not model and need_model:
         raise ValueError(f"Choose a model for {row['name']}.")
     return row | {"api_key": provider_keys.decrypt(row["key_cipher"]), "model": model}
+
+
+def get_or_default(connection_id, user_id, model=None):
+    """get(), but the user's default model when the saved connection was removed, so a schedule keeps working."""
+    if connection_id is None or find(connection_id, user_id):
+        return get(connection_id, user_id, model)
+    row = db.one("SELECT data FROM user_settings WHERE user_id=?", user_id)
+    data = row["data"] if row else {}
+    cid, default = data.get("default_connection_id"), data.get("default_model")
+    if cid is not None and default and find(cid, user_id):
+        logging.warning("model connection %s was removed; using the default model %s", connection_id, default)
+        return get(cid, user_id, default)
+    raise ValueError("The model connection this used was removed, and there's no default model to use instead. "
+                     "Choose a default model in Settings, or edit this and pick another model.")
 
 
 def describe_error(exc, connection):
@@ -249,6 +306,18 @@ def helper_connection(user_id):
         return get(cid, user_id, model)
     except ValueError:
         return None  # chosen connection was removed
+
+
+def backup_connection(user_id, connection):
+    row = db.one("SELECT data FROM user_settings WHERE user_id=?", user_id)
+    data = row["data"] if row else {}
+    cid, model = data.get("backup_connection_id"), data.get("backup_model")
+    if cid is None or not model or (connection and (connection["id"], connection["model"]) == (cid, model)):
+        return None
+    try:
+        return get(cid, user_id, model)
+    except ValueError:
+        return None
 
 
 def learn_context(connection, error) -> int | None:
@@ -527,7 +596,9 @@ async def _send(client, connection, body):
         mode=thinking_mode(connection)
         if mode in ("llama","both"):outgoing["chat_template_kwargs"]=body["chat_template_kwargs"]
         if mode in ("openai","both"):outgoing["reasoning_effort"]={"off":"none","low":"low","high":"high","xhigh":"high"}[level]
-        if connection["kind"]=="llama" and mode!="openai":outgoing["temperature"]=body["temperature"]
+        # Local servers always get it: without it some run at 0, where small models get stuck repeating themselves.
+        # Cloud APIs don't, as their reasoning models can reject it.
+        if connection["kind"]=="llama" or via_share(connection) or _own_network(connection["base_url"]):outgoing["temperature"]=body["temperature"]
         if body.get("tools"):outgoing["tools"]=body["tools"]
         if connection.get("keep_loaded"):
             # LM Studio ttl / Ollama keep_alive.
@@ -541,7 +612,7 @@ async def _send(client, connection, body):
                 if isinstance(error,dict) and isinstance(error.get("message"),str):detail = error["message"]
             except (ValueError,TypeError):pass
             if connection.get("api_key"):detail = detail.replace(connection["api_key"],"[redacted]")
-            raise RuntimeError(f"API request failed (HTTP {response.status_code}): {detail[:300]}")
+            raise ModelError(f"API request failed (HTTP {response.status_code}): {detail[:300]}", response.status_code)
         blocks={};arguments={};counts={};finished=False
         async for line in response.aiter_lines():
             if not line.startswith("data:"):continue
@@ -553,10 +624,10 @@ async def _send(client, connection, body):
                     error=event["error"];detail=error.get("message") if isinstance(error,dict) else error
                     detail=str(detail or "unknown error")
                     if connection.get("api_key"):detail=detail.replace(connection["api_key"],"[redacted]")
-                    raise RuntimeError(f"The API returned an error while generating a reply: {detail[:300]}")
+                    raise ModelError(f"The API returned an error while generating a reply: {detail[:300]}")
                 yield event;continue
             kind=event.get("type");delta={};finish=None
-            if kind=="error":raise RuntimeError("The Anthropic-compatible API returned a streaming error")
+            if kind=="error":raise ModelError("The Anthropic-compatible API returned a streaming error")
             if kind=="message_start":counts.update(event.get("message",{}).get("usage",{}))
             elif kind=="content_block_start":
                 index=event["index"];block=copy.deepcopy(event["content_block"]);blocks[index]=block
@@ -590,7 +661,7 @@ async def stream(client, connection, body, local_url, affinity=None, report_endp
         async for event in completions(client,connection,body,affinity,report_endpoint):yield event
         return
     async with power.measure(True) as metered, client.stream("POST",local_url+"/v1/chat/completions",json=body) as response:
-        if response.status_code!=200:raise RuntimeError(f"Model server error {response.status_code}")
+        if response.status_code!=200:raise ModelError(f"Model server error {response.status_code}", response.status_code)
         async for line in response.aiter_lines():
             if not line.startswith("data:"):continue
             raw=line[5:].strip()
